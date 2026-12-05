@@ -8,7 +8,7 @@ entities sit on tile corners, odd-sized ones on tile centres.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from tastorio.prototypes import Box, Prototypes
 from tastorio.sites import Point, Sites, Tile, box_tiles, footprint
@@ -255,7 +255,9 @@ def _furnace_rows(stand: Tile, count: int):
 def find_furnace_row(sites: Sites, prototypes: Prototypes, near: Point, count: int = 8,
                      avoid: set[Tile] | None = None) -> FurnaceRow:
     """`count` stone furnaces along an aisle nearest `near`, all reachable from one stand in the aisle."""
-    blocked = sites.blocked | (avoid or set())
+    avoid = avoid or set()
+    blocked = sites.blocked | avoid
+    walk_blocked = sites.walk_blocked | avoid
     limit = _reach(prototypes)
     span = range(-FURNACE_SEARCH_RADIUS, FURNACE_SEARCH_RADIUS + 1)
     tiles = [(math.floor(near[0]) + dx, math.floor(near[1]) + dy) for dx in span for dy in span]
@@ -268,5 +270,14 @@ def find_furnace_row(sites: Sites, prototypes: Prototypes, near: Point, count: i
                      if math.dist((x, y), stand) <= limit and not any(t in blocked for t in footprint((x, y)))]
             if len(slots) >= count:
                 slots = sorted(sorted(slots, key=lambda p: (math.dist(p, stand), p))[:count])
-                return FurnaceRow([EntityPlacement("stone-furnace", p) for p in slots], stand)
+                furnaces = [EntityPlacement("stone-furnace", p) for p in slots]
+                after = replace(sites, walk_blocked=walk_blocked | occupied(furnaces, prototypes))
+                if not after.clear(sites.spawn):
+                    continue
+                try:
+                    path = [sites.spawn, *after.route(sites.spawn, stand)]
+                except ValueError:
+                    continue
+                if all(after.walkable(a, b) for a, b in zip(path, path[1:])):
+                    return FurnaceRow(furnaces, stand)
     raise ValueError(f"no room for {count} furnaces near {near}")

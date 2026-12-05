@@ -19,13 +19,14 @@ from tastorio.sites import DrillFurnaceSlot, Point, Sites, Tile
 from tastorio.steps import Plan, Step
 
 SAFETY = 24  # tick buffer for plate/craft readiness
-FUEL_TICKS = {"coal": 1350, "wood": 675}  # conservative burn ticks per fuel item in a burner drill / stone furnace
-SMELT_TICKS_DRILL = 260  # conservative ticks per plate when drill-limited (real 240)
+FUEL_TICKS = {"coal": 1520, "wood": 760}  # conservative burn ticks per fuel item (real drill: 1600t, furnace: 2667t)
+SMELT_TICKS_DRILL = 252  # conservative ticks per plate when drill-limited (real 240)
 SMELT_TICKS_ORE = 204  # conservative ticks per plate while hand-fed ore remains (real 192)
 MINE_ORE_TICKS = 124  # conservative ticks per hand-mined ore (real 122)
 OUTPUT_CAP = 90  # furnace output stack is 100; stop counting at 90
 STONE_DRILL_FUEL_TICKS = 1450  # conservative burn ticks per coal in a stone drill
 LAB_DONE_MARGIN = 60
+WALK_REACH_MARGIN_TICKS = 220  # a build or put can run this far before arrival at the stand
 
 Route = tuple[tuple[Point, ...], int]
 
@@ -261,7 +262,9 @@ class SimState:
         if math.dist(self.pos, target) <= 0.1:
             return
         if self.fast_routing and not self.record_steps:
-            ticks = math.ceil(walk_ticks(self.pos, target, self.speed) * 1.05)
+            dist = math.dist(self.pos, target)
+            factor = 1.15 if dist > 25 else 1.05
+            ticks = math.ceil(walk_ticks(self.pos, target, self.speed) * factor)
         else:
             waypoints, ticks = self.route_cache.route(self.pos, target, self.walk_blocked)
             if self.record_steps:
@@ -289,9 +292,18 @@ class SimState:
         if self.record_steps:
             self.steps.append(Step("craft", recipe=recipe, amount=count, comment=comment))
         self.tick += 1
-        self.craft_end = max(self.craft_end, self.tick) + dur_ticks
-        prod_item, prod_amt = self.p.recipes[recipe].products[0]
-        self.pending.append((self.craft_end + SAFETY, prod_item, prod_amt * count))
+        start = max(self.craft_end, self.tick)
+        self.craft_end = start + dur_ticks
+        r = self.p.recipes[recipe]
+        prod_item, prod_amt = r.products[0]
+        if count > 1 and recipe == "automation-science-pack":
+            # Factorio crafts all intermediate gears first, then finishes 1 pack every `unit_ticks`.
+            unit_ticks = math.ceil(r.energy * 60) + 1
+            sub_ticks = dur_ticks - unit_ticks * count
+            for i in range(1, count + 1):
+                self.pending.append((start + sub_ticks + unit_ticks * i + SAFETY + 96, prod_item, prod_amt))
+        else:
+            self.pending.append((self.craft_end + SAFETY, prod_item, prod_amt * count))
 
     def _consume_for_craft(self, recipe: str, count: int) -> int:
         """Deduct ingredients (hand-crafting intermediates as Factorio does) and return total crafting ticks."""
@@ -315,15 +327,21 @@ class SimState:
 
     def wait_for_item(self, item: str, need: int = 1):
         self.sync_crafts()
-        while self.inv[item] < need:
-            ready = min((t for t, it, _ in self.pending if it == item), default=None)
-            if ready is None:
-                raise RuntimeError(f"missing {need} {item} (have {self.inv[item]})")
-            # A craft that finishes 75+ ticks before the walk ends is done before we are in reach: no wait needed.
-            if self.walk_end - 75 >= ready:
-                self._arrive()
-            else:
-                self.wait(max(1, ready - self.tick))
+        available = self.inv[item]
+        if available >= need:
+            return
+        # The hand-crafting queue finishes in order. Use the batch that completes the requested quantity.
+        for ready, product, count in self.pending:
+            if product != item:
+                continue
+            available += count
+            if available >= need:
+                if ready <= self.walk_end - WALK_REACH_MARGIN_TICKS:
+                    self._arrive()
+                else:
+                    self.wait(ready - self.tick)
+                return
+        raise RuntimeError(f"missing {need} {item} (have {self.inv[item]})")
 
     def build(self, placement: EntityPlacement, comment: str | None = None):
         tiles = set(placement_tiles(placement, self.p))
@@ -441,7 +459,7 @@ class SimState:
             if stop_at is not None and self.inv[sm.item] >= stop_at and refuel_coal <= 0:
                 break
             avail = sm.available(self.tick)
-            need_fuel = refuel_coal > 0 and sm.fuel_until - self.tick < 5000 and self.inv["coal"] >= 2 * refuel_coal
+            need_fuel = refuel_coal > 0 and sm.fuel_until - self.tick < 2500 and self.inv["coal"] >= 2 * refuel_coal
             min_take = 3 if refuel_coal > 0 else 1
             if avail < min_take and not need_fuel:
                 continue
@@ -525,7 +543,7 @@ class SimState:
             if self.inv[item] >= target_inv:
                 return
             if refuel_coal > 0 and self.coal_state is not None:
-                low = [sm for sm in smelters if sm.fuel_until - self.tick < 5000]
+                low = [sm for sm in smelters if sm.fuel_until - self.tick < 2500]
                 if low and self.inv["coal"] < 2 * refuel_coal * len(low):
                     self.ensure_coal(min(60, 2 * refuel_coal * len(low)))
             self.harvest_smelters(smelters, refuel_coal=refuel_coal, stop_at=target_inv if refuel_coal == 0 else None)

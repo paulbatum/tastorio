@@ -34,6 +34,9 @@ from tastorio.steps import Plan
 from tastorio.validator import at, distance
 
 BOILER_COAL_TICKS = 600  # conservative boiler burn ticks per coal under lab+assembler load
+RED_CRAFT_TICKS = 333  # hand-craft ticks per red science including its gear (301 + 32)
+RED_LAB_TICKS = 300  # steel-processing lab ticks per red science
+NEAR_ROCK = 65  # rocks farther than this from spawn are not worth an opening detour
 
 
 @dataclass(frozen=True)
@@ -65,6 +68,8 @@ class SteelAxeLayout:
     huge_rocks: tuple[Point, ...]
     big_rocks: tuple[Point, ...]
     handmine_ore: tuple[Point, Point] | None  # (stand, ore_tile) for early iron hand-mining
+    handmine_coal: tuple[Point, Point] | None  # (stand, ore_tile) for opening coal without huge rocks
+    handmine_stone: tuple[Point, Point] | None  # (stand, ore_tile) for stone without rocks
     poles_crafts: int
     need_wood: int
 
@@ -99,6 +104,12 @@ class HandmineIron:
     count: int
 
 @dataclass(frozen=True)
+class MineOre:
+    """Hand-mine `count` coal or stone ore (no-huge-rock openings)."""
+    item: str
+    count: int
+
+@dataclass(frozen=True)
 class BuildCoalLoop:
     pass
 
@@ -124,8 +135,18 @@ class CollectAssemblersAndLoadLabs:
     pass
 
 @dataclass(frozen=True)
-class CraftAndLoadRedScience:
+class QueueRedScience:
+    """Harvest plates and queue `batch` hand-crafted red science; crafting overlaps whatever comes next."""
     batch: int
+
+@dataclass(frozen=True)
+class LoadRedScience:
+    """Walk to the labs and load queued red science: all of it (`wait_all`) or only what is crafted on arrival."""
+    wait_all: bool
+
+@dataclass(frozen=True)
+class StockpileSteelIron:
+    """Harvest the 250 iron plates for steel ahead of the final lab load."""
 
 @dataclass(frozen=True)
 class BuildSteelRow:
@@ -143,13 +164,16 @@ Task = (
     | ChopTree
     | PlaceIronSmelters
     | HandmineIron
+    | MineOre
     | BuildCoalLoop
     | BuildStoneDrills
     | PlaceCopperSmelters
     | BuildPowerAndLabs
     | RunAutomationAndAssemblers
     | CollectAssemblersAndLoadLabs
-    | CraftAndLoadRedScience
+    | QueueRedScience
+    | LoadRedScience
+    | StockpileSteelIron
     | BuildSteelRow
     | SmeltSteelAndFinish
 )
@@ -163,13 +187,17 @@ class _Progress:
     big_mined: frozenset[int] = frozenset()
     used_trees: frozenset[Point] = frozenset()
     handmined: bool = False
+    coal_mined: int = 0
+    stone_mined: int = 0
     iron_built: int = 0
     coal_built: bool = False
     stone_built: int = 0
     copper_built: int = 0
     power_built: bool = False
     auto_started: bool = False
+    red_queued: int = 0
     red_loaded: int = 0
+    steel_iron: bool = False
     steel_row_built: bool = False
     done: bool = False
 
@@ -181,13 +209,17 @@ class _Progress:
             len(self.big_mined),
             len(self.used_trees),
             self.handmined,
+            self.coal_mined,
+            self.stone_mined,
             self.iron_built,
             self.coal_built,
             self.stone_built,
             self.copper_built,
             self.power_built,
             self.auto_started,
+            self.red_queued,
             self.red_loaded,
+            self.steel_iron,
             self.steel_row_built,
             self.done,
         )
@@ -238,27 +270,29 @@ def _safe_stand(sites_after: Sites, slot: DrillFurnaceSlot, prototypes: Prototyp
 def _find_handmine_ore(
     sites_after: Sites,
     seed_map: dict,
-    iron_stand: Point,
+    ore: str,
+    near: Point,
     occupied_tiles: set[Tile],
     prototypes: Prototypes,
 ) -> tuple[Point, Point] | None:
-    """Find a clear (stand, iron_ore_tile) pair near `iron_stand` within resource reach (2.7 - margin)."""
+    """Find a clear (stand, `ore` tile) pair nearest `near` within resource reach (2.7 - margin)."""
     res_reach = prototypes.character.reach_resource_distance - 0.25
-    iron_tiles = {
+    ore_tiles = {
         (math.floor(r["x"]), math.floor(r["y"]))
         for r in seed_map.get("resources", [])
-        if r["name"] == "iron-ore"
-    }
-    # First try standing right at `iron_stand`.
-    cx, cy = math.floor(iron_stand[0]), math.floor(iron_stand[1])
-    stands_to_try = [iron_stand] + sorted(
+        if r["name"] == ore
+    } - occupied_tiles
+    if not ore_tiles:
+        return None
+    cx, cy = math.floor(near[0]), math.floor(near[1])
+    stands_to_try = [near] + sorted(
         (
             (cx + dx + 0.5, cy + dy + 0.5)
             for dx in range(-4, 5)
             for dy in range(-4, 5)
             if (dx != 0 or dy != 0)
         ),
-        key=lambda p: math.dist(p, iron_stand),
+        key=lambda p: math.dist(p, near),
     )
     for st in stands_to_try:
         if not sites_after.clear(st):
@@ -268,13 +302,20 @@ def _find_handmine_ore(
             (tx + 0.5, ty + 0.5)
             for tx in range(sx - 3, sx + 4)
             for ty in range(sy - 3, sy + 4)
-            if (tx, ty) in iron_tiles
-            and (tx, ty) not in occupied_tiles
-            and math.dist(st, (tx + 0.5, ty + 0.5)) <= res_reach
+            if (tx, ty) in ore_tiles and math.dist(st, (tx + 0.5, ty + 0.5)) <= res_reach
         ]
         if ores:
             return st, min(ores, key=lambda p: math.dist(st, p))
     return None
+
+
+def _nearest_ore(seed_map: dict, ore: str, origin: Point, occupied_tiles: set[Tile]) -> Point | None:
+    tiles = [
+        (math.floor(r["x"]) + 0.5, math.floor(r["y"]) + 0.5)
+        for r in seed_map.get("resources", [])
+        if r["name"] == ore and (math.floor(r["x"]), math.floor(r["y"])) not in occupied_tiles
+    ]
+    return min(tiles, key=lambda p: math.dist(p, origin), default=None)
 
 
 def build_layout(
@@ -289,7 +330,10 @@ def build_layout(
     n_stone = min(cfg.n_stone_drills, len(sites.stone_slots))
     n_asms = cfg.n_assemblers if cfg.use_automation else 0
 
-    coal_loop = find_coal_loop(sites, seed_map, prototypes, size=cfg.n_coal_drills)
+    try:
+        coal_loop = find_coal_loop(sites, seed_map, prototypes, size=cfg.n_coal_drills)
+    except ValueError:
+        coal_loop = find_coal_loop(sites, seed_map, prototypes, size=2)
     power_block = find_power_lab_block(sites, seed_map, prototypes, num_labs=cfg.n_labs, num_assemblers=n_asms)
     iron_slots = sites.iron_slots[:n_iron]
     copper_slots = sites.copper_slots[:n_copper]
@@ -320,18 +364,24 @@ def build_layout(
 
     route_cache = RouteCache(sites, sites_after, prototypes.character.running_speed)
     iron_wrecks = tuple(w for w in sites.wrecks if w.items.get("iron-plate", 0) > 0)
-    huge_rocks = tuple(sites.huge_rocks[:3])
+    huge_rocks = tuple(r for r in sites.huge_rocks[:4] if math.dist(r, sites.spawn) <= 85) or tuple(sites.huge_rocks[:1])
     big_rocks = tuple(
         sorted(
             (
                 (float(r["x"]), float(r["y"]))
                 for r in seed_map.get("rocks", [])
                 if r["name"] in ("big-rock", "big-sand-rock")
+                and math.dist((float(r["x"]), float(r["y"])), sites.spawn) <= 85
             ),
-            key=lambda p: math.dist(p, iron_slots[0].stand),
+            key=lambda p: math.dist(p, sites.spawn),
         )[:10]
     )
-    handmine_ore = _find_handmine_ore(sites_after, seed_map, iron_slots[0].stand, avoid, prototypes)
+    handmine_ore = _find_handmine_ore(sites_after, seed_map, "iron-ore", iron_slots[0].stand, avoid, prototypes)
+    handmine_coal = _find_handmine_ore(sites_after, seed_map, "coal", coal_loop.stand, avoid, prototypes)
+    stone_near = _nearest_ore(seed_map, "stone", sites.spawn, avoid)
+    handmine_stone = (
+        _find_handmine_ore(sites_after, seed_map, "stone", stone_near, avoid, prototypes) if stone_near else None
+    )
     poles_crafts = math.ceil(len(power_block.poles) / 2)
     need_wood = 2 * n_stone + poles_crafts
 
@@ -349,6 +399,8 @@ def build_layout(
         huge_rocks=huge_rocks,
         big_rocks=big_rocks,
         handmine_ore=handmine_ore,
+        handmine_coal=handmine_coal,
+        handmine_stone=handmine_stone,
         poles_crafts=poles_crafts,
         need_wood=need_wood,
     )
@@ -415,8 +467,20 @@ def execute_task(
         return dataclasses.replace(prog, big_mined=prog.big_mined | {task.idx})
 
     if isinstance(task, ChopTree):
-        tree = min((t for t in layout.sites.trees if t not in prog.used_trees), key=lambda t: math.dist(t, sim.pos))
-        sim.walk_to(approach(layout.sites, tree), "Walk to tree for wood")
+        candidates = sorted((t for t in layout.sites.trees if t not in prog.used_trees), key=lambda t: math.dist(t, sim.pos))
+        chosen: tuple[Point, Point] | None = None
+        for t in candidates[:30]:
+            try:
+                ap = approach(layout.sites_after, t)
+            except ValueError:
+                continue
+            if layout.sites_after.clear(ap):
+                chosen = (t, ap)
+                break
+        if chosen is None:
+            raise RuntimeError("no reachable tree to chop")
+        tree, ap = chosen
+        sim.walk_to(ap, "Walk to tree for wood")
         sim.mine_entity(tree, 125, {"wood": 4}, "Chop tree for 4 wood")
         return dataclasses.replace(prog, used_trees=prog.used_trees | {tree})
 
@@ -426,7 +490,7 @@ def execute_task(
         # Slot 0 uses the starting drill + furnace in inventory.
         craft_count = count - (1 if start_idx == 0 else 0)
         if craft_count > 0:
-            refuel = 8 if sim.coal_state is not None else 0
+            refuel = 2 if sim.coal_state is not None else 0
             sim.wait_and_harvest_plates(sim.iron_smelters, "iron-plate", 9 * craft_count, refuel_coal=refuel)
             _ensure_stone_for(sim, 10 * craft_count, cfg)
             _ensure_coal_for(sim, 2 * task.initial_coal * count)
@@ -447,6 +511,16 @@ def execute_task(
         sim.mine_ore(ore_tile, task.count, comment=f"Hand-mine {task.count} iron ore")
         sim.feed_smelter_ore(sim.iron_smelters[0], task.count, f"Feed {task.count} hand-mined iron ore to furnace 1")
         return dataclasses.replace(prog, handmined=True)
+
+    if isinstance(task, MineOre):
+        target = layout.handmine_coal if task.item == "coal" else layout.handmine_stone
+        assert target is not None
+        stand, ore_tile = target
+        sim.walk_to(stand, f"Walk to {task.item} ore for hand-mining")
+        sim.mine_ore(ore_tile, task.count, item=task.item, comment=f"Hand-mine {task.count} {task.item}")
+        if task.item == "coal":
+            return dataclasses.replace(prog, coal_mined=prog.coal_mined + task.count)
+        return dataclasses.replace(prog, stone_mined=prog.stone_mined + task.count)
 
     if isinstance(task, BuildCoalLoop):
         n_coal = len(layout.coal_loop.drills)
@@ -484,7 +558,7 @@ def execute_task(
     if isinstance(task, PlaceCopperSmelters):
         start_idx = prog.copper_built
         count = task.count
-        refuel = 6 if sim.coal_state is not None else 0
+        refuel = 2 if sim.coal_state is not None else 0
         sim.wait_and_harvest_plates(sim.iron_smelters, "iron-plate", 9 * count, refuel_coal=refuel)
         _ensure_stone_for(sim, 10 * count, cfg)
         _ensure_coal_for(sim, 2 * task.initial_coal * count)
@@ -500,15 +574,16 @@ def execute_task(
         n_labs = cfg.n_labs
         need_iron = 42 + 36 * n_labs + (20 if cfg.use_automation else 0)
         need_cop = layout.poles_crafts + 15 * n_labs + (10 if cfg.use_automation else 0)
-        sim.wait_and_harvest_plates(sim.iron_smelters, "iron-plate", need_iron, refuel_coal=8)
-        sim.wait_and_harvest_plates(sim.copper_smelters, "copper-plate", need_cop, refuel_coal=6)
+        sim.wait_and_harvest_plates(sim.iron_smelters, "iron-plate", need_iron, refuel_coal=4)
+        sim.wait_and_harvest_plates(sim.copper_smelters, "copper-plate", need_cop, refuel_coal=4)
         # Ensure tech triggers (`steam-power` at 50 iron, `electronics` at 10 copper) have fired.
         if sim.iron_smelted_total() < 50:
-            sim.wait_and_harvest_plates(sim.iron_smelters, "iron-plate", need_iron + (50 - sim.iron_smelted_total()), refuel_coal=8)
+            sim.wait_and_harvest_plates(sim.iron_smelters, "iron-plate", need_iron + (50 - sim.iron_smelted_total()), refuel_coal=4)
         if sim.copper_smelted_total() < 10:
-            sim.wait_and_harvest_plates(sim.copper_smelters, "copper-plate", need_cop + (10 - sim.copper_smelted_total()), refuel_coal=6)
+            sim.wait_and_harvest_plates(sim.copper_smelters, "copper-plate", need_cop + (10 - sim.copper_smelted_total()), refuel_coal=4)
         _ensure_stone_for(sim, 5, cfg)
-        _ensure_coal_for(sim, 30)
+        boiler_coal = 25 if cfg.use_automation else min(25, 10 + 4 * n_labs)
+        _ensure_coal_for(sim, boiler_coal)
 
         # Queue crafts before walking so walking to the shoreline overlaps with hand-crafting!
         sim.craft("offshore-pump", 1, "Craft offshore pump")
@@ -519,11 +594,13 @@ def execute_task(
 
         pb = layout.power_block
         sim.walk_to(pb.stand, "Walk to shoreline power & lab block")
+        # Ensure pump, boiler, engine, poles, and labs finish before 10-tile reach entry (prevents early build warnings).
+        sim.wait_for_item("steam-engine", 1)
         sim.build(pb.pump, "Place offshore pump")
         sim.build(pb.boiler, "Place boiler")
-        sim.put(pb.boiler.position, "coal", 30, "fuel", "Fuel boiler with coal")
-        boiler_rate = BOILER_COAL_TICKS if cfg.use_automation else 1100
-        sim.boiler_fuel_until = sim.tick + 30 * boiler_rate
+        sim.put(pb.boiler.position, "coal", boiler_coal, "fuel", "Fuel boiler with coal")
+        boiler_rate = BOILER_COAL_TICKS if cfg.use_automation else (3600 // max(1, n_labs))
+        sim.boiler_fuel_until = sim.tick + boiler_coal * boiler_rate
         sim.build(pb.engine, "Place steam engine")
         for idx, pole in enumerate(pb.poles):
             sim.build(pole, f"Place small electric pole {idx + 1}")
@@ -584,38 +661,53 @@ def execute_task(
         sim.tech_done_tick["steel-processing"] = t_sp_done
         return dataclasses.replace(prog, red_loaded=50)
 
-    if isinstance(task, CraftAndLoadRedScience):
+    if isinstance(task, QueueRedScience):
         batch = task.batch
-        pb = layout.power_block
-        sim.wait_and_harvest_plates(sim.iron_smelters, "iron-plate", 2 * batch, refuel_coal=8)
-        sim.wait_and_harvest_plates(sim.copper_smelters, "copper-plate", batch, refuel_coal=6)
+        sim.wait_and_harvest_plates(sim.iron_smelters, "iron-plate", 2 * batch, refuel_coal=4)
+        sim.wait_and_harvest_plates(sim.copper_smelters, "copper-plate", batch, refuel_coal=4)
         if sim.boiler_fuel_until - sim.tick < 8000 and sim.inv["coal"] < 10:
             sim.harvest_coal_loop()
-        # Start hand-crafting BEFORE walking to labs so walk time overlaps crafting!
         sim.craft("automation-science-pack", batch, f"Hand-craft {batch} red science")
+        return dataclasses.replace(prog, red_queued=prog.red_queued + batch)
+
+    if isinstance(task, LoadRedScience):
+        pb = layout.power_block
         sim.walk_to(pb.stand, "Walk to labs to load red science")
         _top_up_boiler(sim, layout, min_remaining=8000)
-        t_done = sim.load_labs(pb.labs, batch, pack_ticks=300)
-        new_loaded = prog.red_loaded + batch
+        count = prog.red_queued - prog.red_loaded
+        if not task.wait_all:
+            # Count only packs already crafted BEFORE the walk's 10-tile reach entry window.
+            sim.sync_crafts()
+            count = min(count, sim.inv["automation-science-pack"])
+            if count <= 0:
+                raise RuntimeError("no red science crafted yet")
+        t_done = sim.load_labs(pb.labs, count, pack_ticks=RED_LAB_TICKS)
+        new_loaded = prog.red_loaded + count
         if new_loaded >= 50:
             sim.tech_done_tick["steel-processing"] = t_done
         return dataclasses.replace(prog, red_loaded=new_loaded)
 
+    if isinstance(task, StockpileSteelIron):
+        sim.wait_and_harvest_plates(sim.iron_smelters, "iron-plate", 250, refuel_coal=4)
+        return dataclasses.replace(prog, steel_iron=True)
+
     if isinstance(task, BuildSteelRow):
-        n_steel = cfg.n_steel_furnaces
+        n_steel = len(layout.steel_row.furnaces)
         _ensure_stone_for(sim, 5 * n_steel, cfg)
-        _ensure_coal_for(sim, 2 * n_steel)
+        # 1 coal = 4 MJ = 44.4s = 2.77 steel plates; 2 coal handles up to 5 steel plates (> max 4 per furnace on >=13 furnaces).
+        per_sf_coal = 1 if n_steel >= 25 else 2
+        _ensure_coal_for(sim, per_sf_coal * n_steel)
         sim.craft("stone-furnace", n_steel, f"Craft {n_steel} steel furnaces")
         sim.walk_to(layout.steel_row.stand, "Walk to steel smelting row")
         for idx, f_pl in enumerate(layout.steel_row.furnaces):
             sim.build(f_pl, f"Place steel furnace {idx + 1}")
-            sim.put(f_pl.position, "coal", 2, "fuel", f"Fuel steel furnace {idx + 1}")
+            sim.put(f_pl.position, "coal", per_sf_coal, "fuel", f"Fuel steel furnace {idx + 1}")
         sim.steel_row_built = True
         return dataclasses.replace(prog, steel_row_built=True)
 
     if isinstance(task, SmeltSteelAndFinish):
-        n_steel = cfg.n_steel_furnaces
-        sim.wait_and_harvest_plates(sim.iron_smelters, "iron-plate", 250, refuel_coal=6)
+        n_steel = len(layout.steel_row.furnaces)
+        sim.wait_and_harvest_plates(sim.iron_smelters, "iron-plate", 250, refuel_coal=4)
         sim.walk_to(layout.steel_row.stand, "Walk to steel row to load 250 iron plates")
         sp_done = sim.tech_done_tick.get("steel-processing", sim.tick)
         if sim.tick < sp_done:
@@ -682,14 +774,20 @@ def _legal_next_tasks(
             tasks.append(LootWrecks(k))
         return tasks
 
-    # 2. First huge rock (needed for starting coal + stone).
-    if 0 not in prog.huge_mined and len(layout.huge_rocks) > 0:
-        tasks.append(MineHugeRock(0))
-        return tasks
-
-    # 3. Iron smelter 1 (free from starting drill+furnace, fueled with 5 coal).
+    # 2. Opening coal/stone before iron 1: prefer nearby huge-rock, else hand-mine coal ore.
+    near_huge = len(layout.huge_rocks) > 0 and math.dist(layout.huge_rocks[0], layout.sites.spawn) <= NEAR_ROCK
     if prog.iron_built == 0:
-        tasks.append(PlaceIronSmelters(1, initial_coal=5))
+        if near_huge and 0 not in prog.huge_mined:
+            tasks.append(MineHugeRock(0))
+            return tasks
+        if sim.inv["coal"] < 10:
+            if layout.handmine_coal is not None:
+                tasks.append(MineOre("coal", 24))
+                return tasks
+            if len(layout.huge_rocks) > 0 and 0 not in prog.huge_mined:
+                tasks.append(MineHugeRock(0))
+                return tasks
+        tasks.append(PlaceIronSmelters(1, initial_coal=3))
         return tasks
 
     # 4. Optional early hand-mining into iron smelter 1.
@@ -700,16 +798,18 @@ def _legal_next_tasks(
     def can_afford_stone(need: int) -> bool:
         return sim.inv["stone"] >= need or prog.stone_built > 0
 
-    def can_afford_coal(need: int) -> bool:
-        return sim.inv["coal"] >= need or prog.coal_built
-
-    # 5. Mine extra rocks if we need more stone (especially when n_stone == 0 or before stone drills).
+    # 5. Mine extra rocks / ore only when actually short on coal or stone.
+    need_pre_coal = (6 + n_coal) if prog.iron_built < 2 else n_coal
+    if not prog.coal_built and sim.inv["coal"] < need_pre_coal and layout.handmine_coal is not None and prog.coal_mined < 48:
+        tasks.append(MineOre("coal", 12))
     stone_rem = _total_stone_remaining(prog, cfg, layout)
     if prog.stone_built == 0 and sim.inv["stone"] < stone_rem:
         if (hr := _next_unmined_huge_rock(prog, layout)) is not None:
             tasks.append(MineHugeRock(hr))
         if (br := _next_unmined_big_rock(prog, layout)) is not None:
             tasks.append(MineBigRock(br))
+        elif layout.handmine_stone is not None and prog.stone_mined < 160:
+            tasks.append(MineOre("stone", 20))
 
     # 6. Chop tree if we still need wood for stone chests or power poles.
     wood_needed_still = (
@@ -733,23 +833,25 @@ def _legal_next_tasks(
     ):
         tasks.append(BuildStoneDrills(n_stone))
 
-    # 9. Expand iron smelters.
-    if prog.iron_built < n_iron:
+    # 9. Expand iron smelters (allow ramping up to 4 drills BEFORE coal loop if we have rock coal!).
+    if prog.iron_built < n_iron and (prog.red_queued == 0 or prog.red_loaded >= 50):
         rem = n_iron - prog.iron_built
         if not prog.coal_built:
-            # Before coal loop, only allow adding iron 2 if we still have enough coal for iron 2 + coal loop seed.
-            if prog.iron_built == 1 and can_afford_stone(10) and sim.inv["coal"] >= 10 + n_coal:
-                tasks.append(PlaceIronSmelters(1, initial_coal=5))
+            max_pre = min(rem, max(0, 4 - prog.iron_built))
+            for b in sorted({1, min(2, max_pre)}):
+                if b > 0 and can_afford_stone(10 * b) and sim.inv["coal"] >= 6 * b + n_coal:
+                    tasks.append(PlaceIronSmelters(b, initial_coal=3))
         else:
-            # With coal loop running, offer small fast-ramp batch (2) and larger batch (4 or all remaining).
+            # With coal loop running, offer smooth ramp batches (2, 4, or all remaining).
             batches = sorted({min(2, rem), min(4, rem), rem})
             for b in batches:
                 if can_afford_stone(10 * b):
-                    tasks.append(PlaceIronSmelters(b, initial_coal=6))
+                    tasks.append(PlaceIronSmelters(b, initial_coal=3))
 
-    # 10. Copper smelters (once coal loop is running and at least 2 iron drills exist).
-    if prog.copper_built == 0 and prog.coal_built and prog.iron_built >= 2 and can_afford_stone(10 * n_copper):
-        tasks.append(PlaceCopperSmelters(n_copper, initial_coal=6))
+    # 10. Copper smelters (allow even before coal loop if we have rock coal, so copper starts smelting early!).
+    if prog.copper_built == 0 and prog.iron_built >= 2 and can_afford_stone(10 * n_copper):
+        if prog.coal_built or sim.inv["coal"] >= 6 * n_copper + n_coal:
+            tasks.append(PlaceCopperSmelters(n_copper, initial_coal=3))
 
     # 11. Power + Labs (once copper is running and wood + stone are available).
     if (
@@ -762,7 +864,7 @@ def _legal_next_tasks(
     ):
         tasks.append(BuildPowerAndLabs())
 
-    # 12. Science (automation vs direct hand-crafted batches).
+    # 12. Science (automation vs decoupled hand-crafted queue + lab delivery).
     if prog.power_built:
         if cfg.use_automation:
             if not prog.auto_started:
@@ -770,18 +872,31 @@ def _legal_next_tasks(
             elif prog.red_loaded < 50:
                 tasks.append(CollectAssemblersAndLoadLabs())
         else:
-            if prog.red_loaded < 50:
-                rem_red = 50 - prog.red_loaded
-                batches = sorted({min(20, rem_red), rem_red}) if rem_red > 20 else [rem_red]
+            if prog.red_queued < 50:
+                rem_q = 50 - prog.red_queued
+                # Small initial kick (10) starts the crafting queue immediately; larger follow-up batches keep it full.
+                if prog.red_queued == 0:
+                    batches = sorted({min(10, rem_q), min(25, rem_q), rem_q})
+                else:
+                    batches = sorted({min(20, rem_q), rem_q})
                 for b in batches:
-                    tasks.append(CraftAndLoadRedScience(b))
+                    tasks.append(QueueRedScience(b))
+            if prog.red_queued > prog.red_loaded:
+                sim.sync_crafts()
+                if sim.inv["automation-science-pack"] >= 5:
+                    tasks.append(LoadRedScience(wait_all=False))
+                if prog.red_queued >= 50 or prog.red_queued - prog.red_loaded >= 25:
+                    tasks.append(LoadRedScience(wait_all=True))
+            if prog.red_queued >= 50 and not prog.steel_iron and prog.iron_built >= 4:
+                tasks.append(StockpileSteelIron())
 
-    # 13. Steel furnace row (can be built any time once coal loop + >= 4 iron exist and stone is ready).
+    # 13. Steel furnace row: build BEFORE queuing red science so 17 stone furnaces never block behind a 138s FIFO craft queue!
     if (
         not prog.steel_row_built
         and prog.coal_built
         and prog.iron_built >= min(4, n_iron)
-        and can_afford_stone(5 * cfg.n_steel_furnaces)
+        and (prog.red_queued == 0 or prog.red_loaded >= 50)
+        and can_afford_stone(5 * len(layout.steel_row.furnaces))
     ):
         tasks.append(BuildSteelRow())
 
@@ -805,25 +920,33 @@ def _estimate_remaining_ticks(sim: SimState, prog: _Progress, layout: SteelAxeLa
         9 * (rem_iron_drills + rem_cop_drills + rem_coal)
         + (0 if prog.power_built else 42 + 36 * cfg.n_labs)
         + (20 + 22 * cfg.n_assemblers if cfg.use_automation and not prog.auto_started else 0)
-        + (2 * rem_red if not (cfg.use_automation and prog.auto_started) else 0)
-        + 250
+        + (2 * max(0, 50 - prog.red_queued) if not cfg.use_automation else 0)
+        + (0 if prog.steel_iron else 250)
         - sim.inv["iron-plate"]
     )
-    iron_rate = max(1, len(layout.iron_slots)) / 260.0  # plates/tick at full buildout
+    # Credit actual built iron drills so the beam rewards scaling iron capacity early.
+    iron_rate = max(1, len(sim.iron_smelters)) / 260.0
     iron_ticks = max(0, int(iron_needed / iron_rate))
 
     # Steel smelting time after steel-processing finishes.
-    steel_smelt_ticks = math.ceil(50 / cfg.n_steel_furnaces) * 960 + 180
+    n_steel = len(layout.steel_row.furnaces)
+    steel_smelt_ticks = math.ceil(50 / max(1, n_steel)) * 960 + 180
     if prog.red_loaded >= 50:
         sp_rem = max(0, sim.tech_done_tick.get("steel-processing", sim.tick) - sim.tick)
+        craft_rem = 0
     else:
-        sp_rem = math.ceil(rem_red / max(1, cfg.n_labs)) * 300
+        sp_rem = math.ceil(rem_red / max(1, cfg.n_labs)) * RED_LAB_TICKS
+        craft_rem = (
+            max(0, 50 - prog.red_queued) * RED_CRAFT_TICKS + max(0, sim.craft_end - sim.tick)
+            if not cfg.use_automation
+            else 0
+        )
         if cfg.use_automation and not prog.auto_started:
             sp_rem += math.ceil(10 / max(1, cfg.n_labs)) * 600 + math.ceil(50 / max(1, cfg.n_assemblers)) * 600
         elif cfg.use_automation and prog.auto_started:
             sp_rem += max(0, sim.asm_done_tick - sim.tick)
 
-    return max(iron_ticks, sp_rem) + steel_smelt_ticks
+    return max(iron_ticks, sp_rem, craft_rem) + steel_smelt_ticks
 
 
 def search_schedule_for_config(
@@ -832,7 +955,7 @@ def search_schedule_for_config(
     prototypes: Prototypes,
     cfg: ScheduleConfig,
     beam_width: int = 20,
-    max_depth: int = 28,
+    max_depth: int = 40,
 ) -> ScheduleSearchResult | None:
     """Run beam search over macro-task sequences for one `ScheduleConfig`."""
     try:
@@ -909,9 +1032,10 @@ def generate_macro_candidates(
 
     max_iron = len(sites.iron_slots)
     max_cop = len(sites.copper_slots)
-    iron_opts = sorted({min(n, max_iron) for n in (6, 8, macro_iron) if n <= max_iron}) or [max_iron]
-    cop_opts = sorted({min(n, max_cop) for n in (2, macro_copper) if n <= max_cop}) or [max_cop]
-    lab_opts = sorted({3, 4})
+    iron_opts = sorted({min(n, max_iron) for n in (6, 8) if n <= max_iron}) or [max_iron]
+    cop_opts = sorted({min(n, max_cop) for n in (2, 3) if n <= max_cop}) or [max_cop]
+    lab_opts = (1, 2)
+    steel_opts = (13, 17)
 
     candidates: list[ScheduleConfig] = []
     seen: set[ScheduleConfig] = set()
@@ -923,11 +1047,10 @@ def generate_macro_candidates(
 
     for n_iron in iron_opts:
         for n_cop in cop_opts:
-            total_stone_need = 10 * (n_iron - 1) + 10 * n_cop + 20 + 5 + 5 * macro_steel
-            stone_opts = [0, 1] if rock_stone >= total_stone_need else [1, 2]
-            for n_stone in stone_opts:
+            for n_steel in steel_opts:
+                total_stone_need = 10 * (n_iron - 1) + 10 * n_cop + 20 + 5 + 5 * n_steel
+                n_stone = 0 if rock_stone >= total_stone_need - 60 else 2
                 for n_labs in lab_opts:
-                    # Hand-crafted red science (no automation research/assemblers overhead)
                     add(ScheduleConfig(
                         n_iron_drills=n_iron,
                         n_copper_drills=n_cop,
@@ -936,22 +1059,8 @@ def generate_macro_candidates(
                         n_labs=n_labs,
                         n_assemblers=0,
                         use_automation=False,
-                        n_steel_furnaces=macro_steel,
+                        n_steel_furnaces=n_steel,
                     ))
-    # Also test CP-SAT's automation=True buildout directly (with 0, 1, and 2 stone drills if rocks allow).
-    if macro_asms > 0:
-        total_stone_need = 10 * (min(macro_iron, max_iron) - 1) + 10 * min(macro_copper, max_cop) + 20 + 5 + 5 * macro_steel
-        for n_stone in ([0, 1, 2] if rock_stone >= total_stone_need else [1, 2]):
-            add(ScheduleConfig(
-                n_iron_drills=min(macro_iron, max_iron),
-                n_copper_drills=min(macro_copper, max_cop),
-                n_coal_drills=4,
-                n_stone_drills=n_stone,
-                n_labs=macro_labs,
-                n_assemblers=macro_asms,
-                use_automation=True,
-                n_steel_furnaces=macro_steel,
-            ))
     return candidates
 
 
@@ -1037,10 +1146,10 @@ def optimize_steel_axe_schedule(
     if not results:
         raise RuntimeError("No feasible Steel Axe% schedule found across all macro candidates")
 
-    # Re-evaluate the top 4 finalists with exact A* routing so obstacle detours are accounted for accurately.
+    # Re-evaluate the top 8 finalists with exact A* routing so obstacle detours are accounted for accurately.
     results.sort(key=lambda r: r.est_ticks)
     best: ScheduleSearchResult | None = None
-    for finalist in results[:4]:
+    for finalist in results[:8]:
         exact_t = _exact_replay_ticks(finalist, prototypes)
         if exact_t is None:
             continue

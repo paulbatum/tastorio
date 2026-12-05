@@ -2,6 +2,7 @@ import json
 import math
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from tastorio.blocks import (EntityPlacement, collision, drill_output, find_coal_loop, find_furnace_row,
@@ -202,6 +203,18 @@ class BlocksTest(BlockChecks, unittest.TestCase):
         avoid = occupied(row.furnaces[:3], self.p)
         moved = find_furnace_row(self.sites, self.p, (20.0, -20.0), count=10, avoid=avoid)
         self.check_furnaces(moved, self.sites, 10, avoid)
+
+    def test_compact_furnace_row_keeps_aisle_connected(self):
+        sites = replace(self.sites, spawn=(-12.5, 0.5), blocked=frozenset(), walk_blocked=frozenset())
+        near = (0.5, 0.5)
+        # Building on both sides of the preferred horizontal aisle would seal its stand between these obstacles.
+        avoid = {(-1, 0), (1, 0)}
+        row = find_furnace_row(sites, self.p, near, count=17, avoid=avoid)
+        self.check_furnaces(row, sites, 17, avoid)
+        after = replace(sites, walk_blocked=sites.walk_blocked | avoid | occupied(row.furnaces, self.p))
+        path = [sites.spawn, *after.route(sites.spawn, row.stand)]
+        self.assertEqual(path[-1], row.stand)
+        self.assertTrue(all(after.walkable(a, b) for a, b in zip(path, path[1:])))
 
 
 @unittest.skipUnless(factorio_available(), "locked headless Factorio is not synced")

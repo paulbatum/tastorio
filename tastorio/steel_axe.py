@@ -217,8 +217,8 @@ def solve_steel_axe_macro(
     )
 
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = 5.0
-    solver.parameters.num_workers = 8
+    solver.parameters.max_time_in_seconds = 15.0
+    solver.parameters.num_workers = 2
     status = solver.solve(model)
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         raise RuntimeError(f"Steel Axe macro CP-SAT failed: {solver.status_name(status)}")

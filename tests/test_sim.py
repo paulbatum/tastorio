@@ -2,8 +2,8 @@ import unittest
 
 from tastorio.blocks import EntityPlacement
 from tastorio.prototypes import Prototypes, default_dump_path
-from tastorio.sim import (FUEL_TICKS, MINE_ORE_TICKS, SAFETY, SMELT_TICKS_DRILL, SMELT_TICKS_ORE, RouteCache,
-                          SimState, Smelter)
+from tastorio.sim import (FUEL_TICKS, MINE_ORE_TICKS, SAFETY, SMELT_TICKS_DRILL, SMELT_TICKS_ORE,
+                          WALK_REACH_MARGIN_TICKS, RouteCache, SimState, Smelter)
 from tastorio.sites import DrillFurnaceSlot, extract_sites
 from tests.test_sites import mini_map
 
@@ -149,6 +149,23 @@ class SimStateTest(unittest.TestCase):
             c.wait_and_harvest_plates(c.iron_smelters, "iron-plate", 40, refuel_coal=3)
         self.assertEqual((fast.tick, fast.pos, +fast.inv), (slow.tick, slow.pos, +slow.inv))
         self.assertEqual(fast.steps, [])
+
+    def test_wait_for_item_during_walk_uses_full_quantity_and_reach_margin(self):
+        margin = WALK_REACH_MARGIN_TICKS
+        for lead in (margin - 1, margin):
+            for record_steps in (False, True):
+                with self.subTest(lead=lead, record_steps=record_steps):
+                    s = self.state(record_steps)
+                    s.craft("iron-gear-wheel")
+                    s.craft("iron-gear-wheel")
+                    ready = s.pending[-1][0]
+                    start = s.tick
+                    s.walk_end = ready + lead
+                    s.wait_for_item("iron-gear-wheel", 2)
+                    waits = [step.ticks for step in s.steps if step.kind == "wait"]
+                    self.assertEqual(waits, [ready - start] if record_steps and lead < margin else [])
+                    self.assertEqual(s.tick, ready if lead < margin else s.walk_end)
+                    self.assertEqual(s.inv["iron-gear-wheel"], 2)
 
     def test_mine_ore_ticks(self):
         s = self.state()
