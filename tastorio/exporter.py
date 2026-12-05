@@ -228,6 +228,49 @@ def export_mod(plan: Plan, out_dir, prototypes: Prototypes, mod_name: str = "tas
     return mod
 
 
+def export_multi_seed_mod(plans: list[Plan], out_dir, prototypes: Prototypes, mod_name: str = "tastorio-run",
+                          stall_ticks: int = 600, crash_site: bool = True, runner: str = "ftg") -> Path:
+    """Write a runner mod that dispatches between multiple pre-compiled plans by map seed at runtime.
+
+    Uses a Lua 5.2 metatable in `steps.lua` so neither `ftg-runner/control.lua` nor `tastorio-runner/control.lua`
+    needs modification. For single-seed community-standard FTG exports, use `export_mod`.
+    """
+    if not plans:
+        raise ValueError("export_multi_seed_mod requires at least one plan")
+    seen: set[int] = set()
+    for plan in plans:
+        if plan.seed is None:
+            raise ValueError(f"plan {plan.goal!r} has no seed; multi-seed export requires explicit seeds")
+        if plan.seed in seen:
+            raise ValueError(f"duplicate seed {plan.seed} in multi-seed export")
+        seen.add(plan.seed)
+    mod = export_mod(plans[0], out_dir, prototypes, mod_name=mod_name, stall_ticks=stall_ticks,
+                     crash_site=crash_site, runner=runner)
+    for plan in plans:
+        (mod / f"steps_{plan.seed}.lua").write_text(emit_steps_lua(plan, prototypes, runner), encoding="utf-8")
+    entries = "\n".join(f'  [{plan.seed}] = require("steps_{plan.seed}"),' for plan in plans)
+    default_seed = plans[0].seed
+    dispatcher = (
+        "local by_seed = {\n"
+        f"{entries}\n"
+        "}\n"
+        "local active\n"
+        "local function resolve()\n"
+        "  if not active then\n"
+        "    local seed = game and game.surfaces and game.surfaces.nauvis and game.surfaces.nauvis.map_gen_settings.seed\n"
+        f"    active = by_seed[seed] or by_seed[{default_seed}]\n"
+        "  end\n"
+        "  return active\n"
+        "end\n"
+        "return setmetatable({}, {\n"
+        "  __index = function(_, k) return resolve()[k] end,\n"
+        "  __len = function() return #resolve() end,\n"
+        "})\n"
+    )
+    (mod / "steps.lua").write_text(dispatcher, encoding="utf-8")
+    return mod
+
+
 def zip_mod(mod_dir, out_zip=None) -> Path:
     """Pack `mod_dir` as `<name>_<version>.zip` (beside it by default) with a `<name>_<version>/` top-level folder."""
     mod_dir = Path(mod_dir)
@@ -318,8 +361,8 @@ def run_plan_headless(plan: Plan, ticks: int, prototypes: Prototypes, work_dir=N
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m tastorio.exporter", description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    export = commands.add_parser("export", help="write the plan as a runner mod")
-    export.add_argument("plan", type=Path)
+    export = commands.add_parser("export", help="write one or more plans as a runner mod (multi-seed when >1 plan)")
+    export.add_argument("plans", type=Path, nargs="+")
     export.add_argument("--out", type=Path, required=True, help="directory to write the mod folder into")
     export.add_argument("--name", default="tastorio-run", help="mod name")
     export.add_argument("--runner", choices=sorted(RUNNERS), default="ftg",
@@ -334,15 +377,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     def command():
-        plan, prototypes = Plan.load(args.plan), Prototypes.load()
+        prototypes = Prototypes.load()
         if args.command == "export":
-            mod = export_mod(plan, args.out, prototypes, args.name, runner=args.runner)
+            loaded = [Plan.load(p) for p in args.plans]
+            if len(loaded) == 1:
+                mod = export_mod(loaded[0], args.out, prototypes, args.name, runner=args.runner)
+            else:
+                mod = export_multi_seed_mod(loaded, args.out, prototypes, args.name, runner=args.runner)
             print(mod)
             if args.zip:
                 print(zip_mod(mod))
             if args.install is not None:
                 print(install_mod(mod, args.install or None))
         else:
+            plan = Plan.load(args.plan)
             result = run_plan_headless(plan, args.ticks, prototypes, stall_ticks=args.stall_ticks)
             print(json.dumps(result.summary(), indent=1))
 

@@ -5,7 +5,9 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from tastorio.exporter import Raw, emit_steps_lua, export_mod, install_mod, lua, parse_trace, run_plan_headless, zip_mod
+from tastorio.exporter import (
+    Raw, emit_steps_lua, export_mod, export_multi_seed_mod, install_mod, lua, parse_trace, run_plan_headless, zip_mod,
+)
 from tastorio.prototypes import Prototypes, default_dump_path
 from tastorio.steps import Plan, Step
 from tastorio.validator import validate_plan
@@ -287,3 +289,30 @@ class FtgLoadTest(unittest.TestCase):
             ticked = headless.run_benchmark(work, save, 5, mods=[mod])
             self.assertNotEqual(ticked.returncode, 0)
             self.assertIn("attempt to index field 'player' (a nil value)", ticked.stdout)
+
+
+@unittest.skipUnless(factorio_available(), "locked headless Factorio is not synced")
+class MultiSeedExportTest(unittest.TestCase):
+    def test_single_mod_dispatches_by_seed(self):
+        plans = [
+            Plan.load(common.ROOT / "plans/milestone0-burner.json"),
+            Plan.load(common.ROOT / "plans/milestone0-burner-3210708451.json"),
+        ]
+        prototypes = Prototypes.load()
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            # 1. Headless tastorio-runner executes the right seed's plan from one shared mod.
+            mod = export_multi_seed_mod(plans, work / "tastorio-src", prototypes, mod_name="multi-test", runner="tastorio")
+            for plan in plans:
+                save = headless.create_save(work, f"s{plan.seed}", seed=plan.seed, map_gen_settings=plan.map_gen_settings)
+                run = headless.run_benchmark(work, save, 4500, mods=[mod])
+                self.assertEqual(run.returncode, 0, run.stdout[-2000:])
+                events = [json.loads(line) for line in (run.script_output_dir / "trace.jsonl").read_text().splitlines() if line.strip()]
+                result = parse_trace(events)
+                self.assertEqual((result.completed, result.reason, result.warnings, result.errors), (True, "done", [], []))
+            # 2. FTG runner loads the multi-seed mod with zero Lua errors.
+            ftg_mod = export_multi_seed_mod(plans, work / "ftg-src", prototypes, mod_name="multi-ftg", runner="ftg")
+            save = headless.create_save(work, "ftg-multi", seed=plans[1].seed, map_gen_settings=plans[1].map_gen_settings, mods=[ftg_mod])
+            loaded = headless.run_benchmark(work, save, 0, mods=[ftg_mod])
+            self.assertEqual(loaded.returncode, 0, loaded.stdout[-2000:])
+            self.assertNotIn("Error", loaded.stdout)
