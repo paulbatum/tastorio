@@ -7,3 +7,5 @@
 ## Workflow notes
 
 - Whenever the user asks for a map exchange string, also copy it to the Windows clipboard via PowerShell piped on stdin (`powershell.exe -NoProfile -Command '$input | Set-Clipboard'`), since `>>>...<<<` would otherwise be parsed as redirection.
+- Long-running optimizers, searches, and verification runs should stream live progress (`print(..., flush=True)` and `python -u`) so stalls or infinite loops are caught early; check in every ~60s on background runs to confirm they are still making forward progress.
+- Keep search loops fast by using cheap travel approximations during exploration (`SimState(..., record_steps=False, fast_routing=True)`) and running exact A* routing only when replaying top finalists.

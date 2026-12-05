@@ -184,7 +184,7 @@ class SimState:
     """Stateful TAS compiler tracking simulated tick, inventory, crafts, and machine production."""
 
     def __init__(self, sites: Sites, prototypes: Prototypes, sites_after: Sites | None = None,
-                 route_cache: RouteCache | None = None, record_steps: bool = True):
+                 route_cache: RouteCache | None = None, record_steps: bool = True, fast_routing: bool = False):
         self.sites = sites
         self.sites_after = sites_after
         self.p = prototypes
@@ -192,6 +192,7 @@ class SimState:
         self.speed = prototypes.character.running_speed
         self.route_cache = route_cache or RouteCache(sites, sites_after, self.speed)
         self.record_steps = record_steps
+        self.fast_routing = fast_routing
         self.tick = 0
         self.walk_end = 0  # tick the current walk ends; `wait` overlaps with walking
         self.pos: Point = sites.spawn
@@ -259,10 +260,13 @@ class SimState:
     def walk_to(self, target: Point, comment: str = ""):
         if math.dist(self.pos, target) <= 0.1:
             return
-        waypoints, ticks = self.route_cache.route(self.pos, target, self.walk_blocked)
-        if self.record_steps:
-            for x, y in waypoints:
-                self.steps.append(Step("walk", x=x, y=y, comment=comment if (x, y) == target else "Walk around obstacles"))
+        if self.fast_routing and not self.record_steps:
+            ticks = math.ceil(walk_ticks(self.pos, target, self.speed) * 1.05)
+        else:
+            waypoints, ticks = self.route_cache.route(self.pos, target, self.walk_blocked)
+            if self.record_steps:
+                for x, y in waypoints:
+                    self.steps.append(Step("walk", x=x, y=y, comment=comment if (x, y) == target else "Walk around obstacles"))
         # `tick` stays at the walk's start so a following `wait` overlaps it; `_arrive` jumps to `walk_end`.
         self.walk_end = max(self.tick, self.walk_end) + ticks
         self.pos = target
@@ -300,6 +304,8 @@ class SimState:
                 continue
             self.inv[ing] = 0
             short = need - have
+            if ing not in self.p.recipes:
+                raise RuntimeError(f"missing {short} raw ingredient {ing} to craft {count}x {recipe}")
             sub_prod = self.p.recipes[ing].products[0][1]
             sub_times = math.ceil(short / sub_prod)
             total_ticks += self._consume_for_craft(ing, sub_times)

@@ -285,7 +285,7 @@ def extract_sites(seed_map: dict, prototypes: Prototypes) -> Sites:
     zone, crash_walk = _crash_site_tiles(prototypes)
     wrecks: list[Wreck] = []
     if seed_map.get("crash_site"):
-        crash_walk = set()
+        crash_walk = set(crash_walk)
         for row in seed_map["crash_site"]:
             items = row.get("items")
             wrecks.append(Wreck(row["name"], (float(row["x"]), float(row["y"])), dict(items) if isinstance(items, dict) else {}))
