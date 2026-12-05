@@ -185,7 +185,7 @@ class ModFilesTest(unittest.TestCase):
                              ["control.lua", "goals.lua", "info.json", "locale/en/locale.cfg", "settings.lua", "steps.lua", "variables.lua"])
             self.assertEqual((mod / "control.lua").read_bytes(), (common.ROOT / "mods/ftg-runner/control.lua").read_bytes())
             variables = (mod / "variables.lua").read_text()
-            for line in ('GOAL = "Any%"', "LOGLEVEL = 0", "PRINT_SAVEGAME = true", "PRINT_TECH = true", "PRINT_COMMENT = true",
+            for line in ('GOAL = "Any%"', "LOGLEVEL = 1", "PRINT_SAVEGAME = true", "PRINT_TECH = true", "PRINT_COMMENT = true",
                          "local tas_generator = {", '\tname = "Tastorio",', '\tversion = "0.1.0",', '\t\tname = "my-run",',
                          "\t\ttimestamp = ", "return tas_generator"):
                 self.assertIn(line, variables)

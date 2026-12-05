@@ -187,7 +187,7 @@ def ftg_goal(plan: Plan) -> str:
 
 def ftg_variables_lua(plan: Plan, tas_name: str, version: str) -> str:
     """variables.lua as FTG's GenerateScript::AddVariableFile writes it."""
-    settings = {"GOAL": ftg_goal(plan), "LOGLEVEL": 0, "PRINT_SAVEGAME": True, "PRINT_TECH": True, "PRINT_COMMENT": True}
+    settings = {"GOAL": ftg_goal(plan), "LOGLEVEL": 1, "PRINT_SAVEGAME": True, "PRINT_TECH": True, "PRINT_COMMENT": True}
     return "".join([
         "--[[ GENERATED FILE - do not modify this file as it is controlled from the FTG GUI ]]\n\n",
         *(f"{key} = {lua(value)}\n" for key, value in settings.items()),
