@@ -83,7 +83,7 @@ class Sites:
         return True
 
     def route(self, start: Point, end: Point) -> list[Point]:
-        """Walk targets from `start` to `end`: just `end` if the walk is clear, else a waypoint then `end`."""
+        """Walk targets from `start` to `end`: direct if clear, else 1-waypoint detour, else smoothed A*."""
         if self.walkable(start, end):
             return [end]
         xs = range(math.floor(min(start[0], end[0])) - 24, math.ceil(max(start[0], end[0])) + 25, 2)
@@ -93,6 +93,70 @@ class Sites:
         for waypoint in detours:
             if self.clear(waypoint) and self.walkable(start, waypoint) and self.walkable(waypoint, end):
                 return [waypoint, end]
+        try:
+            return self._astar_route(start, end, step=2)
+        except ValueError:
+            return self._astar_route(start, end, step=1)
+
+    def _astar_route(self, start: Point, end: Point, step: int = 2) -> list[Point]:
+        """Multi-waypoint A* on a coarse grid, smoothed with `walkable` line-of-sight."""
+        snap = lambda p: (round(p[0] / step) * step + 0.5, round(p[1] / step) * step + 0.5)
+        s0, g0 = snap(start), snap(end)
+        # Find nearest clear snapped nodes if start/end snap onto a blocked tile.
+        def nearest_clear(pt: Point, origin: Point) -> Point:
+            if self.clear(pt) and self.walkable(origin, pt):
+                return pt
+            for r in range(1, 6):
+                for dx in range(-r, r + 1):
+                    for dy in range(-r, r + 1):
+                        cand = (pt[0] + dx * step, pt[1] + dy * step)
+                        if self.clear(cand) and self.walkable(origin, cand):
+                            return cand
+            return pt
+
+        s_node = nearest_clear(s0, start)
+        g_node = nearest_clear(g0, end)
+        min_x = min(start[0], end[0]) - 48
+        max_x = max(start[0], end[0]) + 48
+        min_y = min(start[1], end[1]) - 48
+        max_y = max(start[1], end[1]) + 48
+
+        pq: list[tuple[float, float, Point]] = [(math.dist(s_node, g_node), 0.0, s_node)]
+        came: dict[Point, Point | None] = {s_node: None}
+        g_cost: dict[Point, float] = {s_node: 0.0}
+        nbrs = [(dx * step, dy * step) for dx in (-1, 0, 1) for dy in (-1, 0, 1) if dx or dy]
+
+        while pq:
+            _, cost, cur = heapq.heappop(pq)
+            if cur == g_node or self.walkable(cur, end):
+                # Reconstruct and greedily smooth waypoints.
+                raw = [end]
+                node: Point | None = cur
+                while node is not None:
+                    raw.append(node)
+                    node = came[node]
+                raw.append(start)
+                raw.reverse()
+                smoothed: list[Point] = []
+                i = 0
+                while i < len(raw) - 1:
+                    j = len(raw) - 1
+                    while j > i + 1 and not self.walkable(raw[i], raw[j]):
+                        j -= 1
+                    smoothed.append(raw[j])
+                    i = j
+                return smoothed
+            if cost > g_cost.get(cur, math.inf):
+                continue
+            for dx, dy in nbrs:
+                nxt = (cur[0] + dx, cur[1] + dy)
+                if not (min_x <= nxt[0] <= max_x and min_y <= nxt[1] <= max_y):
+                    continue
+                nc = cost + math.hypot(dx, dy)
+                if nc < g_cost.get(nxt, math.inf) and self.clear(nxt) and self.walkable(cur, nxt):
+                    g_cost[nxt] = nc
+                    came[nxt] = cur
+                    heapq.heappush(pq, (nc + math.dist(nxt, g_node), nc, nxt))
         raise ValueError(f"no clear walk from {start} to {end}")
 
 
@@ -120,14 +184,31 @@ def footprint(position: Point) -> list[Tile]:
     return [(x - 1, y - 1), (x, y - 1), (x - 1, y), (x, y)]
 
 
-def _terrain(seed_map: dict, prototypes: Prototypes) -> set[Tile]:
-    blocked = {(math.floor(t["x"]), math.floor(t["y"])) for t in seed_map.get("water_tiles", [])}
-    for row in seed_map.get("trees", []) + seed_map.get("rocks", []):
+def _terrain(seed_map: dict, prototypes: Prototypes) -> tuple[set[Tile], set[Tile]]:
+    """Return `(build_blocked, walk_blocked)` from water, trees, rocks, and cliffs.
+
+    Trees also block their `selection_box` for building so a tree canopy can never shadow a built machine
+    and intercept `update_selected_entity` during `put`/`take`.
+    """
+    walk = {(math.floor(t["x"]), math.floor(t["y"])) for t in seed_map.get("water_tiles", [])}
+    build = set(walk)
+    for row in seed_map.get("trees", []):
         entity = prototypes.entities.get(row["name"])
-        blocked.update(box_tiles(at(entity.collision_box if entity else ((-0.5, -0.5), (0.5, 0.5)), (row["x"], row["y"]))))
+        col = entity.collision_box if entity else ((-0.5, -0.5), (0.5, 0.5))
+        sel = entity.selection_box if entity else col
+        walk.update(box_tiles(at(col, (row["x"], row["y"]))))
+        build.update(box_tiles(at(col, (row["x"], row["y"]))))
+        build.update(box_tiles(at(sel, (row["x"], row["y"]))))
+    for row in seed_map.get("rocks", []):
+        entity = prototypes.entities.get(row["name"])
+        tiles = box_tiles(at(entity.collision_box if entity else ((-0.5, -0.5), (0.5, 0.5)), (row["x"], row["y"])))
+        walk.update(tiles)
+        build.update(tiles)
     for row in seed_map.get("cliffs", []):
-        blocked.update(box_tiles(at(CLIFF_BOX, (row["x"], row["y"]))))
-    return blocked
+        tiles = box_tiles(at(CLIFF_BOX, (row["x"], row["y"])))
+        walk.update(tiles)
+        build.update(tiles)
+    return build, walk
 
 
 @functools.cache
@@ -162,10 +243,13 @@ def _drills_nearest_first(tiles: list[Tile], spawn: Point):
         yield from sorted(corners, key=lambda c: (math.dist(c, spawn), c))
 
 
-def _slot(drill: Tile, name: str, resources: dict[Tile, str], blocked: set[Tile], spawn: Point, with_furnace: bool):
+def _slot(drill: Tile, name: str, resources: dict[Tile, str], amounts: dict[Tile, int], min_ore: int,
+          blocked: set[Tile], spawn: Point, with_furnace: bool):
     """The slot for a drill at `drill` with the furnace (if any) nearest spawn, and the tiles it covers."""
     drill_tiles = footprint(drill)
     if any(t in blocked or resources.get(t, name) != name for t in drill_tiles):
+        return None
+    if sum(amounts.get(t, 0) for t in drill_tiles if resources.get(t) == name) < min_ore:
         return None
     point = (float(drill[0]), float(drill[1]))
     if not with_furnace:
@@ -179,12 +263,15 @@ def _slot(drill: Tile, name: str, resources: dict[Tile, str], blocked: set[Tile]
     return None
 
 
-def _slots(name: str, resources: dict[Tile, str], tiles: list[Tile], blocked: set[Tile], spawn: Point, with_furnace: bool) -> list:
-    """Up to SLOTS_PER_RESOURCE non-overlapping slots on `name`, nearest spawn first."""
+def _slots(name: str, resources: dict[Tile, str], amounts: dict[Tile, int], tiles: list[Tile],
+           blocked: set[Tile], spawn: Point, with_furnace: bool) -> list:
+    """Up to SLOTS_PER_RESOURCE non-overlapping slots on `name`, nearest spawn first (skipping tiny edge specks)."""
+    # Prefer slots with >= 1000 ore so drills don't mine an edge tile dry mid-run; fall back on tiny synthetic maps.
+    min_ore = 1000 if any(amounts.get(t, 0) >= 1000 for t in tiles) else 1
     blocked = set(blocked)  # grows as slots claim tiles
     slots = []
     for drill in _drills_nearest_first(tiles, spawn):
-        if found := _slot(drill, name, resources, blocked, spawn, with_furnace):
+        if found := _slot(drill, name, resources, amounts, min_ore, blocked, spawn, with_furnace):
             slots.append(found[0])
             blocked.update(found[1])
             if len(slots) == SLOTS_PER_RESOURCE:
@@ -194,7 +281,7 @@ def _slots(name: str, resources: dict[Tile, str], tiles: list[Tile], blocked: se
 
 def extract_sites(seed_map: dict, prototypes: Prototypes) -> Sites:
     spawn = (float(seed_map["spawn"]["x"]), float(seed_map["spawn"]["y"]))
-    terrain = _terrain(seed_map, prototypes)
+    terrain_build, terrain_walk = _terrain(seed_map, prototypes)
     zone, crash_walk = _crash_site_tiles(prototypes)
     wrecks: list[Wreck] = []
     if seed_map.get("crash_site"):
@@ -205,8 +292,9 @@ def extract_sites(seed_map: dict, prototypes: Prototypes) -> Sites:
             if entity := prototypes.entities.get(row["name"]):
                 crash_walk.update(box_tiles(at(entity.collision_box, (row["x"], row["y"]))))
         wrecks.sort(key=lambda w: math.dist(w.position, spawn))
-    blocked = terrain | zone | crash_walk
+    blocked = terrain_build | zone | crash_walk
     resources = {(math.floor(r["x"]), math.floor(r["y"])): r["name"] for r in seed_map.get("resources", [])}
+    amounts = {(math.floor(r["x"]), math.floor(r["y"])): int(r.get("amount", 1000)) for r in seed_map.get("resources", [])}
     by_name: dict[str, list[Tile]] = {}
     for tile, name in resources.items():
         by_name.setdefault(name, []).append(tile)
@@ -216,7 +304,7 @@ def extract_sites(seed_map: dict, prototypes: Prototypes) -> Sites:
         return sorted(points, key=lambda p: math.dist(p, spawn))
 
     water = [(t["x"] + 0.5, t["y"] + 0.5) for t in seed_map.get("water_tiles", [])]
-    slots = lambda name, with_furnace=True: _slots(name, resources, by_name.get(name, []), blocked, spawn, with_furnace)
+    slots = lambda name, with_furnace=True: _slots(name, resources, amounts, by_name.get(name, []), blocked, spawn, with_furnace)
     return Sites(
         seed=seed_map.get("seed"),
         spawn=spawn,
@@ -230,5 +318,5 @@ def extract_sites(seed_map: dict, prototypes: Prototypes) -> Sites:
         nearest_water=min(water, key=lambda p: math.dist(p, spawn), default=None),
         wrecks=wrecks,
         blocked=frozenset(blocked),
-        walk_blocked=frozenset(terrain | crash_walk),
+        walk_blocked=frozenset(terrain_walk | crash_walk),
     )

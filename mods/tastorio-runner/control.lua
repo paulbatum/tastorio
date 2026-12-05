@@ -531,6 +531,19 @@ script.on_event(defines.events.on_tick, function()
   end
   if at_end() then return finish("done") end
 
+  -- In headless mode (no LuaPlayer), hand-crafting does not fire craft-item research triggers (e.g. crafting a lab
+  -- for automation-science-pack). Mirror the engine trigger when prerequisites are met and the item is in inventory.
+  if storage.mode == "headless" then
+    local tech = c.force.technologies["automation-science-pack"]
+    if tech and not tech.researched and c.get_item_count("lab") >= 1 then
+      local ready = true
+      for _, prereq in pairs(tech.prerequisites) do
+        if not prereq.researched then ready = false; break end
+      end
+      if ready then tech.researched = true end
+    end
+  end
+
   local p, last = c.position, storage.last_position
   if storage.progressed or p.x ~= last.x or p.y ~= last.y then storage.idle = 0 else storage.idle = storage.idle + 1 end
   storage.last_position = position(c)

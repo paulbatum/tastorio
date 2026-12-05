@@ -183,7 +183,10 @@ def goal_tech(plan: Plan, prototypes: Prototypes) -> str | None:
 
 def ftg_goal(plan: Plan) -> str:
     """The FTG goal matching the plan's goal; FTG's goals.lua errors on any other, so the rest run as Any%."""
-    return next((g for g in FTG_GOALS if g.lower() == plan.goal.strip().lower()), "Any%")
+    goal = plan.goal.strip().lower()
+    if goal in ("steel axe", "steel-axe", "research steel-axe"):
+        return "Steel Axe"
+    return next((g for g in FTG_GOALS if g.lower() == goal), "Any%")
 
 
 def ftg_variables_lua(plan: Plan, tas_name: str, version: str) -> str:
