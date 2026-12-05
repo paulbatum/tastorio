@@ -1,0 +1,8 @@
+{
+  "name": "seed-inspector",
+  "version": "0.1.0",
+  "title": "Seed Inspector",
+  "author": "tastorio",
+  "factorio_version": "2.1",
+  "dependencies": ["base"]
+}
