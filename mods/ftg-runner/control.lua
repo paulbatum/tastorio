@@ -1799,7 +1799,7 @@ local function set_quick_bar(event)
 		if set then
 			for key,val in pairs(set) do
 				local item = string.sub(val, 7, -2)-- removes "[item=" and "]"
-				if item ~= "" then player.set_quick_bar_slot((i-1)*10 + key, item) end
+				if item ~= "" then player.set_quick_bar_slot(item, i, key) end
 			end
 		end
 	end
@@ -1814,7 +1814,7 @@ local function on_set_quickbar(event)
 		local set = settings.global[settings_short..i]
 		local line = ""
 		for j = 1, 10 do
-			local slot = p.get_quick_bar_slot((i-1)*10 + j)
+			local slot = p.get_quick_bar_slot(i, j)
 			if slot then
 				line = line .. "[item=" .. slot.name .. "],"
 			else
