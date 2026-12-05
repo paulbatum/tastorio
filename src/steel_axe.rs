@@ -1,4 +1,4 @@
-//! Steel Axe% TAS plan compiler (port of `tastorio/steel_axe.py`) and the per-seed benchmark runner.
+//! Steel Axe% TAS plan compiler and the per-seed benchmark runner.
 //!
 //! [`build_steel_axe_plan`] runs [`optimize_steel_axe_schedule`] (beam search over atomic macro-tasks on the fast
 //! [`crate::sim::SimState`]) to choose the fastest task order, batching, and stone strategy, then replays the winning
@@ -59,7 +59,7 @@ pub fn format_diagnostic(d: &Diagnostic) -> String {
     format!("step {} {} {}: {}", d.step_index, severity_name(d.severity), d.code, d.message)
 }
 
-/// Solve, validate, and (unless `skip_headless`) verify one corpus seed, like `bench.py run_seed`.
+/// Solve, validate, and (unless `skip_headless`) verify one corpus seed for the benchmark.
 pub fn run_seed(seed: u64, beam_width: usize, max_ticks: i64, skip_headless: bool) -> SeedResult {
     let mut result = SeedResult::new(seed, "FAIL:inspect");
     let mut stage = "inspect";

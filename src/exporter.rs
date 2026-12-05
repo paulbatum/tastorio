@@ -1,7 +1,7 @@
 //! Compile plans to FTG-format `steps.lua`, package them as a runner mod, zip and install it, and parse the runner's
 //! trace.
 //!
-//! Port of `tastorio/exporter.py` (headless runs live in `headless.rs`). `emit_steps_lua` writes
+//! Headless runs live in `headless.rs`. `emit_steps_lua` writes
 //! `step[n] = {n, "<action>", <positional args>, <modifiers>}` lines ending in `{"break"}`. Two runners execute
 //! them: `ftg` (mods/ftg-runner/, needs a player; `mine` position 4 is a tick count, 1000 meaning "All") and
 //! `tastorio` (mods/tastorio-runner/, headless with a trace; `mine` position 4 is a tick limit and `amount = n`
@@ -84,7 +84,7 @@ pub enum Lua {
     Pos(Option<(f64, f64)>),
 }
 
-/// A Lua number: `math.huge` for infinity, integers without a fraction, else Python's float `repr`.
+/// A Lua number: `math.huge` for infinity, integers without a fraction, else the shortest round-trip float (see `pyjson::float_repr`).
 pub fn lua_number(value: f64) -> String {
     if value.is_infinite() {
         return if value > 0.0 { "math.huge".into() } else { "-math.huge".into() };
@@ -118,12 +118,12 @@ fn opt_str(value: Option<&str>) -> Lua {
     value.map_or(Lua::Nil, |s| Lua::Str(s.to_owned()))
 }
 
-/// Python's `value or default` for optional strings.
+/// `value`, or `default` when it is missing or empty.
 fn or_str<'a>(value: &'a Option<String>, default: &'a str) -> &'a str {
     value.as_deref().filter(|s| !s.is_empty()).unwrap_or(default)
 }
 
-/// Python's `value or default` for optional integers.
+/// `value`, or `default` when it is missing or zero.
 fn or_int(value: Option<i64>, default: i64) -> i64 {
     value.filter(|&v| v != 0).unwrap_or(default)
 }
@@ -157,7 +157,7 @@ type Args = (Vec<Lua>, Vec<(&'static str, Lua)>);
 struct Emitter<'a> {
     p: &'a Prototypes,
     runner: RunnerKind,
-    /// position -> (entity, direction), in insertion order like a Python dict.
+    /// position -> (entity, direction), in insertion order.
     placed: Vec<Placed>,
 }
 
@@ -408,7 +408,7 @@ pub fn ftg_variables_lua(plan: &Plan, tas_name: &str, version: &str) -> String {
     out
 }
 
-/// Options for [`export_mod`]; defaults match the Python keyword defaults.
+/// Options for [`export_mod`].
 #[derive(Debug, Clone)]
 pub struct ExportOptions {
     pub mod_name: String,
@@ -519,7 +519,7 @@ pub fn export_multi_seed_mod(plans: &[Plan], out_dir: impl AsRef<Path>, prototyp
     Ok(mod_dir)
 }
 
-/// Every file under `dir`, sorted by path components like Python's `sorted(Path.rglob("*"))`.
+/// Every file under `dir`, recursively, sorted by path components.
 fn files_under(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -813,38 +813,31 @@ mod tests {
         remove_dir_if_present(&out);
     }
 
-    /// Compare against the Python exporter when it can run (skipped otherwise).
-    fn python_steps_lua(plan: &Path, runner: &str) -> Option<String> {
-        let script = "import sys\nfrom tastorio.exporter import emit_steps_lua\nfrom tastorio.prototypes import Prototypes\n\
-                      from tastorio.steps import Plan\nsys.stdout.write(emit_steps_lua(Plan.load(sys.argv[1]), Prototypes.load(), sys.argv[2]))\n";
-        let output = std::process::Command::new("python3")
-            .args(["-c", script])
-            .arg(plan)
-            .arg(runner)
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .output()
-            .ok()?;
-        output.status.success().then(|| String::from_utf8(output.stdout).ok()).flatten()
-    }
+    /// sha256 and length of `steps.lua` for the checked-in plans (golden values; any change to the emitted Lua must be
+    /// deliberate and update these).
+    const STEPS_LUA_GOLDENS: [(&str, RunnerKind, &str, usize); 6] = [
+        ("plans/milestone1-steel-axe.json", RunnerKind::Ftg, "3c9a5b90ce2c56bf90bb34256954f337f99063eaa090c20ec73e173bf2ed0abe", 36009),
+        ("plans/milestone1-steel-axe.json", RunnerKind::Tastorio, "5e885ee653a8c64ff9a74281c52a9eaafc78c3513ca03038331a37e5489a8f11", 36163),
+        ("plans/milestone0-burner.json", RunnerKind::Ftg, "f637e742d73e92cfd7811f8567d649fa88ae7e4d72cacb36816c75aae37bd247", 9841),
+        ("plans/milestone0-burner.json", RunnerKind::Tastorio, "8755f61aaecb3c7bdd5c211685de7b409702b1a8411851585d771ee3960a36de", 10091),
+        ("plans/demo-hello.json", RunnerKind::Ftg, "82c3e0365ea227ddeded71a7be6e8ab5de47dfd97be69824d477185db80b2fa3", 1175),
+        ("plans/demo-hello.json", RunnerKind::Tastorio, "49dbafe80bd90260f11e0af41c2152b1c36728459f911789320284e85c5d42b7", 1192),
+    ];
 
     #[test]
-    fn milestone_plan_matches_python_exporter() {
+    fn milestone_plans_match_golden_steps_lua() {
         let Some(p) = protos() else { return };
-        for name in ["plans/milestone1-steel-axe.json", "plans/milestone0-burner.json", "plans/demo-hello.json"] {
+        for (name, runner, digest, len) in STEPS_LUA_GOLDENS {
             let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
-            let Ok(plan) = Plan::load(&path) else { continue };
-            for runner in [RunnerKind::Ftg, RunnerKind::Tastorio] {
-                let lua = emit_steps_lua(&plan, p, runner).unwrap();
-                assert!(lua.starts_with("local step = {}\n\nstep[1] = {1, "));
-                assert!(lua.ends_with(&format!("step[{}] = {{\"break\"}}\n\nreturn step\n", plan.steps.len() + 1)));
-                match python_steps_lua(&path, runner.as_str()) {
-                    Some(expected) => assert_eq!(lua, expected, "{name} ({runner})"),
-                    None => eprintln!("python exporter unavailable; skipping parity check for {name}"),
-                }
-            }
-            if name.contains("milestone1") {
+            let plan = Plan::load(&path).unwrap();
+            let lua = emit_steps_lua(&plan, p, runner).unwrap();
+            assert!(lua.starts_with("local step = {}\n\nstep[1] = {1, "));
+            assert!(lua.ends_with(&format!("step[{}] = {{\"break\"}}\n\nreturn step\n", plan.steps.len() + 1)));
+            assert_eq!(lua, emit_steps_lua(&plan, p, runner).unwrap(), "{name} ({runner}) is not deterministic");
+            assert_eq!((crate::resources::sha256_hex(lua.as_bytes()).as_str(), lua.len()), (digest, len), "{name} ({runner})");
+            if name.contains("milestone1") && runner == RunnerKind::Tastorio {
                 let out = temp_dir("milestone");
-                let options = ExportOptions { runner: RunnerKind::Tastorio, ..Default::default() };
+                let options = ExportOptions { runner, ..Default::default() };
                 let mod_dir = export_mod(&plan, &out, p, &options).unwrap();
                 let variables = std::fs::read_to_string(mod_dir.join("variables.lua")).unwrap();
                 assert!(variables.contains("GOAL_TECH = \"steel-axe\""));

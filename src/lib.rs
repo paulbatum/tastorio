@@ -7,6 +7,7 @@ pub mod blocks;
 pub mod exporter;
 pub mod headless;
 pub mod prototypes;
+pub mod resources;
 pub mod scheduler;
 pub mod sim;
 pub mod sites;

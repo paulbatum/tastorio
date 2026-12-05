@@ -1,6 +1,4 @@
 //! Loading `data-raw-dump.json` into `Prototypes`, plus lookups (placed entity, handcraftable, inventory slots).
-//!
-//! Port of `tastorio/prototypes.py`.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -289,7 +287,7 @@ impl Prototypes {
         Self::from_raw(serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?)
     }
 
-    /// The default dump, loaded once per process (Python's `functools.cache`).
+    /// The default dump, loaded once per process.
     pub fn shared() -> Result<&'static Prototypes> {
         static SHARED: OnceLock<std::result::Result<Prototypes, String>> = OnceLock::new();
         SHARED.get_or_init(|| Self::load().map_err(|e| format!("{e:#}"))).as_ref().map_err(|e| anyhow!("{e}"))

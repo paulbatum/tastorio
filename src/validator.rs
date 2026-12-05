@@ -1,6 +1,6 @@
 //! Offline plan validation producing `Diagnostic`s, plus box geometry helpers.
 //!
-//! Port of `tastorio/validator.py`: fast pre-flight checks for a plan covering names, reach, placement, seed-map
+//! Fast pre-flight checks for a plan covering names, reach, placement, seed-map
 //! obstacles, recipe unlocks, and an approximate inventory.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -103,7 +103,7 @@ fn tile_box(x: i32, y: i32) -> Box2D {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Formatting helpers mirroring the Python messages
+// Formatting helpers for diagnostic messages
 // ---------------------------------------------------------------------------------------------------------------
 
 fn kind_name(kind: StepKind) -> String {
@@ -113,7 +113,7 @@ fn kind_name(kind: StepKind) -> String {
     }
 }
 
-/// Python `repr(float)`.
+/// A float with `.0` on integral values below 1e16, and `inf`/`-inf`/`nan` (Python `repr(float)` style).
 fn py_float(v: f64) -> String {
     if v.is_infinite() {
         return if v > 0.0 { "inf".into() } else { "-inf".into() };
@@ -124,7 +124,7 @@ fn py_float(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e16 { format!("{v:.1}") } else { format!("{v}") }
 }
 
-/// Python `format(v, "g")`: 6 significant digits, trailing zeros stripped.
+/// `%g`-style: 6 significant digits, trailing zeros stripped, scientific outside 1e-4..1e6.
 fn py_g(v: f64) -> String {
     if v.is_infinite() {
         return if v > 0.0 { "inf".into() } else { "-inf".into() };
@@ -153,7 +153,7 @@ fn py_point(p: Point) -> String {
     format!("({}, {})", py_float(p.x), py_float(p.y))
 }
 
-/// Python `repr` of a JSON value (dicts with single-quoted keys).
+/// A JSON value in Python literal style (`None`, `True`, single-quoted strings and keys), for messages.
 fn py_repr(value: &Value) -> String {
     match value {
         Value::Null => "None".into(),
@@ -729,7 +729,7 @@ fn step_position(step: &Step) -> Point {
     Point::new(step.x.unwrap_or_default(), step.y.unwrap_or_default())
 }
 
-/// Python's `step.amount or 1`.
+/// `step.amount`, or 1 when it is missing or zero.
 fn amount_or_one(step: &Step) -> f64 {
     match step.amount {
         Some(a) if a != 0 => a as f64,
@@ -980,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn python_formatting() {
+    fn formatting() {
         assert_eq!(py_g(10.0), "10");
         assert_eq!(py_g(2.5), "2.5");
         assert_eq!(py_g(-0.58203125), "-0.582031");

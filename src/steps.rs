@@ -1,7 +1,7 @@
-//! The plan IR: step validation plus loading and saving plans in the exact JSON layout `tastorio/steps.py` writes
-//! (header indented by one space, then one compact step per line).
+//! The plan IR: step validation plus loading and saving plans in a byte-stable JSON layout (header indented by one
+//! space, then one compact step per line).
 //!
-//! Port of `tastorio/steps.py`. The `Step`/`Plan` types live in `types.rs`.
+//! The `Step`/`Plan` types live in `types.rs`.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -96,7 +96,7 @@ pub fn fields(kind: StepKind) -> &'static [&'static str] {
     }
 }
 
-/// Python's `repr` of a tuple of strings, for error messages.
+/// A tuple of strings as `('a', 'b')`, for error messages.
 fn py_tuple(values: &[&str]) -> String {
     format!("({})", values.iter().map(|v| format!("'{v}'")).collect::<Vec<_>>().join(", "))
 }
@@ -162,11 +162,12 @@ impl Plan {
     }
 }
 
-/// JSON text formatted like Python's `json.dumps` (`ensure_ascii`, `repr`-style floats, `", "`/`": "` separators).
+/// Compact JSON with `", "`/`": "` separators, non-ASCII escaped as `\uXXXX`, and floats as below (the layout of
+/// Python's `json.dumps` defaults).
 pub mod pyjson {
     use super::*;
 
-    /// Python's `repr(float)`: shortest round-trip digits, `.0` on integers, exponent outside `1e-4..1e16`.
+    /// Shortest round-trip digits, `.0` on integral values, exponent form (`1e-05`, `1e+16`) outside `1e-4..1e16`.
     pub fn float_repr(value: f64) -> String {
         if value.is_nan() {
             return "NaN".into();
@@ -289,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn float_repr_matches_python() {
+    fn float_repr_golden() {
         let cases = [
             (3.0, "3.0"),
             (-11.0, "-11.0"),
@@ -310,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn dumps_matches_python() {
+    fn dumps_golden() {
         let value: Value = serde_json::from_str(r#"{"a": [1, 2.5, "é\n"], "b": {}, "c": [], "d": null, "e": 6}"#).unwrap();
         assert_eq!(pyjson::dumps(&value), r#"{"a": [1, 2.5, "\u00e9\n"], "b": {}, "c": [], "d": null, "e": 6}"#);
         assert_eq!(
@@ -364,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn python_written_plans_round_trip_byte_exact() {
+    fn checked_in_plans_round_trip_byte_exact() {
         for name in ["plans/milestone1-steel-axe.json", "plans/milestone0-burner.json", "plans/milestone1-steel-axe-3210708451.json"] {
             let Some(path) = fixture(name) else { continue };
             let text = std::fs::read_to_string(&path).unwrap();

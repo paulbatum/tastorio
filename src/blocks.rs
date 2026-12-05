@@ -1,7 +1,7 @@
 //! Seed-agnostic build blocks placed on `Sites`: steam power with labs and assemblers, a self-feeding burner coal
 //! loop, and a row of stone furnaces.
 //!
-//! Port of `tastorio/blocks.py`. Each finder returns entity placements plus one clear `stand` point from which the
+//! Each finder returns entity placements plus one clear `stand` point from which the
 //! character reaches every entity (`reach_distance - REACH_MARGIN` to the entity's position). Positions are entity
 //! centres, as in Factorio: 2x2 entities sit on tile corners, odd-sized ones on tile centres.
 
@@ -61,7 +61,7 @@ pub fn shift(point: Point, offset: Point) -> Point {
     Point::new(point.x + offset.x, point.y + offset.y)
 }
 
-/// `box` rotated clockwise from north to `direction` (validator.py `rotate`).
+/// `box` rotated clockwise from north to `direction` (see `validator::rotate`).
 pub fn rotate(b: Box2D, direction: Option<Direction>) -> Box2D {
     let mut corners = [b.left_top, b.right_bottom];
     for _ in 0..direction.unwrap_or_default().quarter_turns() {
@@ -511,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn corpus_346705522_blocks_match_python() {
+    fn corpus_346705522_blocks_golden() {
         use Direction::*;
         let Some((p, map, s)) = corpus(346705522) else { return };
         let c2 = find_coal_loop(&s, &map, p, 2).unwrap();
@@ -566,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn corpus_785026941_blocks_match_python() {
+    fn corpus_785026941_blocks_golden() {
         use Direction::*;
         let Some((p, map, s)) = corpus(785026941) else { return };
         let c2 = find_coal_loop(&s, &map, p, 2).unwrap();

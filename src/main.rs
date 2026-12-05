@@ -8,11 +8,14 @@ use serde_json::Value;
 use tastorio::bench::{self, BenchConfig};
 use tastorio::exporter::{ExportOptions, RunnerKind, export_mod, zip_mod};
 use tastorio::headless;
+use tastorio::resources::{self, Resources};
+use tastorio::scheduler::{optimize_steel_axe_schedule, replay_schedule};
 use tastorio::steel_axe::{self, VERIFY_STALL_TICKS, VERIFY_TICKS};
+use tastorio::trace_diff;
 use tastorio::types::{Plan, Prototypes, SeedMap, Severity};
 use tastorio::validator::validate_plan;
 
-/// Native tastorio: Steel Axe% search, plan validation, export, and benchmarking.
+/// Tastorio: Factorio speedrun planning — Steel Axe% search, plan validation, export, headless runs, and resources.
 #[derive(Parser)]
 #[command(name = "tastorio", version)]
 struct Cli {
@@ -79,6 +82,72 @@ enum Command {
         #[arg(long)]
         zip: bool,
     },
+    /// Dump the starting area of a seed as JSON (runs the seed inspector headless).
+    Inspect {
+        #[arg(long)]
+        seed: u64,
+        /// Half-width of the square around spawn, in tiles.
+        #[arg(long, default_value_t = 128)]
+        radius: u32,
+        /// Write the full JSON here.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// map-gen-settings JSON file.
+        #[arg(long)]
+        map_gen_settings: Option<PathBuf>,
+    },
+    /// Compare the sim's predicted step timings against a headless run of the Steel Axe% plan.
+    TraceDiff {
+        #[arg(long)]
+        seed: u64,
+        /// map-gen-settings JSON file.
+        #[arg(long)]
+        map_gen_settings: Option<PathBuf>,
+        /// Reuse an existing seed-map JSON.
+        #[arg(long)]
+        seed_map: Option<PathBuf>,
+        #[arg(long, default_value_t = 20)]
+        beam_width: usize,
+        /// Headless tick cap.
+        #[arg(long, default_value_t = VERIFY_TICKS)]
+        ticks: i64,
+        #[arg(long, default_value_t = VERIFY_STALL_TICKS)]
+        stall_ticks: i64,
+        /// Analyze this trace.jsonl instead of running headless.
+        #[arg(long)]
+        trace: Option<PathBuf>,
+        /// Write the headless run's trace.jsonl here.
+        #[arg(long)]
+        save_trace: Option<PathBuf>,
+        /// Also write the report as JSON.
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+    /// Acquire, verify, and index the version-locked Factorio resources.
+    Resources {
+        #[command(subcommand)]
+        command: ResourcesCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ResourcesCommand {
+    /// Download and extract the locked resources.
+    Sync {
+        #[arg(long, value_parser = ["api", "headless"])]
+        only: Option<String>,
+    },
+    /// Check installed resources against the lock, offline.
+    Verify,
+    /// Generate data.raw and prototype locale.
+    Dump {
+        #[arg(long, value_parser = ["base", "space-age"])]
+        profile: String,
+    },
+    /// Write locator indexes for the API and any dumps.
+    Index,
+    /// Re-lock to another exact game version.
+    Lock { version: String },
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &PathBuf) -> Result<T> {
@@ -135,6 +204,62 @@ fn steel_axe_command(
     Ok(ExitCode::SUCCESS)
 }
 
+fn trace_diff_command(
+    seed: u64,
+    map_gen_settings: Option<PathBuf>,
+    seed_map: Option<PathBuf>,
+    beam_width: usize,
+    ticks: i64,
+    stall_ticks: i64,
+    trace: Option<PathBuf>,
+    save_trace: Option<PathBuf>,
+    json: Option<PathBuf>,
+) -> Result<ExitCode> {
+    let settings: Option<Value> = map_gen_settings.as_ref().map(read_json).transpose()?;
+    let prototypes = Prototypes::shared()?;
+    println!("Loading seed map...");
+    let seed_map: SeedMap = match &seed_map {
+        Some(path) => read_json(path)?,
+        None => headless::inspect_seed(seed, 128, settings.as_ref(), None)?,
+    };
+    println!("Searching schedules...");
+    let result = optimize_steel_axe_schedule(&seed_map, prototypes, beam_width, true)?;
+    let run = match &trace {
+        Some(path) => trace_diff::read_trace(path)?,
+        None => {
+            let plan = replay_schedule(&result, prototypes, settings)?;
+            println!("Running {} steps headless...", plan.steps.len());
+            let run = steel_axe::run_plan_headless(&plan, ticks, prototypes, stall_ticks)?;
+            if let Some(path) = &save_trace {
+                let lines: String = run.events.iter().map(|e| e.to_string() + "\n").collect();
+                headless::write_atomic(path, lines)?;
+            }
+            run
+        }
+    };
+    let report = trace_diff::analyze_run(&result, prototypes, &run)?;
+    println!("{}", trace_diff::format_report(&report));
+    if let Some(path) = &json {
+        headless::write_atomic(path, headless::to_json_indented(&report.to_json(), 1)? + "\n")?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn resources_command(command: ResourcesCommand) -> Result<ExitCode> {
+    let resources = Resources::default();
+    match command {
+        ResourcesCommand::Sync { only } => resources::sync(&resources, only.as_deref())?,
+        ResourcesCommand::Verify => {
+            resources::verify(&resources)?;
+            println!("OK: resources match {}", resources.lock_path().display());
+        }
+        ResourcesCommand::Dump { profile } => resources::dump(&resources, &profile)?,
+        ResourcesCommand::Index => resources::index(&resources)?,
+        ResourcesCommand::Lock { version } => resources::lock_version(&resources, &version)?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
@@ -172,6 +297,16 @@ fn run() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Inspect { seed, radius, out, map_gen_settings } => {
+            let settings: Option<Value> = map_gen_settings.as_ref().map(read_json).transpose()?;
+            let seed_map = headless::inspect_seed_raw(seed, radius, settings.as_ref(), out.as_deref())?;
+            println!("{}", headless::to_json_indented(&headless::inspect_summary(&seed_map), 1)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::TraceDiff { seed, map_gen_settings, seed_map, beam_width, ticks, stall_ticks, trace, save_trace, json } => {
+            trace_diff_command(seed, map_gen_settings, seed_map, beam_width, ticks, stall_ticks, trace, save_trace, json)
+        }
+        Command::Resources { command } => resources_command(command),
     }
 }
 

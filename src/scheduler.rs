@@ -1,4 +1,4 @@
-//! Two-level hybrid schedule optimizer for Steel Axe% (port of `tastorio/scheduler.py`).
+//! Two-level hybrid schedule optimizer for Steel Axe%.
 //!
 //! Level 1 generates a small candidate set of macro configurations (iron/copper/lab/steel-furnace counts, rocks-only
 //! vs stone drills) from the seed's sites. Level 2 runs, for each candidate in parallel, a beam search over atomic
@@ -139,7 +139,7 @@ pub enum Task {
     SmeltSteelAndFinish,
 }
 
-/// Python `repr` of the task dataclasses.
+/// Tasks as `Name(field=value, ...)`, with booleans as `True`/`False` and strings single-quoted.
 impl fmt::Display for Task {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let b = |v: bool| if v { "True" } else { "False" };
@@ -246,7 +246,7 @@ pub struct ScheduleSearchResult {
 // Geometry helpers (baseline.approach, burner.loot_point)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Python's `round(v, 2)`.
+/// `v` rounded to 2 decimal places.
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
@@ -1152,7 +1152,7 @@ fn beam_search(
         if beam.is_empty() {
             break;
         }
-        // Insertion-ordered map: a better state for a key replaces the old one in place, like a Python dict.
+        // Insertion-ordered map: a better state for a key replaces the old one in place.
         let mut next: Vec<BeamEntry<'_>> = Vec::new();
         let mut index: FxHashMap<ProgressKey, usize> = FxHashMap::default();
         for (_, mut sim, prog, tasks) in beam {
@@ -1447,7 +1447,7 @@ mod tests {
     }
 
     #[test]
-    fn task_repr_matches_python() {
+    fn task_display_golden() {
         assert_eq!(Task::MineOre { item: Ore::Coal, count: 24 }.to_string(), "MineOre(item='coal', count=24)");
         assert_eq!(Task::LoadRedScience { wait_all: false }.to_string(), "LoadRedScience(wait_all=False)");
         assert_eq!(Task::ChopTree.to_string(), "ChopTree()");

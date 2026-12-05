@@ -1,4 +1,4 @@
-//! Shared core types. JSON shapes mirror the Python package (`tastorio/*.py`) and the files it reads and writes:
+//! Shared core types, with JSON shapes matching the files the crate reads and writes:
 //! plans (`plans/*.json`), seed maps (`runs/corpus/seed-*.json`), and bench reports (`runs/corpus/*.json`).
 
 use std::collections::BTreeMap;
@@ -57,7 +57,7 @@ impl Tile {
     }
 }
 
-/// An axis-aligned box: Python's `Box = ((left, top), (right, bottom))`.
+/// An axis-aligned box from `left_top` to `right_bottom`.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Box2D {
     pub left_top: Point,
@@ -112,7 +112,7 @@ impl fmt::Display for Direction {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Plan IR (tastorio/steps.py)
+// Plan IR
 // ---------------------------------------------------------------------------------------------------------------
 
 /// Step kinds (`steps.FIELDS`). Serialised in snake_case, e.g. `cancel_craft`.
@@ -155,9 +155,9 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// One plan step. Matches `steps.Step`: only `kind` plus non-default fields are serialised, in field order.
+/// One plan step. Only `kind` plus non-default fields are serialised, in field order.
 /// Enumerated string fields (`direction`, `inventory`, priorities, `acceleration`, `steering`) stay strings so
-/// that `steps.rs` can validate them against the Python allow-lists and report the same errors.
+/// that `steps.rs` can validate them against its allow-lists and report readable errors.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
@@ -262,7 +262,7 @@ pub struct Plan {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Seed map (runs/corpus/seed-*.json, written by tools/headless.py inspect_seed)
+// Seed map (runs/corpus/seed-*.json, written by headless::inspect_seed)
 // ---------------------------------------------------------------------------------------------------------------
 
 /// Factorio's `table_to_json` writes an empty table as `[]`, so accept either a list or a map.
@@ -395,7 +395,7 @@ pub struct SeedMap {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Prototypes (tastorio/prototypes.py, from data-raw-dump.json)
+// Prototypes (from data-raw-dump.json)
 // ---------------------------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
@@ -472,7 +472,7 @@ pub struct Prototypes {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Sites (tastorio/sites.py)
+// Sites
 // ---------------------------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
@@ -519,7 +519,7 @@ pub struct Sites {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Blocks (tastorio/blocks.py)
+// Blocks
 // ---------------------------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
@@ -566,7 +566,7 @@ pub struct FurnaceRow {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Validator (tastorio/validator.py)
+// Validator
 // ---------------------------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -585,10 +585,10 @@ pub struct Diagnostic {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Headless run (tastorio/exporter.py RunResult) and bench (tastorio/bench.py)
+// Headless run and bench
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Parsed runner trace. `summary()` in Python is this struct serialised without `events`.
+/// Parsed runner trace. Its summary is this struct serialised without `events`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunResult {
     pub completed: bool,

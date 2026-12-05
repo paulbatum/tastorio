@@ -1,6 +1,6 @@
 //! Comparing simulated timings against headless runner traces.
 //!
-//! Port of `tastorio/trace_diff.py`. `analyze` aligns per-step predicted completion ticks (`PredictedStep`, produced
+//! `analyze` aligns per-step predicted completion ticks (`PredictedStep`, produced
 //! by replaying a schedule on the sim) with the runner's `step` events (`step_index` -> `tick`) and returns a
 //! `TraceReport`: a per-task time table, a time-by-category breakdown, signed drift (`real - sim`) by step kind, the
 //! biggest single-step drifts, and the point where a stalled or warning run diverged. `format_report` renders it.
@@ -12,11 +12,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 
-use crate::types::{RunResult, StepKind};
+use crate::scheduler::{Progress, ScheduleSearchResult, execute_task};
+use crate::sim::SimState;
+use crate::sites::walk_ticks;
+use crate::types::{Point, Prototypes, RunResult, Step, StepKind};
 
 pub const ONE_TICK_KINDS: [StepKind; 7] =
     [StepKind::Build, StepKind::Put, StepKind::Take, StepKind::Recipe, StepKind::Craft, StepKind::Tech, StepKind::Pause];
@@ -31,7 +34,7 @@ pub fn kind_name(kind: StepKind) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Trace parsing (tastorio/exporter.py parse_trace)
+// Trace parsing
 // ---------------------------------------------------------------------------------------------------------------
 
 fn event_name(e: &Value) -> &str {
@@ -81,6 +84,137 @@ pub fn parse_trace(events: Vec<Value>) -> RunResult {
         final_inventory,
         events,
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Sim replay with per-step predicted ticks
+// ---------------------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct StepRecord {
+    kind: StepKind,
+    comment: Option<String>,
+    task_index: usize,
+    done: Option<i64>,
+    walk: i64,
+}
+
+/// `SimState::tracer` hook: records when each emitted step should complete in the runner.
+#[derive(Debug, Clone, Default)]
+pub struct StepRecorder {
+    /// Task the steps being emitted belong to.
+    pub task_index: usize,
+    records: Vec<StepRecord>,
+    /// Record of a step that completes at the next `sync_crafts` (or task end).
+    open: Option<usize>,
+}
+
+impl StepRecorder {
+    fn prev_done(&self) -> i64 {
+        self.records.last().and_then(|r| r.done).unwrap_or(0)
+    }
+
+    /// Called as step `index` is emitted, with the sim's tick and walk arrival at that moment.
+    pub fn on_step(&mut self, step: &Step, index: usize, tick: i64, walk_end: i64) {
+        self.close_open(tick);
+        debug_assert_eq!(index, self.records.len(), "tracer must be attached before any step is emitted");
+        let prev = self.prev_done();
+        let (done, walk) = match step.kind {
+            // The runner's walk step completes once the previous walk has arrived.
+            StepKind::Walk => {
+                let done = tick.max(walk_end);
+                (Some(done), (done - prev).max(0))
+            }
+            StepKind::Craft => (Some(tick + 1), (tick - prev).max(0)),
+            StepKind::Tech | StepKind::Pause => (Some(tick), (tick - prev).max(0)),
+            // wait, mine, build, put, take, recipe: tick advances, then `sync_crafts` runs.
+            _ => {
+                self.open = Some(index);
+                (None, (tick - prev).max(0))
+            }
+        };
+        self.records.push(StepRecord {
+            kind: step.kind,
+            comment: step.comment.clone(),
+            task_index: self.task_index,
+            done,
+            walk,
+        });
+    }
+
+    /// One `walk_to` emits a walk step per waypoint (records `first..`). Each completes, i.e. starts walking, once the
+    /// previous leg has arrived: the step for waypoint `k` completes on arrival at waypoint `k - 1`.
+    pub fn walk_legs(&mut self, first: usize, start: Point, waypoints: &[Point], speed: f64) {
+        let mut from = start;
+        for (k, &to) in waypoints.iter().enumerate().take(waypoints.len().saturating_sub(1)) {
+            let prev_done = self.records[first + k].done.unwrap_or(0);
+            let rec = &mut self.records[first + k + 1];
+            let leg = walk_ticks(from, to, speed);
+            rec.done = Some(prev_done + leg);
+            rec.walk = leg;
+            from = to;
+        }
+    }
+
+    /// Complete the open step at `tick`.
+    pub fn close_open(&mut self, tick: i64) {
+        if let Some(i) = self.open.take() {
+            self.records[i].done = Some(tick);
+        }
+    }
+
+    fn into_predictions(self) -> Vec<PredictedStep> {
+        self.records
+            .into_iter()
+            .enumerate()
+            .map(|(index, r)| PredictedStep {
+                index,
+                kind: r.kind,
+                comment: r.comment,
+                task_index: r.task_index,
+                sim_done: r.done.unwrap_or(0),
+                sim_walk: r.walk,
+            })
+            .collect()
+    }
+}
+
+/// Replay `result.tasks` exactly as `replay_schedule` does (exact routing, recorded steps), returning predicted
+/// steps, task spans, and the sim's research completion ticks.
+pub fn replay_predictions(
+    result: &ScheduleSearchResult,
+    prototypes: &Prototypes,
+) -> Result<(Vec<PredictedStep>, Vec<TaskSpan>, BTreeMap<String, i64>)> {
+    let layout = &*result.layout;
+    let mut sim = SimState::new(&layout.route_cache, prototypes, true, false);
+    sim.tracer = Some(Box::default());
+    let mut prog = Progress::default();
+    let mut spans = Vec::with_capacity(result.tasks.len());
+    for (i, &task) in result.tasks.iter().enumerate() {
+        if let Some(t) = sim.tracer.as_deref_mut() {
+            t.task_index = i;
+        }
+        let first = sim.steps.len();
+        prog = execute_task(&mut sim, &prog, task, layout, &result.config)
+            .map_err(|e| anyhow!("replay failed at task {i} ({task}): {e}"))?;
+        let tick = sim.tick;
+        if let Some(t) = sim.tracer.as_deref_mut() {
+            t.close_open(tick);
+        }
+        spans.push(TaskSpan { index: i, name: task.to_string(), first_step: first, end_step: sim.steps.len() });
+    }
+    let research = ["automation", "steel-processing"]
+        .into_iter()
+        .filter_map(|tech| Some((tech.to_string(), sim.tech_done_tick(tech)?)))
+        .collect();
+    let preds = sim.tracer.take().map(|t| t.into_predictions()).unwrap_or_default();
+    Ok((preds, spans, research))
+}
+
+/// Replay `result` on the sim and align it with the runner trace `run`.
+pub fn analyze_run(result: &ScheduleSearchResult, prototypes: &Prototypes, run: &RunResult) -> Result<TraceReport> {
+    let (preds, spans, research) = replay_predictions(result, prototypes)?;
+    Ok(analyze(&preds, &spans, run, Some(&research)))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -403,7 +537,7 @@ pub fn analyze(
     }
 }
 
-/// Python-style `items[start:end]` with clamping.
+/// `items[start..end]`, with both bounds clamped to the slice.
 fn slice<T>(items: &[T], start: usize, end: usize) -> &[T] {
     let end = end.min(items.len());
     &items[start.min(end)..end]
@@ -839,5 +973,47 @@ mod tests {
         assert_eq!(report.sim_final_tick, 0);
         assert!(report.categories.is_empty() && report.steps.is_empty());
         let _ = format_report(&report);
+    }
+
+    /// Replays a searched schedule on a corpus seed and checks it against golden values.
+    #[test]
+    fn replay_predictions_on_corpus_seed() {
+        let seed = 346705522;
+        let path = crate::bench::corpus_dir().join(format!("seed-{seed}.json"));
+        let (Ok(p), true) = (Prototypes::shared(), path.exists()) else { return };
+        let seed_map = crate::bench::cached_seed_map(seed, None).unwrap();
+        let result = crate::scheduler::optimize_steel_axe_schedule(&seed_map, p, 4, false).unwrap();
+        let plan = crate::scheduler::replay_schedule(&result, p, None).unwrap();
+        let (preds, spans, research) = replay_predictions(&result, p).unwrap();
+
+        assert_eq!(preds.len(), plan.steps.len());
+        for (i, (pred, step)) in preds.iter().zip(&plan.steps).enumerate() {
+            assert_eq!((pred.index, pred.kind, &pred.comment), (i, step.kind, &step.comment));
+            assert!(pred.sim_walk >= 0);
+        }
+        assert!(preds.windows(2).all(|w| w[0].sim_done <= w[1].sim_done), "sim_done is non-decreasing");
+        assert_eq!(spans.len(), result.tasks.len());
+        let mut next = 0;
+        for (i, span) in spans.iter().enumerate() {
+            assert_eq!((span.index, span.first_step), (i, next));
+            assert_eq!(span.name, result.tasks[i].to_string());
+            assert!(preds[span.first_step..span.end_step].iter().all(|p| p.task_index == i));
+            next = span.end_step;
+        }
+        assert_eq!(next, preds.len());
+        assert_eq!(preds.last().map(|p| p.sim_done), crate::scheduler::exact_replay_ticks(&result, p));
+
+        // Golden values.
+        assert_eq!((result.tasks.len(), preds.len()), (27, 624));
+        assert_eq!(preds.last().unwrap().sim_done, 49294);
+        assert_eq!(research, BTreeMap::from([("steel-processing".to_string(), 45261)]));
+        let walk = |i: usize| (preds[i].kind, preds[i].sim_done, preds[i].sim_walk);
+        assert_eq!(walk(7), (Walk, 364, 203));
+        assert_eq!(walk(8), (Walk, 378, 14));
+        assert_eq!(walk(9), (Mine, 745, 7));
+
+        let report = analyze_run(&result, p, &parse_trace(vec![json!({"event": "start", "tick": 0})])).unwrap();
+        assert_eq!(report.sim_final_tick, 49294);
+        assert_eq!(report.tasks.len(), 27);
     }
 }

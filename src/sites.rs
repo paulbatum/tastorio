@@ -1,10 +1,11 @@
 //! Extracting `Sites` (slots, obstacles, routing) from a `SeedMap`.
 //!
-//! Port of `tastorio/sites.py`. Obstacles (water, trees, rocks, cliffs, and the freeplay crash site) are rasterised
+//! Obstacles (water, trees, rocks, cliffs, and the freeplay crash site) are rasterised
 //! into sets of blocked tiles, so every placement check is a handful of set lookups. Drill positions are tile
 //! corners: a 2x2 entity at `(dx, dy)` covers tiles `dx-1..dx` by `dy-1..dy`.
 //!
-//! Orderings (sorts, heaps, `min`) mirror the Python exactly, ties included, so both produce the same sites.
+//! Orderings (sorts, heaps, `min`) are fully deterministic, ties included, so the same seed map always yields the same
+//! sites.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
@@ -30,7 +31,7 @@ pub const CLIFF_BOX: Box2D = Box2D::new(-1.0, -1.0, 1.0, 1.0);
 /// Default runner walking speed in tiles per tick.
 pub const WALK_SPEED: f64 = 0.15;
 const UNIT_BOX: Box2D = Box2D::new(-0.5, -0.5, 0.5, 0.5);
-/// Direction name -> offset from drill to the furnace that receives its output (Python dict order).
+/// Direction name -> offset from drill to the furnace that receives its output (in tie-breaking order for the stable sort by distance).
 const FURNACE_OFFSETS: [(crate::types::Direction, (f64, f64)); 4] = [
     (crate::types::Direction::South, (0.0, 2.0)),
     (crate::types::Direction::East, (2.0, 0.0)),
@@ -48,7 +49,7 @@ pub fn dist(a: Point, b: Point) -> f64 {
     (a.x - b.x).hypot(a.y - b.y)
 }
 
-/// Total order on `(f64, Point)` keys, like comparing Python tuples.
+/// Lexicographic total order on `(f64, Point)` keys: the float, then `x`, then `y`.
 #[inline]
 pub(crate) fn cmp_key(a: (f64, Point), b: (f64, Point)) -> Ordering {
     a.0.total_cmp(&b.0).then(a.1.x.total_cmp(&b.1.x)).then(a.1.y.total_cmp(&b.1.y))
@@ -59,13 +60,13 @@ pub(crate) fn cmp_point(a: Point, b: Point) -> Ordering {
     a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y))
 }
 
-/// Python's `at(box, position)`.
+/// `b` translated to `p`.
 #[inline]
 pub fn at(b: Box2D, p: Point) -> Box2D {
     Box2D::new(b.left_top.x + p.x, b.left_top.y + p.y, b.right_bottom.x + p.x, b.right_bottom.y + p.y)
 }
 
-/// Tiles overlapped by `b`, x-major like the Python list comprehension.
+/// Tiles overlapped by `b`, x-major (outer loop over x).
 pub fn box_tiles(b: Box2D) -> Vec<Tile> {
     let (x0, x1) = (b.left_top.x.floor() as i32, b.right_bottom.x.ceil() as i32);
     let (y0, y1) = (b.left_top.y.floor() as i32, b.right_bottom.y.ceil() as i32);
@@ -78,7 +79,7 @@ pub fn box_tiles(b: Box2D) -> Vec<Tile> {
     tiles
 }
 
-/// The four tiles of a 2x2 entity at the tile corner `position` (`int()` truncation, as in Python).
+/// The four tiles of a 2x2 entity at the tile corner `position` (coordinates truncated toward zero).
 pub fn footprint(position: Point) -> [Tile; 4] {
     let (x, y) = (position.x as i32, position.y as i32);
     [Tile::new(x - 1, y - 1), Tile::new(x, y - 1), Tile::new(x - 1, y), Tile::new(x, y)]
@@ -177,7 +178,7 @@ impl<'a> WalkMap<'a> {
             .flat_map(|x| ys.iter().map(move |&y| Point::new(x as f64 + 0.5, y as f64 + 0.5)))
             .map(|w| (dist(start, w) + dist(w, end), w))
             .collect();
-        detours.sort_by(|a, b| a.0.total_cmp(&b.0)); // stable, like Python's sorted
+        detours.sort_by(|a, b| a.0.total_cmp(&b.0)); // stable
         for &(_, w) in &detours {
             if self.clear(w) && self.walkable(start, w) && self.walkable(w, end) {
                 return Ok(vec![w, end]);
@@ -275,7 +276,7 @@ impl<'a> WalkMap<'a> {
     }
 }
 
-/// Min-heap entry ordered like Python's `(f, g, (x, y))` tuples.
+/// Min-heap entry ordered lexicographically by `(f, g, x, y)`.
 #[derive(Debug, Clone, Copy)]
 struct HeapEntry {
     f: f64,
@@ -351,7 +352,7 @@ impl Sites {
         self.walk_map().route(start, end)
     }
 
-    /// Ticks to walk the route from `start` to `end` (burner.py `route_ticks`).
+    /// Ticks to walk the route from `start` to `end` along [`Sites::route`].
     pub fn route_ticks(&self, start: Point, end: Point, speed: f64) -> Result<i64, NoRoute> {
         Ok(path_ticks(start, &self.route(start, end)?, speed))
     }
@@ -588,7 +589,7 @@ pub fn extract_sites(seed_map: &SeedMap, prototypes: &Prototypes) -> Sites {
         resources.insert(tile, &r.name);
         amounts.insert(tile, r.amount);
     }
-    // Python iterates the (insertion-ordered) dict; the order only seeds a heap with unique keys, so any order works.
+    // The iteration order only seeds a heap with unique keys, so any order works.
     for (tile, name) in &resources {
         match by_name.iter_mut().find(|(n, _)| n == name) {
             Some((_, tiles)) => tiles.push(*tile),
@@ -1169,7 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn corpus_346705522_matches_python() {
+    fn corpus_346705522_golden() {
         let Some((_, _, s)) = corpus(346705522) else { return };
         assert_eq!((s.blocked.len(), s.walk_blocked.len()), (14044, 8143));
         assert_eq!((s.huge_rocks.len(), s.trees.len(), s.wrecks.len()), (13, 1718, 6));
@@ -1187,7 +1188,7 @@ mod tests {
         assert_eq!(s.stone_slots[0].drill, pt(-26.0, 54.0));
         assert_eq!((s.coal_slots[0].drill, s.coal_slots[0].stand), (pt(-5.0, 26.0), pt(-3.5, 24.5)));
         assert_eq!((s.coal_slots[1].drill, s.coal_slots[1].stand), (pt(-7.0, 26.0), pt(-5.5, 24.5)));
-        // Routes, as the Python produces them.
+        // Routes.
         assert_eq!(s.route(s.spawn, s.coal_slots[0].stand).unwrap(), vec![pt(-3.5, 24.5)]);
         assert_eq!(s.route(s.spawn, s.copper_slots[0].stand).unwrap(), vec![
             pt(6.5, 0.5),
@@ -1198,7 +1199,7 @@ mod tests {
     }
 
     #[test]
-    fn corpus_785026941_matches_python() {
+    fn corpus_785026941_golden() {
         let Some((_, _, s)) = corpus(785026941) else { return };
         assert_eq!((s.blocked.len(), s.walk_blocked.len()), (7158, 4849));
         assert_eq!((s.huge_rocks.len(), s.trees.len(), s.wrecks.len()), (8, 624, 6));
@@ -1255,7 +1256,7 @@ mod tests {
                         prev = w;
                     }
                     assert_eq!(prev, p);
-                    // Never slower than Python's route when the latter succeeds.
+                    // Never much slower than `route` when the latter succeeds.
                     if let Ok(t) = s.route_ticks(s.spawn, p, WALK_SPEED) {
                         let ours = router.ticks(0, j).unwrap();
                         assert!(ours <= t + t / 5 + 10, "seed {seed} poi {j}: router {ours} vs route {t}");

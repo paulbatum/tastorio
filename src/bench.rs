@@ -1,6 +1,6 @@
 //! Benchmarking the Steel Axe% solver across the seed corpus into a `BenchReport`.
 //!
-//! Port of `tastorio/bench.py`. The per-seed pipeline is supplied by the caller as a `runner` closure;
+//! The per-seed pipeline is supplied by the caller as a `runner` closure;
 //! [`run_benchmark`] runs it in parallel, streams one status line per finished seed, and writes the report.
 
 use std::collections::BTreeMap;
@@ -68,7 +68,7 @@ pub fn parse_seeds(value: &str) -> Result<Vec<u64>, String> {
     Ok(seeds.into_iter().map(|s| s as u64).collect())
 }
 
-/// Python's `statistics.median`.
+/// Median: the middle value, or the mean of the two middle values for an even count. `None` when empty.
 fn median(values: &[i64]) -> Option<f64> {
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
@@ -100,7 +100,7 @@ pub fn summarize(results: &[SeedResult]) -> BenchSummary {
     }
 }
 
-/// Python's `format(value, "g")`: 6 significant digits, trailing zeros stripped, scientific outside 1e-4..1e6.
+/// `%g`-style formatting: 6 significant digits, trailing zeros stripped, scientific outside 1e-4..1e6.
 pub fn format_g(value: f64) -> String {
     if value == 0.0 {
         return "0".into();
@@ -149,8 +149,8 @@ pub fn status_line(r: &SeedResult) -> String {
     )
 }
 
-/// The report as JSON in the `runs/corpus/*.json` schema (`json.dumps(report, indent=2)`). Like Python's
-/// `statistics.median`, the median of an odd number of passes is written as an integer, of an even number as a float.
+/// The report as JSON in the `runs/corpus/*.json` schema, indented by 2. The median of an odd number of passes is
+/// written as an integer, of an even number as a float.
 pub fn report_json(report: &BenchReport) -> Result<String> {
     let mut value = serde_json::to_value(report)?;
     if let Some(median) = report.summary.median_ticks
@@ -242,7 +242,7 @@ where
     Ok(report)
 }
 
-/// The closing summary block `bench.py` prints after the per-seed lines.
+/// The closing summary block printed after the per-seed lines.
 pub fn summary_text(report: &BenchReport, out_path: &Path) -> String {
     let s = &report.summary;
     let mut lines = vec![format!("\nVerified passes   {}/{}", s.passed, s.total)];
@@ -333,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn format_g_matches_python() {
+    fn format_g_golden() {
         for (value, text) in [
             (1.0, "1"),
             (0.5, "0.5"),

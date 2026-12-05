@@ -1,7 +1,7 @@
 //! Driving headless Factorio: creating saves, running mods for a number of ticks, inspecting seeds, and parsing
 //! the `tastorio-runner` trace.
 //!
-//! Port of `tools/headless.py` plus the run/trace half of `tastorio/exporter.py`. Each run happens in an isolated
+//! Each run happens in an isolated
 //! work directory holding its own `config.ini` and write-data (saves, mods, script-output), so runs never touch the
 //! user's Factorio install and may run concurrently. Only `base` plus the requested mod directories are enabled.
 
@@ -28,7 +28,7 @@ pub const DEFAULT_STALL_TICKS: i64 = 600;
 
 /// The repository root (where `resources.lock.json`, `mods/` and `resources/` live).
 pub fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    crate::prototypes::repo_root()
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -51,21 +51,10 @@ impl Install {
         Self::from_lock(root, &text)
     }
 
-    /// Parse lock-file `text`, validating it like `tools/common.load_lock`.
+    /// Parse lock-file `text` (see [`crate::resources::Lock::parse`]).
     pub fn from_lock(root: &Path, text: &str) -> Result<Self> {
-        let lock: Value = serde_json::from_str(text).context("cannot parse resources.lock.json")?;
-        ensure!(lock["schema"] == json!(1), "malformed resources.lock.json: unsupported schema");
-        let version = lock["factorio_version"].as_str().unwrap_or_default();
-        ensure!(is_version(version), "malformed resources.lock.json: bad factorio_version {version:?}");
-        for kind in ["api", "headless"] {
-            let source = &lock["sources"][kind];
-            let url_ok = source["url"].as_str().is_some_and(|u| u.starts_with("https://"));
-            let digest_ok = source["sha256"]
-                .as_str()
-                .is_some_and(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
-            ensure!(url_ok && digest_ok, "malformed resources.lock.json: bad {kind} source");
-        }
-        Ok(Self { version: version.to_string(), version_dir: root.join("resources").join(version) })
+        let lock = crate::resources::Lock::parse(text)?;
+        Ok(Self { version_dir: root.join("resources").join(&lock.version), version: lock.version })
     }
 
     /// The install for this repository.
@@ -84,15 +73,11 @@ impl Install {
     /// The executable, or an error telling the user how to fetch it.
     pub fn executable_checked(&self) -> Result<PathBuf> {
         let path = self.executable();
-        ensure!(path.is_file(), "{} is missing; run `uv run python -m tools.resources sync`", path.display());
+        ensure!(path.is_file(), "{} is missing; run `tastorio resources sync`", path.display());
         Ok(path)
     }
 }
 
-fn is_version(text: &str) -> bool {
-    let parts: Vec<&str> = text.split('.').collect();
-    parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-}
 
 // ---------------------------------------------------------------------------------------------------------------
 // File helpers
@@ -111,7 +96,8 @@ pub fn write_atomic(path: &Path, data: impl AsRef<[u8]>) -> Result<()> {
     Ok(())
 }
 
-/// Serialise like Python's `json.dumps(value, indent=indent)`.
+/// Serialise as pretty JSON indented by `indent` spaces per level (the layout of Python's
+/// `json.dumps(value, indent=indent)`).
 pub fn to_json_indented(value: &impl serde::Serialize, indent: usize) -> Result<String> {
     let spaces = vec![b' '; indent];
     let formatter = serde_json::ser::PrettyFormatter::with_indent(&spaces);
@@ -428,7 +414,7 @@ pub fn cluster_patches(resource_tiles: &[Value], spawn: &Value) -> Vec<Value> {
                 }
             }
         }
-        // Groups in order of their first member, like Python's dict insertion order.
+        // Groups in order of their first member.
         let mut group_of_root: FxHashMap<usize, usize> = FxHashMap::default();
         let mut groups: Vec<Vec<&Value>> = Vec::new();
         for (i, tile) in tiles.iter().enumerate() {
@@ -502,7 +488,7 @@ pub fn summarize_dump(dump: Value) -> Result<Value> {
 }
 
 /// Generate a fresh map for `seed` and return the starting area within `radius` tiles of spawn, writing the JSON
-/// (as `tools/headless.py inspect` does) to `out_path` when given.
+/// to `out_path` when given.
 pub fn inspect_seed(seed: u64, radius: u32, map_gen_settings: Option<&Value>, out_path: Option<&Path>) -> Result<SeedMap> {
     let raw = inspect_seed_raw(seed, radius, map_gen_settings, out_path)?;
     serde_json::from_value(raw).context("cannot parse seed-inspector dump")
@@ -553,6 +539,7 @@ pub fn inspect_summary(seed_map: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resources::is_version;
 
     const LOCK: &str = r#"{"factorio_version":"2.1.25","schema":1,"sources":{
         "api":{"sha256":"ee2dc3e9d6d3ae9670b5227e5369f2a608e62ecaf64bacd6aa6308367bfcf484","url":"https://a/b"},
@@ -732,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn corpus_patches_match_python() {
+    fn corpus_patches_golden() {
         let Ok(text) = fs::read_to_string(repo_root().join("runs/corpus/seed-346705522.json")) else { return };
         let stored: Value = serde_json::from_str(&text).unwrap();
         let recomputed = summarize_dump(stored.clone()).unwrap();

@@ -1,4 +1,4 @@
-//! Cloneable TAS simulation engine for schedule search (port of `tastorio/sim.py`).
+//! Cloneable TAS simulation engine for schedule search.
 //!
 //! [`SimState`] tracks the character (tick, position, inventory, hand-crafting queue) and conservative models of
 //! the machines it builds (drill-fed furnaces, the self-feeding coal loop, stone drills, labs). Every action
@@ -14,6 +14,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::blocks::placement_tiles;
 use crate::sites::{WalkMap, dist, walk_path, walk_ticks};
+use crate::trace_diff::StepRecorder;
 use crate::types::{CoalLoop, DrillFurnaceSlot, EntityPlacement, Plan, Point, Prototypes, Sites, Step, StepKind, Tile};
 
 pub const SAFETY: i64 = 24; // tick buffer for plate/craft readiness
@@ -33,12 +34,12 @@ pub const LAB_DONE_MARGIN: i64 = 60;
 pub const REACH_ENTRY_MARGIN: f64 = 0.7;
 pub const ARRIVAL_MARGIN: i64 = 2; // items must be ready this many ticks before arrival to skip an explicit `wait`
 
-/// Burn ticks per item of `fuel` (`FUEL_TICKS` in Python).
+/// Burn ticks per item of `fuel`.
 pub fn fuel_ticks(fuel: &str) -> i64 {
     if fuel == "wood" { FUEL_TICKS_WOOD } else { FUEL_TICKS_COAL }
 }
 
-/// A simulation failure (Python's `RuntimeError`/`ValueError` inside the sim and scheduler).
+/// A simulation failure inside the sim or scheduler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimError(pub String);
 
@@ -65,7 +66,7 @@ macro_rules! note {
 }
 pub(crate) use note;
 
-/// Python's `round(v, 2)`, for cache keys.
+/// `v` in hundredths, rounded, for cache keys.
 fn round2(v: f64) -> i64 {
     (v * 100.0).round() as i64
 }
@@ -347,7 +348,7 @@ impl Metal {
     }
 }
 
-/// Item counts (Python's `Counter`): missing items count 0, and counts may go negative.
+/// Item counts: missing items count 0, and counts may go negative.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Inventory<'a>(Vec<(&'a str, i64)>);
 
@@ -370,7 +371,7 @@ impl<'a> Inventory<'a> {
         }
     }
 
-    /// Positive counts, sorted by item (Python's `+counter`).
+    /// Positive counts, sorted by item.
     pub fn positive(&self) -> Vec<(&'a str, i64)> {
         let mut v: Vec<_> = self.0.iter().copied().filter(|e| e.1 > 0).collect();
         v.sort();
@@ -416,6 +417,8 @@ pub struct SimState<'a> {
     pub asm_done_tick: i64,
     pub asm_packs: Vec<i64>,
     pub steel_row_built: bool,
+    /// Diagnostics hook: records each emitted step's predicted completion tick (`trace_diff`). `None` in search.
+    pub tracer: Option<Box<StepRecorder>>,
     /// Test hook: walk via these waypoints instead of routing.
     #[cfg(test)]
     pub fixed_route: Option<Vec<Point>>,
@@ -461,6 +464,7 @@ impl<'a> SimState<'a> {
             asm_done_tick: 0,
             asm_packs: Vec::new(),
             steel_row_built: false,
+            tracer: None,
             #[cfg(test)]
             fixed_route: None,
         }
@@ -510,6 +514,7 @@ impl<'a> SimState<'a> {
             asm_done_tick: self.asm_done_tick,
             asm_packs: self.asm_packs.clone(),
             steel_row_built: self.steel_row_built,
+            tracer: self.tracer.clone(),
             #[cfg(test)]
             fixed_route: self.fixed_route.clone(),
         }
@@ -545,6 +550,9 @@ impl<'a> SimState<'a> {
     }
 
     fn push(&mut self, step: Step) {
+        if let Some(t) = self.tracer.as_deref_mut() {
+            t.on_step(&step, self.steps.len(), self.tick, self.walk_end);
+        }
         self.steps.push(step);
     }
 
@@ -566,6 +574,9 @@ impl<'a> SimState<'a> {
     // --- Character -------------------------------------------------------------------------------------------
 
     pub fn sync_crafts(&mut self) {
+        if let Some(t) = self.tracer.as_deref_mut() {
+            t.close_open(self.tick);
+        }
         if self.pending.is_empty() {
             return;
         }
@@ -620,11 +631,15 @@ impl<'a> SimState<'a> {
         } else {
             let waypoints = self.route_waypoints(target)?;
             if self.record_steps {
+                let first = self.steps.len();
                 for &w in waypoints.iter() {
                     let c = if w == target { comment } else { "Walk around obstacles" };
                     let mut s = Self::step_at(StepKind::Walk, w, "");
                     s.comment = Some(c.to_string());
                     self.push(s);
+                }
+                if let Some(t) = self.tracer.as_deref_mut() {
+                    t.walk_legs(first, self.pos, &waypoints, self.route_cache.speed);
                 }
             }
             let mut prev = self.pos;
@@ -1232,7 +1247,7 @@ pub(crate) mod test_support {
             .collect()
     }
 
-    /// `tests/test_sites.py` `mini_map()` as raw JSON.
+    /// A small synthetic seed map as raw JSON.
     pub fn mini_map_value() -> Value {
         let mut resources = patch("iron-ore", -40..-32, 10..16);
         resources.extend(patch("copper-ore", 30..36, -30..-24));
