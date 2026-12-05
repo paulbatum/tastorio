@@ -6,4 +6,4 @@
 
 ## Workflow notes
 
-- Whenever the user asks for a map exchange string, also copy it to the Windows clipboard via PowerShell (`powershell.exe -NoProfile -Command Set-Clipboard -Value ...`).
+- Whenever the user asks for a map exchange string, also copy it to the Windows clipboard via PowerShell piped on stdin (`powershell.exe -NoProfile -Command '$input | Set-Clipboard'`), since `>>>...<<<` would otherwise be parsed as redirection.
