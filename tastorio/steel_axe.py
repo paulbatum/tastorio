@@ -1,13 +1,14 @@
-"""Milestone 1: Steel Axe% two-level optimizer and TAS plan compiler.
+"""Milestone 1: Steel Axe% TAS plan compiler.
 
-Level 1: Solves a multi-resource CP-SAT macro model over the Factorio 2.1.25 Steel Axe% tech tree:
+The CLI uses `tastorio.scheduler.optimize_steel_axe_schedule` (beam search over atomic macro-tasks on the fast
+`tastorio.sim.SimState` simulator) to choose the fastest task order, batching, and stone strategy, then replays the
+winning schedule into a verified Plan.
+
+`solve_steel_axe_macro` is a standalone CP-SAT macro model over the Factorio 2.1.25 Steel Axe% tech tree, for
+estimating machine counts; the schedule search does not use it:
   steam-power (50 iron) + electronics (10 copper) -> automation-science-pack (craft 1 lab)
   -> [optional: automation (10 red sci -> assembling-machine-1)]
   -> steel-processing (50 red sci) -> steel-axe (50 steel plates = 250 iron plates).
-
-Level 2: Uses `tastorio.scheduler.optimize_steel_axe_schedule` (beam search over atomic macro-tasks
-on the fast `tastorio.sim.SimState` simulator) to choose the fastest task order, batching, stone
-strategy, and hand-crafting vs automation split, then replays the winning schedule into a verified Plan.
 
 CLI: `uv run python -m tastorio.steel_axe --seed N [--map-gen-settings FILE] [--out plan.json] [--verify]`.
 """
@@ -22,8 +23,7 @@ from ortools.sat.python import cp_model
 
 from tastorio.prototypes import Prototypes
 from tastorio.scheduler import optimize_steel_axe_schedule, replay_schedule
-from tastorio.sites import Sites, extract_sites
-from tastorio.steps import Plan
+from tastorio.sites import Sites
 from tastorio.validator import validate_plan
 from tools import common
 from tools.common import fail
@@ -241,62 +241,6 @@ def solve_steel_axe_macro(
     )
 
 
-def compile_steel_axe_plan(
-    seed_map: dict,
-    prototypes: Prototypes,
-    cfg: SteelAxeConfig,
-    map_gen_settings: dict | None = None,
-    beam_width: int = 20,
-) -> Plan:
-    """Search for the fastest Steel Axe% schedule anchored by `cfg`, then replay it into a `Plan`."""
-    search_res = optimize_steel_axe_schedule(
-        seed_map,
-        prototypes,
-        macro_iron=cfg.n_iron_drills,
-        macro_copper=cfg.n_copper_drills,
-        macro_labs=cfg.n_labs,
-        macro_asms=cfg.n_assemblers if cfg.use_automation else 0,
-        macro_steel=cfg.n_steel_furnaces,
-        beam_width=beam_width,
-    )
-    return replay_schedule(search_res, prototypes, map_gen_settings=map_gen_settings)
-
-
-def build_steel_axe_plan(
-    seed_map: dict,
-    prototypes: Prototypes,
-    map_gen_settings: dict | None = None,
-    beam_width: int = 20,
-) -> tuple[Plan, SteelAxeConfig]:
-    sites = extract_sites(seed_map, prototypes)
-    cfg = solve_steel_axe_macro(sites, prototypes)
-    search_res = optimize_steel_axe_schedule(
-        seed_map,
-        prototypes,
-        macro_iron=cfg.n_iron_drills,
-        macro_copper=cfg.n_copper_drills,
-        macro_labs=cfg.n_labs,
-        macro_asms=cfg.n_assemblers if cfg.use_automation else 0,
-        macro_steel=cfg.n_steel_furnaces,
-        beam_width=beam_width,
-    )
-    plan = replay_schedule(search_res, prototypes, map_gen_settings=map_gen_settings)
-    winner = search_res.config
-    final_cfg = SteelAxeConfig(
-        n_iron_drills=winner.n_iron_drills,
-        n_copper_drills=winner.n_copper_drills,
-        n_coal_drills=winner.n_coal_drills,
-        n_labs=winner.n_labs,
-        n_assemblers=winner.n_assemblers,
-        use_automation=winner.use_automation,
-        n_steel_furnaces=winner.n_steel_furnaces,
-        est_finish_s=search_res.est_ticks // 60,
-        est_steel_proc_s=cfg.est_steel_proc_s,
-        est_power_s=cfg.est_power_s,
-    )
-    return plan, final_cfg
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m tastorio.steel_axe", description=__doc__.splitlines()[0])
     parser.add_argument("--seed", type=int, required=True)
@@ -314,18 +258,7 @@ def main(argv: list[str] | None = None) -> int:
         prototypes = Prototypes.load()
         seed_map = (json.loads(args.seed_map.read_text(encoding="utf-8")) if args.seed_map
                     else inspect_seed(args.seed, radius=128, map_gen_settings=settings))
-        sites = extract_sites(seed_map, prototypes)
-        macro_cfg = solve_steel_axe_macro(sites, prototypes)
-        search_res = optimize_steel_axe_schedule(
-            seed_map, prototypes,
-            macro_iron=macro_cfg.n_iron_drills,
-            macro_copper=macro_cfg.n_copper_drills,
-            macro_labs=macro_cfg.n_labs,
-            macro_asms=macro_cfg.n_assemblers if macro_cfg.use_automation else 0,
-            macro_steel=macro_cfg.n_steel_furnaces,
-            beam_width=args.beam_width,
-            verbose=True,
-        )
+        search_res = optimize_steel_axe_schedule(seed_map, prototypes, beam_width=args.beam_width, verbose=True)
         plan = replay_schedule(search_res, prototypes, map_gen_settings=settings)
         diagnostics = validate_plan(plan, prototypes, seed_map)
         for d in diagnostics:

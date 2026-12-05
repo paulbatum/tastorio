@@ -59,8 +59,6 @@ class SeedTests(unittest.TestCase):
         self.enterContext(patch.object(bench, "CORPUS", self.tmp))
         self.inspect = self.mock("inspect_seed", side_effect=self.inspect_map)
         self.enterContext(patch.object(bench.Prototypes, "load"))
-        self.mock("extract_sites")
-        self.mock("solve_steel_axe_macro")
         self.search = self.mock("optimize_steel_axe_schedule", return_value=SimpleNamespace(est_ticks=40123))
         self.mock("replay_schedule", return_value=SimpleNamespace(steps=[1, 2]))
         self.validate = self.mock("validate_plan", return_value=[Diagnostic(1, "warning", "approx", "inventory")])

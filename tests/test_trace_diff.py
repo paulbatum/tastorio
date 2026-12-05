@@ -3,6 +3,7 @@ import unittest
 from tastorio.exporter import parse_trace
 from tastorio.prototypes import Prototypes, default_dump_path
 from tastorio.sites import extract_sites
+from tastorio.sim import MINE_ORE_TICKS
 from tastorio.trace_diff import (PredictedStep, TaskSpan, _TracingSim, analyze, format_report, step_category)
 from tests.test_sites import mini_map
 
@@ -130,7 +131,7 @@ class TracingSimTest(unittest.TestCase):
         self.assertEqual(len(recs), len(s.steps))
         self.assertEqual([r["index"] for r in recs], list(range(len(s.steps))))
         mine = next(r for r in recs if r["kind"] == "mine")
-        self.assertEqual(mine["done"], walk_end + 5 * 124)
+        self.assertEqual(mine["done"], walk_end + 5 * MINE_ORE_TICKS)
         self.assertEqual(mine["walk"], walk_end - recs[recs.index(mine) - 1]["done"])
         walks = [r for r in recs if r["kind"] == "walk"]
         self.assertEqual(walks[0]["done"], 0)

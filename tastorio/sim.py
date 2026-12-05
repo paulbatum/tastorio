@@ -2,7 +2,9 @@
 
 `SimState` tracks the character (tick, position, inventory, hand-crafting queue) and conservative models of the
 machines it builds (drill-fed furnaces, the self-feeding coal loop, stone drills, labs). Every action advances the
-state exactly as the runner would; with `record_steps=True` it also emits the matching `Step`s. Search code clones
+state exactly as the runner would; with `record_steps=True` it also emits the matching `Step`s. As in the runner, steps
+after a walk run while its final leg is under way: reach-limited steps (build, put, take, recipe) fire once the target
+comes into reach, and only `mine` and `walk` wait for arrival. Search code clones
 states cheaply with `record_steps=False`, then replays the winning schedule with `record_steps=True` to get the `Plan`.
 """
 from __future__ import annotations
@@ -15,20 +17,43 @@ from dataclasses import dataclass, field
 from tastorio.blocks import CoalLoop, EntityPlacement, placement_tiles
 from tastorio.burner import walk_ticks
 from tastorio.prototypes import Prototypes
-from tastorio.sites import DrillFurnaceSlot, Point, Sites, Tile
+from tastorio.sites import DrillFurnaceSlot, Point, Sites, Tile, walk_path
 from tastorio.steps import Plan, Step
 
 SAFETY = 24  # tick buffer for plate/craft readiness
 FUEL_TICKS = {"coal": 1520, "wood": 760}  # conservative burn ticks per fuel item (real drill: 1600t, furnace: 2667t)
 SMELT_TICKS_DRILL = 252  # conservative ticks per plate when drill-limited (real 240)
 SMELT_TICKS_ORE = 204  # conservative ticks per plate while hand-fed ore remains (real 192)
-MINE_ORE_TICKS = 124  # conservative ticks per hand-mined ore (real 122)
+# Character activity durations must not exceed the runner's: when the sim runs behind, a later `wait` for crafts
+# queued earlier ends before the items exist. Production models are the conservative side instead.
+MINE_ORE_TICKS = 121  # ticks per hand-mined ore (120 mining + 1 per operation, measured)
 OUTPUT_CAP = 90  # furnace output stack is 100; stop counting at 90
 STONE_DRILL_FUEL_TICKS = 1450  # conservative burn ticks per coal in a stone drill
 LAB_DONE_MARGIN = 60
-WALK_REACH_MARGIN_TICKS = 220  # a build or put can run this far before arrival at the stand
+# The runner fires build/put/take as soon as the target centre is within ~10.8-11.5 tiles (reach 10 plus the entity's
+# half-size, measured from traces); model reach entry slightly late so the sim never credits a take too early.
+REACH_ENTRY_MARGIN = 0.7
+ARRIVAL_MARGIN = 2  # items must be ready this many ticks before arrival to skip an explicit `wait`
 
 Route = tuple[tuple[Point, ...], int]
+
+
+def reach_entry_distance(path: list[Point], target: Point, radius: float) -> float | None:
+    """Distance along the polyline `path` at which it first comes within `radius` of `target`, or None if never."""
+    run = 0.0
+    for p, q in zip(path, path[1:]):
+        fx, fy = p[0] - target[0], p[1] - target[1]
+        c = fx * fx + fy * fy - radius * radius
+        if c <= 0:
+            return run
+        length = math.dist(p, q)
+        if length > 0:
+            # Smallest u in [0, length] with |p + u * (q - p) / length - target| = radius.
+            b = (fx * (q[0] - p[0]) + fy * (q[1] - p[1])) / length
+            if (disc := b * b - c) >= 0 and 0 <= (u := -b - math.sqrt(disc)) <= length:
+                return run + u
+        run += length
+    return None
 
 
 @dataclass(slots=True)
@@ -190,12 +215,14 @@ class SimState:
         self.sites_after = sites_after
         self.p = prototypes
         self.reach = prototypes.character.reach_distance - 0.8
+        self.reach_entry = prototypes.character.reach_distance + REACH_ENTRY_MARGIN
         self.speed = prototypes.character.running_speed
         self.route_cache = route_cache or RouteCache(sites, sites_after, self.speed)
         self.record_steps = record_steps
         self.fast_routing = fast_routing
         self.tick = 0
-        self.walk_end = 0  # tick the current walk ends; `wait` overlaps with walking
+        self.walk_end = 0  # tick the current walk arrives; later steps overlap its final leg
+        self.leg: tuple[int, Point, Point, int] | None = None  # (start tick, from, to, ticks) of the final walk leg
         self.pos: Point = sites.spawn
         self.walk_blocked: frozenset[Tile] = frozenset(sites.walk_blocked)
         self.steps: list[Step] = []
@@ -259,25 +286,52 @@ class SimState:
         self.sync_crafts()
 
     def walk_to(self, target: Point, comment: str = ""):
+        """Walk to `target`. The runner issues one `walk` step per waypoint, each waiting for the previous walk to
+        arrive, and runs the steps after the last one while it walks: `tick` moves to the start of the final leg."""
         if math.dist(self.pos, target) <= 0.1:
             return
         if self.fast_routing and not self.record_steps:
             dist = math.dist(self.pos, target)
             factor = 1.15 if dist > 25 else 1.05
-            ticks = math.ceil(walk_ticks(self.pos, target, self.speed) * factor)
+            legs = [(self.pos, target, math.ceil(walk_ticks(self.pos, target, self.speed) * factor))]
         else:
-            waypoints, ticks = self.route_cache.route(self.pos, target, self.walk_blocked)
+            waypoints, _ = self.route_cache.route(self.pos, target, self.walk_blocked)
+            pts = (self.pos, *waypoints)
+            legs = [(a, b, walk_ticks(a, b, self.speed)) for a, b in zip(pts, pts[1:])]
             if self.record_steps:
                 for x, y in waypoints:
                     self.steps.append(Step("walk", x=x, y=y, comment=comment if (x, y) == target else "Walk around obstacles"))
-        # `tick` stays at the walk's start so a following `wait` overlaps it; `_arrive` jumps to `walk_end`.
-        self.walk_end = max(self.tick, self.walk_end) + ticks
+        start = max(self.tick, self.walk_end) + sum(ticks for _, _, ticks in legs[:-1])
+        a, b, ticks = legs[-1]
+        self.leg = (start, a, b, ticks)
+        self.walk_end = start + ticks
+        self.tick = start
         self.pos = target
         self.sync_crafts()
 
     def _arrive(self):
         if self.walk_end > self.tick:
             self.tick = self.walk_end
+            self.sync_crafts()
+
+    def reach_tick(self, target: Point) -> int:
+        """First tick a reach-limited step (build, put, take, recipe) aimed at `target` can run. The runner retries
+        such steps every tick, so they fire as soon as the final walk leg brings `target` into reach."""
+        if self.walk_end <= self.tick or self.leg is None:
+            return self.tick
+        start, a, b, ticks = self.leg
+        path = walk_path(a, b)
+        entry = reach_entry_distance(path, target, self.reach_entry)
+        length = math.dist(path[0], path[1]) + math.dist(path[1], path[2])
+        if entry is None or length <= 0:
+            return self.walk_end
+        return min(self.walk_end, max(self.tick, start + math.ceil(ticks * entry / length)))
+
+    def _reach(self, target: Point, not_before: int = 0):
+        """Advance to the tick a reach-limited step aimed at `target` runs (no earlier than `not_before`)."""
+        tick = max(self.reach_tick(target), not_before)
+        if tick > self.tick:
+            self.tick = tick
             self.sync_crafts()
 
     def ensure_stand(self, stand: Point, target: Point, comment: str = ""):
@@ -301,7 +355,7 @@ class SimState:
             unit_ticks = math.ceil(r.energy * 60) + 1
             sub_ticks = dur_ticks - unit_ticks * count
             for i in range(1, count + 1):
-                self.pending.append((start + sub_ticks + unit_ticks * i + SAFETY + 96, prod_item, prod_amt))
+                self.pending.append((start + sub_ticks + unit_ticks * i + SAFETY, prod_item, prod_amt))
         else:
             self.pending.append((self.craft_end + SAFETY, prod_item, prod_amt * count))
 
@@ -325,22 +379,22 @@ class SimState:
                 self.inv[ing] += leftover
         return total_ticks
 
-    def wait_for_item(self, item: str, need: int = 1):
+    def wait_for_item(self, item: str, need: int = 1) -> int:
+        """Return the tick `need` `item` are in inventory. A step missing items retries silently while the character
+        walks, so a `wait` is only added when the items would not be ready on arrival."""
         self.sync_crafts()
         available = self.inv[item]
         if available >= need:
-            return
+            return self.tick
         # The hand-crafting queue finishes in order. Use the batch that completes the requested quantity.
         for ready, product, count in self.pending:
             if product != item:
                 continue
             available += count
             if available >= need:
-                if ready <= self.walk_end - WALK_REACH_MARGIN_TICKS:
-                    self._arrive()
-                else:
+                if ready > self.walk_end - ARRIVAL_MARGIN:
                     self.wait(ready - self.tick)
-                return
+                return ready
         raise RuntimeError(f"missing {need} {item} (have {self.inv[item]})")
 
     def build(self, placement: EntityPlacement, comment: str | None = None):
@@ -353,8 +407,7 @@ class SimState:
                     if (cx + dx, cy + dy) not in tiles and view.clear((cx + dx + 0.5, cy + dy + 0.5))]
             if cand:
                 self.walk_to(min(cand, key=lambda p: math.dist(p, self.pos)), "Step clear of build footprint")
-        self.wait_for_item(placement.item, 1)
-        self._arrive()
+        self._reach(placement.position, self.wait_for_item(placement.item, 1))
         if self.record_steps:
             self.steps.append(Step("build", x=placement.position[0], y=placement.position[1],
                                    item=placement.item, direction=placement.direction, comment=comment))
@@ -366,8 +419,7 @@ class SimState:
     def put(self, pos: Point, item: str, amount: int, inventory: str, comment: str | None = None):
         if amount <= 0:
             return
-        self.wait_for_item(item, amount)
-        self._arrive()
+        self._reach(pos, self.wait_for_item(item, amount))
         if self.record_steps:
             self.steps.append(Step("put", x=pos[0], y=pos[1], item=item, amount=amount, inventory=inventory,
                                    comment=comment))
@@ -378,7 +430,7 @@ class SimState:
     def take(self, pos: Point, item: str, amount: int, inventory: str, comment: str | None = None):
         if amount <= 0:
             return
-        self._arrive()
+        self._reach(pos)
         if self.record_steps:
             self.steps.append(Step("take", x=pos[0], y=pos[1], item=item, amount=amount, inventory=inventory,
                                    comment=comment))
@@ -388,7 +440,7 @@ class SimState:
 
     def take_all(self, pos: Point, item: str, conservative_amt: int, inventory: str, comment: str | None = None):
         """Take every `item` (amount=None) so the real inventory is always >= the simulated `conservative_amt`."""
-        self._arrive()
+        self._reach(pos)
         if self.record_steps:
             self.steps.append(Step("take", x=pos[0], y=pos[1], item=item, inventory=inventory, comment=comment))
         self.inv[item] += conservative_amt
@@ -421,7 +473,7 @@ class SimState:
         self.active_tech = tech
 
     def set_recipe(self, pos: Point, recipe: str, comment: str | None = None):
-        self._arrive()
+        self._reach(pos)
         if self.record_steps:
             self.steps.append(Step("recipe", x=pos[0], y=pos[1], recipe=recipe, comment=comment))
         self.tick += 1
@@ -452,18 +504,21 @@ class SimState:
         self.put(smelter.slot.furnace, ore, count, "input", comment)
         smelter.put_ore(self.tick, count)
 
-    def harvest_smelters(self, smelters: list[Smelter], refuel_coal: int = 0, stop_at: int | None = None) -> int:
-        """Walk as needed and harvest ready plates from `smelters`; optionally top up fuel."""
+    def harvest_smelters(self, smelters: list[Smelter], refuel_coal: int = 0, stop_at: int | None = None,
+                         reserve_coal: int = 0) -> int:
+        """Walk as needed and harvest ready plates from `smelters`; optionally top up fuel, keeping `reserve_coal`."""
         total = 0
         for sm in smelters:
             if stop_at is not None and self.inv[sm.item] >= stop_at and refuel_coal <= 0:
                 break
             avail = sm.available(self.tick)
-            need_fuel = refuel_coal > 0 and sm.fuel_until - self.tick < 2500 and self.inv["coal"] >= 2 * refuel_coal
+            need_fuel = (refuel_coal > 0 and sm.fuel_until - self.tick < 2500
+                         and self.inv["coal"] - reserve_coal >= 2 * refuel_coal)
             min_take = 3 if refuel_coal > 0 else 1
             if avail < min_take and not need_fuel:
                 continue
             self.ensure_stand(sm.slot.stand, sm.slot.furnace, f"Walk to {sm.item} cluster")
+            self._reach(sm.slot.furnace)
             avail = sm.available(self.tick)
             if stop_at is not None:
                 avail = min(avail, max(0, stop_at - self.inv[sm.item]))
@@ -487,6 +542,7 @@ class SimState:
         self.walk_to(cs.loop.stand, "Walk to coal loop")
         gained = 0
         for i, d in enumerate(cs.loop.drills):
+            self._reach(d.position)
             if (avail := cs.available(i, self.tick)) > 0:
                 self.take(d.position, "coal", avail, "fuel",
                           f"Take {avail} coal from coal loop" if self.record_steps else None)
@@ -502,6 +558,7 @@ class SimState:
             if avail <= 0 and not need_fuel:
                 continue
             self.ensure_stand(sd.stand, sd.chest, "Walk to stone drills")
+            self._reach(sd.chest)
             if (avail := sd.available(self.tick)) > 0:
                 self.take(sd.chest, "stone", avail, "chest", f"Take {avail} stone" if self.record_steps else None)
                 sd.taken += avail
@@ -537,8 +594,10 @@ class SimState:
             self.wait(240, "Wait for stone drills")
         raise RuntimeError(f"timed out waiting for {need} stone (have {self.inv['stone']})")
 
-    def wait_and_harvest_plates(self, smelters: list[Smelter], item: str, target_inv: int, refuel_coal: int = 3):
-        """Harvest plates from `smelters` until `self.inv[item] >= target_inv`."""
+    def wait_and_harvest_plates(self, smelters: list[Smelter], item: str, target_inv: int, refuel_coal: int = 3,
+                                reserve_coal: int = 0):
+        """Harvest plates from `smelters` until `self.inv[item] >= target_inv`, refuelling from coal beyond
+        `reserve_coal`."""
         for _ in range(200):
             if self.inv[item] >= target_inv:
                 return
@@ -546,7 +605,8 @@ class SimState:
                 low = [sm for sm in smelters if sm.fuel_until - self.tick < 2500]
                 if low and self.inv["coal"] < 2 * refuel_coal * len(low):
                     self.ensure_coal(min(60, 2 * refuel_coal * len(low)))
-            self.harvest_smelters(smelters, refuel_coal=refuel_coal, stop_at=target_inv if refuel_coal == 0 else None)
+            self.harvest_smelters(smelters, refuel_coal=refuel_coal, stop_at=target_inv if refuel_coal == 0 else None,
+                                  reserve_coal=reserve_coal)
             if self.inv[item] >= target_inv:
                 return
             short = target_inv - self.inv[item]
@@ -568,8 +628,7 @@ class SimState:
         busy = self.lab_busy_until
         busy.extend([0] * (len(labs) - len(busy)))
         if count > 0:
-            self.wait_for_item("automation-science-pack", count)
-            self._arrive()
+            self._reach(labs[0].position, self.wait_for_item("automation-science-pack", count))
             shares = [0] * len(labs)
             for _ in range(count):
                 i = min(range(len(labs)), key=lambda j: max(busy[j], self.tick) + shares[j] * pack_ticks)

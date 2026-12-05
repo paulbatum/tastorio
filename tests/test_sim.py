@@ -1,9 +1,11 @@
+import math
 import unittest
 
 from tastorio.blocks import EntityPlacement
 from tastorio.prototypes import Prototypes, default_dump_path
-from tastorio.sim import (FUEL_TICKS, MINE_ORE_TICKS, SAFETY, SMELT_TICKS_DRILL, SMELT_TICKS_ORE,
-                          WALK_REACH_MARGIN_TICKS, RouteCache, SimState, Smelter)
+from tastorio.burner import walk_ticks
+from tastorio.sim import (ARRIVAL_MARGIN, FUEL_TICKS, MINE_ORE_TICKS, SAFETY, SMELT_TICKS_DRILL, SMELT_TICKS_ORE,
+                          RouteCache, SimState, Smelter, reach_entry_distance)
 from tastorio.sites import DrillFurnaceSlot, extract_sites
 from tests.test_sites import mini_map
 
@@ -150,9 +152,8 @@ class SimStateTest(unittest.TestCase):
         self.assertEqual((fast.tick, fast.pos, +fast.inv), (slow.tick, slow.pos, +slow.inv))
         self.assertEqual(fast.steps, [])
 
-    def test_wait_for_item_during_walk_uses_full_quantity_and_reach_margin(self):
-        margin = WALK_REACH_MARGIN_TICKS
-        for lead in (margin - 1, margin):
+    def test_wait_for_item_during_walk_uses_full_quantity(self):
+        for lead in (ARRIVAL_MARGIN, ARRIVAL_MARGIN - 1):
             for record_steps in (False, True):
                 with self.subTest(lead=lead, record_steps=record_steps):
                     s = self.state(record_steps)
@@ -161,11 +162,23 @@ class SimStateTest(unittest.TestCase):
                     ready = s.pending[-1][0]
                     start = s.tick
                     s.walk_end = ready + lead
-                    s.wait_for_item("iron-gear-wheel", 2)
+                    self.assertEqual(s.wait_for_item("iron-gear-wheel", 2), ready)
                     waits = [step.ticks for step in s.steps if step.kind == "wait"]
-                    self.assertEqual(waits, [ready - start] if record_steps and lead < margin else [])
-                    self.assertEqual(s.tick, ready if lead < margin else s.walk_end)
-                    self.assertEqual(s.inv["iron-gear-wheel"], 2)
+                    ready_on_arrival = lead >= ARRIVAL_MARGIN
+                    self.assertEqual(waits, [] if ready_on_arrival or not record_steps else [ready - start])
+                    self.assertEqual(s.tick, start if ready_on_arrival else ready)
+
+    def test_refuel_keeps_reserved_coal(self):
+        for coal, refuelled in ((7, False), (8, True)):
+            with self.subTest(coal=coal):
+                s = self.state()
+                slot = self.sites.iron_slots[0]
+                s.walk_to(slot.stand)
+                s.iron_smelters.append(Smelter(slot, "iron-plate", last_tick=0, fuel_until=1000))
+                s.inv["coal"] = coal
+                s.wait(900)
+                s.harvest_smelters(s.iron_smelters, refuel_coal=2, reserve_coal=4)
+                self.assertEqual(s.inv["coal"], coal - 4 if refuelled else coal)
 
     def test_mine_ore_ticks(self):
         s = self.state()
@@ -204,6 +217,116 @@ class SimStateTest(unittest.TestCase):
         s.pause("done")
         self.assertEqual(s.tick, 1)
         self.assertEqual([step.kind for step in s.steps], ["recipe", "pause"])
+
+
+class FixedRoute:
+    """Route stub: always walks via `waypoints`, so tests control the walk legs."""
+
+    def __init__(self, *waypoints):
+        self.waypoints = tuple(waypoints)
+
+    def route(self, start, end, walk_blocked=None):
+        pts = (start, *self.waypoints, end)
+        return (*self.waypoints, end), sum(walk_ticks(a, b) for a, b in zip(pts, pts[1:]))
+
+    def view(self, walk_blocked=None):
+        return None
+
+
+class ReachEntryTest(unittest.TestCase):
+    """The runner fires reach-limited steps as soon as the final walk leg brings their target into reach."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.p = Prototypes.load()
+        cls.sites = extract_sites(mini_map(), cls.p)
+
+    def state(self, *waypoints) -> SimState:
+        s = SimState(self.sites, self.p)
+        s.pos = (0.5, 0.5)
+        s.route_cache = FixedRoute(*waypoints)
+        s.inv.update({"coal": 40, "iron-plate": 30})
+        return s
+
+    def test_reach_entry_distance(self):
+        straight = [(0.0, 0.0), (0.0, 0.0), (40.0, 0.0)]
+        self.assertAlmostEqual(reach_entry_distance(straight, (40.0, 0.0), 10.0), 30.0)
+        self.assertAlmostEqual(reach_entry_distance(straight, (20.0, 6.0), 10.0), 12.0)
+        self.assertEqual(reach_entry_distance(straight, (5.0, 0.0), 10.0), 0.0)
+        self.assertIsNone(reach_entry_distance(straight, (20.0, 20.0), 10.0))
+        corner = [(0.0, 0.0), (10.0, 10.0), (30.0, 10.0)]  # diagonal, then straight
+        self.assertAlmostEqual(reach_entry_distance(corner, (30.0, 10.0), 10.0), math.hypot(10, 10) + 10.0)
+
+    def test_steps_after_a_multi_leg_walk_start_with_the_final_leg(self):
+        s = self.state((20.5, 0.5))
+        s.walk_to((20.5, 20.5), "Walk")
+        first = walk_ticks((0.5, 0.5), (20.5, 0.5))
+        self.assertEqual((s.tick, s.walk_end), (first, first + walk_ticks((20.5, 0.5), (20.5, 20.5))))
+        s.wait(10)
+        s.route_cache = FixedRoute()
+        s.walk_to((30.5, 20.5), "Walk on")  # a walk waits for the previous one to arrive
+        self.assertEqual(s.walk_end, first + walk_ticks((20.5, 0.5), (20.5, 20.5)) + walk_ticks((20.5, 20.5), (30.5, 20.5)))
+        self.assertEqual([step.kind for step in s.steps], ["walk", "walk", "wait", "walk"])
+
+    def test_put_and_take_fire_at_reach_entry(self):
+        s = self.state()
+        target = (40.5, 0.5)
+        s.walk_to(target, "Walk")
+        total = walk_ticks((0.5, 0.5), target)
+        entry = math.ceil(total * (40 - s.reach_entry) / 40)
+        self.assertEqual(s.reach_tick(target), entry)
+        self.assertEqual(s.reach_tick((0.5, 0.5)), 0)
+        self.assertEqual(s.reach_tick((40.5, 30.5)), total)  # never in reach: wait for arrival
+        s.put(target, "coal", 5, "fuel")
+        self.assertEqual(s.tick, entry + 1)
+        s.take(target, "iron-plate", 2, "chest")
+        self.assertEqual(s.tick, entry + 2)
+        s.mine_ore(target, 1)  # mining waits for arrival
+        self.assertEqual(s.tick, total + MINE_ORE_TICKS)
+
+    def test_items_ready_before_arrival_need_no_wait(self):
+        s = self.state()
+        target = (40.5, 0.5)
+        s.craft("iron-gear-wheel", 7)
+        ready = s.pending[-1][0]
+        s.walk_to(target, "Walk")
+        entry = s.reach_tick(target)
+        self.assertLess(entry, ready)
+        self.assertLess(ready, s.walk_end - ARRIVAL_MARGIN)
+        s.put(target, "iron-gear-wheel", 7, "input")
+        self.assertEqual(s.tick, ready + 1)
+        self.assertNotIn("wait", [step.kind for step in s.steps])
+
+    def test_items_ready_after_arrival_wait_from_the_final_leg(self):
+        s = self.state((20.5, 0.5))
+        s.walk_to((20.5, 2.5), "Walk")
+        leg_start = s.tick
+        s.craft("iron-gear-wheel", 10)
+        ready = s.pending[-1][0]
+        self.assertGreater(ready, s.walk_end)
+        s.put((20.5, 2.5), "iron-gear-wheel", 10, "input")
+        self.assertEqual(s.steps[-2].kind, "wait")
+        self.assertEqual(s.steps[-2].ticks, ready - leg_start - 1)
+        self.assertEqual(s.tick, ready + 1)
+
+    def test_harvest_counts_plates_at_reach_entry(self):
+        s = self.state()
+        slot = DrillFurnaceSlot(drill=(40.5, -1.5), furnace=(40.5, 0.5), direction="south", stand=(40.5, 2.5),
+                                distance=0.0)
+        sm = Smelter(slot, "iron-plate", last_tick=0, fuel_until=100_000)
+        s.iron_smelters.append(sm)
+        s.wait(2000)
+        s.harvest_smelters(s.iron_smelters)
+        entry = s.reach_tick(slot.furnace)
+        self.assertLess(entry, s.walk_end)
+        self.assertEqual(s.inv["iron-plate"], 30 + entry // SMELT_TICKS_DRILL)
+
+    def test_red_science_batch_ready_ticks(self):
+        s = self.state()
+        s.inv["copper-plate"] = 10
+        s.craft(PACK, 10)
+        gears = 10 * (30 + 1)
+        self.assertEqual([ready for ready, _, _ in s.pending], [1 + gears + 301 * i + SAFETY for i in range(1, 11)])
 
 
 class RouteCacheTest(unittest.TestCase):

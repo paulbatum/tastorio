@@ -13,8 +13,7 @@ from pathlib import Path
 from tastorio.exporter import run_plan_headless
 from tastorio.prototypes import Prototypes
 from tastorio.scheduler import optimize_steel_axe_schedule, replay_schedule
-from tastorio.sites import extract_sites
-from tastorio.steel_axe import VERIFY_TICKS, solve_steel_axe_macro
+from tastorio.steel_axe import VERIFY_TICKS
 from tastorio.validator import validate_plan
 from tools import common
 from tools.headless import inspect_seed
@@ -67,12 +66,7 @@ def run_seed(seed: int, beam_width: int, max_ticks: int, skip_headless: bool) ->
 
         stage = "optimize"
         prototypes = Prototypes.load()
-        cfg = solve_steel_axe_macro(extract_sites(seed_map, prototypes), prototypes)
-        search = optimize_steel_axe_schedule(
-            seed_map, prototypes, macro_iron=cfg.n_iron_drills, macro_copper=cfg.n_copper_drills,
-            macro_labs=cfg.n_labs, macro_asms=cfg.n_assemblers if cfg.use_automation else 0,
-            macro_steel=cfg.n_steel_furnaces, beam_width=beam_width,
-        )
+        search = optimize_steel_axe_schedule(seed_map, prototypes, beam_width=beam_width)
         result.est_ticks = search.est_ticks
         stage = "replay"
         plan = replay_schedule(search, prototypes, map_gen_settings=settings)

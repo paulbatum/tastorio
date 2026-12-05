@@ -1,8 +1,7 @@
 """Option C two-level hybrid schedule optimizer for Milestone 1 (Steel Axe%).
 
-Level 1: Uses `solve_steel_axe_macro` (CP-SAT) to anchor machine counts, then generates a small
-Pareto candidate set of macro configurations (e.g., hand-craft vs automation assemblers, rocks-only
-vs stone drills, iron/copper/lab counts).
+Level 1: Generates a small candidate set of macro configurations (iron/copper/lab/steel-furnace counts, rocks-only vs
+stone drills) from the seed's sites.
 
 Level 2: For each macro candidate, runs beam search over atomic macro-tasks executed on the fast,
 cloneable `SimState(record_steps=False)` simulator with cached routing, then replays the winning
@@ -11,6 +10,7 @@ task sequence once with `record_steps=True` to emit the verified `Plan`.
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import math
 from dataclasses import dataclass
 
@@ -37,6 +37,11 @@ BOILER_COAL_TICKS = 600  # conservative boiler burn ticks per coal under lab+ass
 RED_CRAFT_TICKS = 333  # hand-craft ticks per red science including its gear (301 + 32)
 RED_LAB_TICKS = 300  # steel-processing lab ticks per red science
 NEAR_ROCK = 65  # rocks farther than this from spawn are not worth an opening detour
+# Entity mining ticks: minable time / character mining speed (the runner's `mine` ends when the entity is gone).
+HUGE_ROCK_TICKS = 360
+BIG_ROCK_TICKS = 240
+TREE_TICKS = 60
+HANDMINE_MIN_ORE = 250  # hand-mining tiles must hold more ore than any schedule mines from one (stone: <= 180)
 
 
 @dataclass(frozen=True)
@@ -267,6 +272,23 @@ def _safe_stand(sites_after: Sites, slot: DrillFurnaceSlot, prototypes: Prototyp
     return slot.stand
 
 
+_REACHABLE: dict[tuple[frozenset[Tile], Point, Point], bool] = {}
+
+
+def _reachable(sites: Sites, target: Point) -> bool:
+    """Whether terrain lets the character walk between spawn and `approach(sites, target)`. Routing from the target
+    end fails fast when it sits in an enclosed pocket. Memoised per terrain, since every macro candidate asks."""
+    key = (sites.walk_blocked, sites.spawn, target)
+    if (found := _REACHABLE.get(key)) is None:
+        try:
+            sites.route(approach(sites, target), sites.spawn)
+            found = True
+        except ValueError:
+            found = False
+        _REACHABLE[key] = found
+    return found
+
+
 def _find_handmine_ore(
     sites_after: Sites,
     seed_map: dict,
@@ -275,12 +297,13 @@ def _find_handmine_ore(
     occupied_tiles: set[Tile],
     prototypes: Prototypes,
 ) -> tuple[Point, Point] | None:
-    """Find a clear (stand, `ore` tile) pair nearest `near` within resource reach (2.7 - margin)."""
+    """Find a clear (stand, `ore` tile) pair nearest `near` within resource reach (2.7 - margin), on a tile holding at
+    least `HANDMINE_MIN_ORE` so repeated hand-mining never exhausts it."""
     res_reach = prototypes.character.reach_resource_distance - 0.25
     ore_tiles = {
         (math.floor(r["x"]), math.floor(r["y"]))
         for r in seed_map.get("resources", [])
-        if r["name"] == ore
+        if r["name"] == ore and r.get("amount", HANDMINE_MIN_ORE) >= HANDMINE_MIN_ORE
     } - occupied_tiles
     if not ore_tiles:
         return None
@@ -313,7 +336,8 @@ def _nearest_ore(seed_map: dict, ore: str, origin: Point, occupied_tiles: set[Ti
     tiles = [
         (math.floor(r["x"]) + 0.5, math.floor(r["y"]) + 0.5)
         for r in seed_map.get("resources", [])
-        if r["name"] == ore and (math.floor(r["x"]), math.floor(r["y"])) not in occupied_tiles
+        if r["name"] == ore and r.get("amount", HANDMINE_MIN_ORE) >= HANDMINE_MIN_ORE
+        and (math.floor(r["x"]), math.floor(r["y"])) not in occupied_tiles
     ]
     return min(tiles, key=lambda p: math.dist(p, origin), default=None)
 
@@ -364,18 +388,19 @@ def build_layout(
 
     route_cache = RouteCache(sites, sites_after, prototypes.character.running_speed)
     iron_wrecks = tuple(w for w in sites.wrecks if w.items.get("iron-plate", 0) > 0)
-    huge_rocks = tuple(r for r in sites.huge_rocks[:4] if math.dist(r, sites.spawn) <= 85) or tuple(sites.huge_rocks[:1])
-    big_rocks = tuple(
-        sorted(
-            (
-                (float(r["x"]), float(r["y"]))
-                for r in seed_map.get("rocks", [])
-                if r["name"] in ("big-rock", "big-sand-rock")
-                and math.dist((float(r["x"]), float(r["y"])), sites.spawn) <= 85
-            ),
-            key=lambda p: math.dist(p, sites.spawn),
-        )[:10]
+    # Fast-routing search ignores obstacles, so drop rocks the exact router cannot reach.
+    huge_rocks = (tuple(r for r in sites.huge_rocks[:4] if math.dist(r, sites.spawn) <= 85 and _reachable(sites, r))
+                  or tuple(itertools.islice((r for r in sites.huge_rocks[:4] if _reachable(sites, r)), 1)))
+    big_near = sorted(
+        (
+            (float(r["x"]), float(r["y"]))
+            for r in seed_map.get("rocks", [])
+            if r["name"] in ("big-rock", "big-sand-rock")
+            and math.dist((float(r["x"]), float(r["y"])), sites.spawn) <= 85
+        ),
+        key=lambda p: math.dist(p, sites.spawn),
     )
+    big_rocks = tuple(itertools.islice((r for r in big_near if _reachable(sites, r)), 10))
     handmine_ore = _find_handmine_ore(sites_after, seed_map, "iron-ore", iron_slots[0].stand, avoid, prototypes)
     handmine_coal = _find_handmine_ore(sites_after, seed_map, "coal", coal_loop.stand, avoid, prototypes)
     stone_near = _nearest_ore(seed_map, "stone", sites.spawn, avoid)
@@ -456,14 +481,14 @@ def execute_task(
     if isinstance(task, MineHugeRock):
         rock = layout.huge_rocks[task.idx]
         sim.walk_to(approach(layout.sites, rock), "Walk to huge rock")
-        sim.mine_entity(rock, 375, {"stone": 24, "coal": 24},
+        sim.mine_entity(rock, HUGE_ROCK_TICKS, {"stone": 24, "coal": 24},
                         "Mine huge rock (guaranteed >=24 stone, >=24 coal)")
         return dataclasses.replace(prog, huge_mined=prog.huge_mined | {task.idx})
 
     if isinstance(task, MineBigRock):
         rock = layout.big_rocks[task.idx]
         sim.walk_to(approach(layout.sites, rock), "Walk to big rock for guaranteed stone")
-        sim.mine_entity(rock, 250, {"stone": 19}, "Mine big rock (+19..20 guaranteed stone)")
+        sim.mine_entity(rock, BIG_ROCK_TICKS, {"stone": 19}, "Mine big rock (+19..20 guaranteed stone)")
         return dataclasses.replace(prog, big_mined=prog.big_mined | {task.idx})
 
     if isinstance(task, ChopTree):
@@ -481,7 +506,7 @@ def execute_task(
             raise RuntimeError("no reachable tree to chop")
         tree, ap = chosen
         sim.walk_to(ap, "Walk to tree for wood")
-        sim.mine_entity(tree, 125, {"wood": 4}, "Chop tree for 4 wood")
+        sim.mine_entity(tree, TREE_TICKS, {"wood": 4}, "Chop tree for 4 wood")
         return dataclasses.replace(prog, used_trees=prog.used_trees | {tree})
 
     if isinstance(task, PlaceIronSmelters):
@@ -524,7 +549,8 @@ def execute_task(
 
     if isinstance(task, BuildCoalLoop):
         n_coal = len(layout.coal_loop.drills)
-        sim.wait_and_harvest_plates(sim.iron_smelters, "iron-plate", 9 * n_coal, refuel_coal=0)
+        # Spare coal beyond the loop's seed keeps the iron smelters burning until the loop exists.
+        sim.wait_and_harvest_plates(sim.iron_smelters, "iron-plate", 9 * n_coal, refuel_coal=2, reserve_coal=n_coal)
         _ensure_stone_for(sim, 5 * n_coal, cfg)
         _ensure_coal_for(sim, n_coal)
         sim.craft("burner-mining-drill", n_coal, f"Craft {n_coal} drills for coal loop")
@@ -594,8 +620,6 @@ def execute_task(
 
         pb = layout.power_block
         sim.walk_to(pb.stand, "Walk to shoreline power & lab block")
-        # Ensure pump, boiler, engine, poles, and labs finish before 10-tile reach entry (prevents early build warnings).
-        sim.wait_for_item("steam-engine", 1)
         sim.build(pb.pump, "Place offshore pump")
         sim.build(pb.boiler, "Place boiler")
         sim.put(pb.boiler.position, "coal", boiler_coal, "fuel", "Fuel boiler with coal")
@@ -676,7 +700,7 @@ def execute_task(
         _top_up_boiler(sim, layout, min_remaining=8000)
         count = prog.red_queued - prog.red_loaded
         if not task.wait_all:
-            # Count only packs already crafted BEFORE the walk's 10-tile reach entry window.
+            # Count only packs already crafted when the walk's final leg starts.
             sim.sync_crafts()
             count = min(count, sim.inv["automation-science-pack"])
             if count <= 0:
@@ -706,6 +730,9 @@ def execute_task(
         return dataclasses.replace(prog, steel_row_built=True)
 
     if isinstance(task, SmeltSteelAndFinish):
+        if prog.red_loaded < prog.red_queued:
+            # Partial loads count the packs crafted on arrival, so an exact-routing replay can leave some behind.
+            prog = execute_task(sim, prog, LoadRedScience(wait_all=True), layout, cfg)
         n_steel = len(layout.steel_row.furnaces)
         sim.wait_and_harvest_plates(sim.iron_smelters, "iron-plate", 250, refuel_coal=4)
         sim.walk_to(layout.steel_row.stand, "Walk to steel row to load 250 iron plates")
@@ -1014,13 +1041,8 @@ def generate_macro_candidates(
     sites: Sites,
     seed_map: dict,
     prototypes: Prototypes,
-    macro_iron: int,
-    macro_copper: int,
-    macro_labs: int,
-    macro_asms: int,
-    macro_steel: int,
 ) -> list[ScheduleConfig]:
-    """Build a compact set of macro candidates anchored by CP-SAT for Level-2 schedule search."""
+    """Build a compact set of macro candidates for Level-2 schedule search."""
     # Estimate guaranteed stone from nearby rocks (within 65 tiles of spawn).
     nearby_huge = sum(1 for r in sites.huge_rocks[:3] if math.dist(r, sites.spawn) <= 65)
     nearby_big = sum(
@@ -1107,24 +1129,12 @@ def _exact_replay_ticks(result: ScheduleSearchResult, prototypes: Prototypes) ->
 def optimize_steel_axe_schedule(
     seed_map: dict,
     prototypes: Prototypes,
-    macro_iron: int,
-    macro_copper: int,
-    macro_labs: int,
-    macro_asms: int,
-    macro_steel: int,
     beam_width: int = 20,
     verbose: bool = False,
 ) -> ScheduleSearchResult:
     """Run Level-1 candidate generation + Level-2 beam search, then exact-route the top finalists."""
     sites = extract_sites(seed_map, prototypes)
-    candidates = generate_macro_candidates(
-        sites, seed_map, prototypes,
-        macro_iron=macro_iron,
-        macro_copper=macro_copper,
-        macro_labs=macro_labs,
-        macro_asms=macro_asms,
-        macro_steel=macro_steel,
-    )
+    candidates = generate_macro_candidates(sites, seed_map, prototypes)
     results: list[ScheduleSearchResult] = []
     total_expanded = 0
     evaluated = 0

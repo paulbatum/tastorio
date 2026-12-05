@@ -444,8 +444,7 @@ def main(argv: list[str] | None = None) -> int:
     def command():
         from tastorio.exporter import run_plan_headless
         from tastorio.scheduler import optimize_steel_axe_schedule, replay_schedule
-        from tastorio.sites import extract_sites
-        from tastorio.steel_axe import VERIFY_TICKS, solve_steel_axe_macro
+        from tastorio.steel_axe import VERIFY_TICKS
         from tools.headless import inspect_seed
 
         settings = json.loads(args.map_gen_settings.read_text(encoding="utf-8")) if args.map_gen_settings else None
@@ -453,12 +452,8 @@ def main(argv: list[str] | None = None) -> int:
         print("Loading seed map...", flush=True)
         seed_map = (json.loads(args.seed_map.read_text(encoding="utf-8")) if args.seed_map
                     else inspect_seed(args.seed, radius=128, map_gen_settings=settings))
-        macro = solve_steel_axe_macro(extract_sites(seed_map, prototypes), prototypes)
-        print(f"Searching schedules (macro {macro})...", flush=True)
-        result = optimize_steel_axe_schedule(
-            seed_map, prototypes, macro_iron=macro.n_iron_drills, macro_copper=macro.n_copper_drills,
-            macro_labs=macro.n_labs, macro_asms=macro.n_assemblers if macro.use_automation else 0,
-            macro_steel=macro.n_steel_furnaces, beam_width=args.beam_width, verbose=True)
+        print("Searching schedules...", flush=True)
+        result = optimize_steel_axe_schedule(seed_map, prototypes, beam_width=args.beam_width, verbose=True)
         if args.trace:
             events = [json.loads(line) for line in args.trace.read_text(encoding="utf-8").splitlines() if line.strip()]
             run = parse_trace(events)
