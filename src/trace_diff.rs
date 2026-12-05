@@ -16,7 +16,7 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 
-use crate::scheduler::{Progress, ScheduleSearchResult, execute_task};
+use crate::search::{ScheduleDomain, SearchResult};
 use crate::sim::SimState;
 use crate::sites::walk_ticks;
 use crate::types::{Point, Prototypes, RunResult, Step, StepKind};
@@ -179,23 +179,23 @@ impl StepRecorder {
     }
 }
 
-/// Replay `result.tasks` exactly as `replay_schedule` does (exact routing, recorded steps), returning predicted
+/// Replay `result.tasks` exactly as `search::replay` does with recorded steps (exact routing), returning predicted
 /// steps, task spans, and the sim's research completion ticks.
-pub fn replay_predictions(
-    result: &ScheduleSearchResult,
+pub fn replay_predictions<D: ScheduleDomain>(
+    result: &SearchResult<D>,
     prototypes: &Prototypes,
 ) -> Result<(Vec<PredictedStep>, Vec<TaskSpan>, BTreeMap<String, i64>)> {
     let layout = &*result.layout;
-    let mut sim = SimState::new(&layout.route_cache, prototypes, true, false);
+    let mut sim = SimState::new(D::route_cache(layout), prototypes, true, false);
     sim.tracer = Some(Box::default());
-    let mut prog = Progress::default();
+    let mut state = D::State::default();
     let mut spans = Vec::with_capacity(result.tasks.len());
     for (i, &task) in result.tasks.iter().enumerate() {
         if let Some(t) = sim.tracer.as_deref_mut() {
             t.task_index = i;
         }
         let first = sim.steps.len();
-        prog = execute_task(&mut sim, &prog, task, layout, &result.config)
+        state = D::execute_task(&mut sim, &state, task, layout, &result.config)
             .map_err(|e| anyhow!("replay failed at task {i} ({task}): {e}"))?;
         let tick = sim.tick;
         if let Some(t) = sim.tracer.as_deref_mut() {
@@ -203,16 +203,13 @@ pub fn replay_predictions(
         }
         spans.push(TaskSpan { index: i, name: task.to_string(), first_step: first, end_step: sim.steps.len() });
     }
-    let research = ["automation", "steel-processing"]
-        .into_iter()
-        .filter_map(|tech| Some((tech.to_string(), sim.tech_done_tick(tech)?)))
-        .collect();
+    let research = sim.research_done().map(|(tech, tick)| (tech.to_string(), tick)).collect();
     let preds = sim.tracer.take().map(|t| t.into_predictions()).unwrap_or_default();
     Ok((preds, spans, research))
 }
 
 /// Replay `result` on the sim and align it with the runner trace `run`.
-pub fn analyze_run(result: &ScheduleSearchResult, prototypes: &Prototypes, run: &RunResult) -> Result<TraceReport> {
+pub fn analyze_run<D: ScheduleDomain>(result: &SearchResult<D>, prototypes: &Prototypes, run: &RunResult) -> Result<TraceReport> {
     let (preds, spans, research) = replay_predictions(result, prototypes)?;
     Ok(analyze(&preds, &spans, run, Some(&research)))
 }
@@ -982,8 +979,8 @@ mod tests {
         let path = crate::bench::corpus_dir().join(format!("seed-{seed}.json"));
         let (Ok(p), true) = (Prototypes::shared(), path.exists()) else { return };
         let seed_map = crate::bench::cached_seed_map(seed, None).unwrap();
-        let result = crate::scheduler::optimize_steel_axe_schedule(&seed_map, p, 4, false).unwrap();
-        let plan = crate::scheduler::replay_schedule(&result, p, None).unwrap();
+        let result = crate::goals::steel_axe::optimize_steel_axe_schedule(&seed_map, p, 4, false).unwrap();
+        let plan = crate::goals::steel_axe::replay_schedule(&result, p, None).unwrap();
         let (preds, spans, research) = replay_predictions(&result, p).unwrap();
 
         assert_eq!(preds.len(), plan.steps.len());
@@ -1001,7 +998,7 @@ mod tests {
             next = span.end_step;
         }
         assert_eq!(next, preds.len());
-        assert_eq!(preds.last().map(|p| p.sim_done), crate::scheduler::exact_replay_ticks(&result, p));
+        assert_eq!(preds.last().map(|p| p.sim_done), crate::goals::steel_axe::exact_replay_ticks(&result, p));
 
         assert!(!result.tasks.is_empty());
         let final_tick = preds.last().unwrap().sim_done;

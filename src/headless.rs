@@ -16,7 +16,8 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use rustc_hash::FxHashMap;
 use serde_json::{Map, Value, json};
 
-use crate::types::{RunResult, SeedMap};
+use crate::exporter::{ExportOptions, RunnerKind, export_mod};
+use crate::types::{Plan, Prototypes, RunResult, SeedMap};
 
 /// Mods shipped with the game; all but `base` are disabled in every run.
 pub const BUNDLED_MODS: [&str; 4] = ["base", "quality", "elevated-rails", "space-age"];
@@ -363,6 +364,20 @@ pub fn run_mod_headless_in(
         bail!("headless run failed ({}):\n{}", result.returncode, result.tail(15));
     }
     parse_trace_text(&fs::read_to_string(&trace)?)
+}
+
+/// Export `plan` as a `tastorio-runner` mod in a temporary directory and run it headless on a fresh map of its seed
+/// for `ticks` ticks.
+pub fn run_plan_headless(plan: &Plan, ticks: i64, prototypes: &Prototypes, stall_ticks: i64) -> Result<RunResult> {
+    let work = TempDir::new("tastorio-run-")?;
+    run_plan_headless_in(plan, ticks, prototypes, stall_ticks, work.path())
+}
+
+/// [`run_plan_headless`] in a caller-owned `work_dir`.
+pub fn run_plan_headless_in(plan: &Plan, ticks: i64, prototypes: &Prototypes, stall_ticks: i64, work_dir: &Path) -> Result<RunResult> {
+    let options = ExportOptions { stall_ticks, runner: RunnerKind::Tastorio, ..ExportOptions::default() };
+    let mod_dir = export_mod(plan, work_dir.join("mod-src"), prototypes, &options)?;
+    run_mod_headless(&mod_dir, plan.seed, plan.map_gen_settings.as_ref(), ticks, None)
 }
 
 // ---------------------------------------------------------------------------------------------------------------

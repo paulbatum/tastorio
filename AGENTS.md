@@ -4,7 +4,7 @@ A single Rust crate (`src/`, one `tastorio` binary; `./target/release/tastorio -
 
 - [docs/brainstorming.md](docs/brainstorming.md) — Initial brainstorming conversation on computing/optimizing Factorio speedruns, tractability boundaries, simplified graph-based Factorio models, and bootstrapping logistics taxes from TAS runs.
 - [docs/headless.md](docs/headless.md) — The locked Factorio resources (`tastorio resources`), running headless Factorio, the seed inspector, and how to control a character with no player. Read before writing mods or code that runs the game.
-- [docs/tastorio.md](docs/tastorio.md) — The crate's modules: prototype lookups, the TAS plan IR, the offline validator, sites and blocks, the sim and Steel Axe% scheduler, exporting plans to runner mods, benchmarking, and trace diffs. Read before writing, checking, or running plans.
+- [docs/tastorio.md](docs/tastorio.md) — The crate's modules: prototype lookups, the TAS plan IR, the offline validator, sites and blocks, the goal-agnostic sim and schedule search, goals such as Steel Axe%, exporting plans to runner mods, benchmarking by goal, and trace diffs. Read before writing, checking, or running plans.
 
 ## Workflow notes
 

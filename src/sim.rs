@@ -39,7 +39,7 @@ pub fn fuel_ticks(fuel: &str) -> i64 {
     if fuel == "wood" { FUEL_TICKS_WOOD } else { FUEL_TICKS_COAL }
 }
 
-/// A simulation failure inside the sim or scheduler.
+/// A simulation failure inside the sim or a goal's task execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimError(pub String);
 
@@ -446,11 +446,8 @@ pub struct SimState<'a> {
     pub labs_built: usize,
     pub lab_busy_until: Vec<i64>,
     pub active_tech: Option<&'static str>,
-    pub automation_done_tick: Option<i64>,
-    pub steel_processing_done_tick: Option<i64>,
-    pub asm_done_tick: i64,
-    pub asm_packs: Vec<i64>,
-    pub steel_row_built: bool,
+    /// (tech, tick its research is modelled to finish), in the order first scheduled.
+    research: Arc<[(&'static str, i64)]>,
     /// Diagnostics hook: records each emitted step's predicted completion tick (`trace_diff`). `None` in search.
     pub tracer: Option<Box<StepRecorder>>,
     /// Test hook: walk via these waypoints instead of routing.
@@ -493,11 +490,7 @@ impl<'a> SimState<'a> {
             labs_built: 0,
             lab_busy_until: Vec::new(),
             active_tech: None,
-            automation_done_tick: None,
-            steel_processing_done_tick: None,
-            asm_done_tick: 0,
-            asm_packs: Vec::new(),
-            steel_row_built: false,
+            research: Arc::from(Vec::new()),
             tracer: None,
             #[cfg(test)]
             fixed_route: None,
@@ -543,11 +536,7 @@ impl<'a> SimState<'a> {
             labs_built: self.labs_built,
             lab_busy_until: self.lab_busy_until.clone(),
             active_tech: self.active_tech,
-            automation_done_tick: self.automation_done_tick,
-            steel_processing_done_tick: self.steel_processing_done_tick,
-            asm_done_tick: self.asm_done_tick,
-            asm_packs: self.asm_packs.clone(),
-            steel_row_built: self.steel_row_built,
+            research: self.research.clone(),
             tracer: self.tracer.clone(),
             #[cfg(test)]
             fixed_route: self.fixed_route.clone(),
@@ -570,11 +559,22 @@ impl<'a> SimState<'a> {
 
     /// Tick research of `tech` is modelled to finish, if scheduled.
     pub fn tech_done_tick(&self, tech: &str) -> Option<i64> {
-        match tech {
-            "automation" => self.automation_done_tick,
-            "steel-processing" => self.steel_processing_done_tick,
-            _ => None,
+        self.research.iter().find(|(t, _)| *t == tech).map(|&(_, tick)| tick)
+    }
+
+    /// Record that research of `tech` is modelled to finish at `tick` (replacing any earlier estimate).
+    pub fn set_tech_done(&mut self, tech: &'static str, tick: i64) {
+        let mut research = self.research.to_vec();
+        match research.iter_mut().find(|(t, _)| *t == tech) {
+            Some(e) => e.1 = tick,
+            None => research.push((tech, tick)),
         }
+        self.research = Arc::from(research);
+    }
+
+    /// Every scheduled research as (tech, modelled finish tick).
+    pub fn research_done(&self) -> impl Iterator<Item = (&'static str, i64)> + '_ {
+        self.research.iter().copied()
     }
 
     /// Whether a character fits at `point` with the tiles built so far.

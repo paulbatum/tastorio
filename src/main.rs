@@ -7,13 +7,13 @@ use serde_json::Value;
 
 use tastorio::bench::{self, BenchConfig};
 use tastorio::exporter::{ExportOptions, RunnerKind, export_mod, zip_mod};
+use tastorio::goals::steel_axe::{self, VERIFY_STALL_TICKS, VERIFY_TICKS, optimize_steel_axe_schedule, replay_schedule};
+use tastorio::goals::{self, GoalSpec};
 use tastorio::headless;
 use tastorio::resources::{self, Resources};
-use tastorio::scheduler::{optimize_steel_axe_schedule, replay_schedule};
-use tastorio::steel_axe::{self, VERIFY_STALL_TICKS, VERIFY_TICKS};
 use tastorio::trace_diff;
 use tastorio::types::{Plan, Prototypes, SeedMap, Severity};
-use tastorio::validator::validate_plan;
+use tastorio::validator::{format_diagnostic, validate_plan};
 
 /// Tastorio: Factorio speedrun planning — Steel Axe% search, plan validation, export, headless runs, and resources.
 #[derive(Parser)]
@@ -45,8 +45,11 @@ enum Command {
         #[arg(long)]
         verify: bool,
     },
-    /// Benchmark the Steel Axe% solver on the seed corpus.
+    /// Benchmark a goal's solver on the seed corpus.
     Bench {
+        /// Goal to benchmark.
+        #[arg(long, default_value = "steel-axe", value_parser = parse_goal)]
+        goal: &'static GoalSpec,
         /// `default` (10 seeds), `stress50` (50 seeds), `edge` (curated edge cases), or comma-separated seeds.
         #[arg(long, default_value = "default")]
         seeds: String,
@@ -54,8 +57,9 @@ enum Command {
         workers: usize,
         #[arg(long, default_value_t = 20)]
         beam_width: usize,
-        #[arg(long, default_value_t = VERIFY_TICKS)]
-        max_ticks: i64,
+        /// Headless tick cap (default: the goal's own cap).
+        #[arg(long)]
+        max_ticks: Option<i64>,
         /// Validate plans without verifying the goal headless.
         #[arg(long)]
         skip_headless: bool,
@@ -153,6 +157,10 @@ enum ResourcesCommand {
     Lock { version: String },
 }
 
+fn parse_goal(name: &str) -> Result<&'static GoalSpec, String> {
+    goals::find_goal(name).map_err(|e| e.to_string())
+}
+
 fn read_json<T: serde::de::DeserializeOwned>(path: &PathBuf) -> Result<T> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
@@ -161,7 +169,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &PathBuf) -> Result<T> {
 fn print_diagnostics(plan: &Plan, prototypes: &Prototypes, seed_map: Option<&SeedMap>) -> bool {
     let diagnostics = validate_plan(plan, prototypes, seed_map);
     for d in &diagnostics {
-        println!("{}", steel_axe::format_diagnostic(d));
+        println!("{}", format_diagnostic(d));
     }
     diagnostics.iter().any(|d| d.severity == Severity::Error)
 }
@@ -201,7 +209,7 @@ fn steel_axe_command(
         println!("{}", out.display());
     }
     if verify {
-        let run = steel_axe::run_plan_headless(&plan, VERIFY_TICKS, prototypes, VERIFY_STALL_TICKS)?;
+        let run = headless::run_plan_headless(&plan, VERIFY_TICKS, prototypes, VERIFY_STALL_TICKS)?;
         println!("{}", headless::to_json_indented(&run, 1)?);
     }
     Ok(ExitCode::SUCCESS)
@@ -232,7 +240,7 @@ fn trace_diff_command(
         None => {
             let plan = replay_schedule(&result, prototypes, settings)?;
             println!("Running {} steps headless...", plan.steps.len());
-            let run = steel_axe::run_plan_headless(&plan, ticks, prototypes, stall_ticks)?;
+            let run = headless::run_plan_headless(&plan, ticks, prototypes, stall_ticks)?;
             if let Some(path) = &save_trace {
                 let lines: String = run.events.iter().map(|e| e.to_string() + "\n").collect();
                 headless::write_atomic(path, lines)?;
@@ -269,13 +277,14 @@ fn run() -> Result<ExitCode> {
         Command::SteelAxe { seed, seed_map, map_gen_settings, beam_width, out, verify } => {
             steel_axe_command(seed, seed_map, map_gen_settings, beam_width, out, verify)
         }
-        Command::Bench { seeds, workers, beam_width, max_ticks, skip_headless, out, compare } => {
+        Command::Bench { goal, seeds, workers, beam_width, max_ticks, skip_headless, out, compare } => {
+            let max_ticks = max_ticks.unwrap_or(goal.default_max_ticks);
             anyhow::ensure!(workers >= 1 && beam_width >= 1 && max_ticks >= 1, "--workers, --beam-width and --max-ticks must be positive");
             let seeds = bench::parse_seeds(&seeds).map_err(|e| anyhow::anyhow!("--seeds: {e}"))?;
             let out = out.unwrap_or_else(|| bench::corpus_dir().join("latest.json"));
             let baseline = compare.as_deref().map(bench::read_report).transpose()?;
-            let config = BenchConfig { beam_width, max_ticks, skip_headless };
-            let runner = |seed| steel_axe::run_seed(seed, beam_width, max_ticks, skip_headless);
+            let config = BenchConfig { goal, beam_width, max_ticks, skip_headless };
+            let runner = |seed| (goal.run_seed)(seed, &config);
             let report = bench::run_benchmark(&seeds, workers, config, runner, Some(&out))?;
             println!("{}", bench::summary_text(&report, &out));
             if let Some(baseline) = &baseline {

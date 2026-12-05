@@ -1,0 +1,276 @@
+//! Goal-agnostic two-level schedule search.
+//!
+//! A goal implements [`ScheduleDomain`]. Level 1 asks the domain for a small set of macro configurations and builds a
+//! layout for each. Level 2 runs, for each candidate in parallel, a beam search over the domain's atomic macro-tasks
+//! executed on the fast cloneable [`SimState`] (no recorded steps, fast routing). The top finalists are then replayed
+//! with exact routing and the fastest wins; [`replay`] with `record_steps` turns the winner into plan steps.
+
+use std::fmt;
+use std::hash::Hash;
+use std::sync::Arc;
+
+use anyhow::{Result, anyhow, bail};
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+
+use crate::sim::{RouteCache, SimResult, SimState, sim_bail};
+use crate::types::Prototypes;
+
+/// A goal's schedule search problem.
+///
+/// Level-1 hooks take `&self` (the domain value holds the seed's inputs). Per-state hooks are associated functions,
+/// so a [`SearchResult`] alone is enough to replay a schedule.
+pub trait ScheduleDomain: Sync {
+    /// Macro configuration evaluated by one Level-2 search.
+    type Config: Clone + Send + Sync + fmt::Display;
+    /// Precomputed geometry and routes for a seed + config.
+    type Layout: Send + Sync;
+    /// Atomic macro-task.
+    type Task: Copy + Send + Sync + fmt::Display;
+    /// Goal progress carried beside the [`SimState`].
+    type State: Clone + Default + Send;
+    /// Beam deduplication key.
+    type Key: Eq + Hash;
+
+    /// Goal name for messages.
+    fn name(&self) -> &str;
+    /// Level-1 macro candidates, in evaluation order.
+    fn candidates(&self) -> Vec<Self::Config>;
+    /// Layout for `cfg` (an error makes the candidate infeasible).
+    fn build_layout(&self, cfg: &Self::Config) -> Result<Self::Layout>;
+    /// Short label for `cfg` in verbose progress lines.
+    fn config_label(&self, cfg: &Self::Config) -> String;
+
+    /// Routes the sim walks on for `layout`.
+    fn route_cache(layout: &Self::Layout) -> &RouteCache;
+    /// The feasible, non-dominated next tasks from `(sim, state)`.
+    fn legal_next_tasks(sim: &mut SimState<'_>, state: &Self::State, layout: &Self::Layout, cfg: &Self::Config) -> Vec<Self::Task>;
+    /// Execute `task` on `sim` in place and return the updated state.
+    fn execute_task<'a>(
+        sim: &mut SimState<'a>,
+        state: &Self::State,
+        task: Self::Task,
+        layout: &'a Self::Layout,
+        cfg: &Self::Config,
+    ) -> SimResult<Self::State>;
+    /// Heuristic remaining ticks from `(sim, state)` to the goal (0 when done).
+    fn estimate_remaining_ticks(sim: &SimState<'_>, state: &Self::State, layout: &Self::Layout, cfg: &Self::Config) -> i64;
+    /// Whether `state` has reached the goal.
+    fn is_done(state: &Self::State) -> bool;
+    /// Beam deduplication key of `state`.
+    fn key(state: &Self::State) -> Self::Key;
+}
+
+/// Search parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchOptions {
+    /// States kept per beam depth.
+    pub beam_width: usize,
+    /// Maximum tasks per schedule.
+    pub max_depth: usize,
+    /// Candidates re-evaluated with exact routing.
+    pub finalists: usize,
+    /// Print a line per candidate and finalist.
+    pub verbose: bool,
+}
+
+impl SearchOptions {
+    pub fn new(beam_width: usize) -> Self {
+        Self { beam_width, max_depth: 40, finalists: 8, verbose: false }
+    }
+}
+
+/// The best schedule found for one macro configuration (or overall, from [`optimize`]).
+pub struct SearchResult<D: ScheduleDomain> {
+    pub config: D::Config,
+    pub layout: Arc<D::Layout>,
+    pub tasks: Vec<D::Task>,
+    pub est_ticks: i64,
+    pub candidates_evaluated: usize,
+    pub states_expanded: usize,
+}
+
+impl<D: ScheduleDomain> Clone for SearchResult<D> {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            layout: self.layout.clone(),
+            tasks: self.tasks.clone(),
+            est_ticks: self.est_ticks,
+            candidates_evaluated: self.candidates_evaluated,
+            states_expanded: self.states_expanded,
+        }
+    }
+}
+
+impl<D: ScheduleDomain> fmt::Debug for SearchResult<D>
+where
+    D::Config: fmt::Debug,
+    D::Layout: fmt::Debug,
+    D::Task: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SearchResult")
+            .field("config", &self.config)
+            .field("layout", &self.layout)
+            .field("tasks", &self.tasks)
+            .field("est_ticks", &self.est_ticks)
+            .field("candidates_evaluated", &self.candidates_evaluated)
+            .field("states_expanded", &self.states_expanded)
+            .finish()
+    }
+}
+
+type BeamEntry<'a, D> = (i64, SimState<'a>, <D as ScheduleDomain>::State, Vec<<D as ScheduleDomain>::Task>);
+
+/// Beam search over task sequences for one `cfg`: the fastest finished schedule as (tasks, ticks, states expanded),
+/// or None if none finishes within `opts.max_depth` tasks.
+pub fn beam_search<D: ScheduleDomain>(
+    layout: &D::Layout,
+    prototypes: &Prototypes,
+    cfg: &D::Config,
+    opts: &SearchOptions,
+) -> Option<(Vec<D::Task>, i64, usize)> {
+    let init = SimState::new(D::route_cache(layout), prototypes, false, true);
+    let mut beam: Vec<BeamEntry<'_, D>> = vec![(0, init, D::State::default(), Vec::new())];
+    let mut best_done: Option<(i64, Vec<D::Task>)> = None;
+    let mut states_expanded = 0;
+
+    for _ in 0..opts.max_depth {
+        if beam.is_empty() {
+            break;
+        }
+        // Insertion-ordered map: a better state for a key replaces the old one in place.
+        let mut next: Vec<BeamEntry<'_, D>> = Vec::new();
+        let mut index: FxHashMap<D::Key, usize> = FxHashMap::default();
+        for (_, mut sim, state, tasks) in beam {
+            if best_done.as_ref().is_some_and(|b| sim.tick >= b.0) {
+                continue;
+            }
+            for task in D::legal_next_tasks(&mut sim, &state, layout, cfg) {
+                states_expanded += 1;
+                let mut child = sim.clone_with(Some(false));
+                let Ok(cstate) = D::execute_task(&mut child, &state, task, layout, cfg) else { continue };
+                let mut ctasks = tasks.clone();
+                ctasks.push(task);
+                if D::is_done(&cstate) {
+                    if best_done.as_ref().is_none_or(|b| child.tick < b.0) {
+                        best_done = Some((child.tick, ctasks));
+                    }
+                    continue;
+                }
+                if best_done.as_ref().is_some_and(|b| child.tick >= b.0) {
+                    continue;
+                }
+                let score = child.tick + D::estimate_remaining_ticks(&child, &cstate, layout, cfg);
+                let key = D::key(&cstate);
+                match index.get(&key) {
+                    None => {
+                        index.insert(key, next.len());
+                        next.push((score, child, cstate, ctasks));
+                    }
+                    Some(&i) => {
+                        if child.tick < next[i].1.tick {
+                            next[i] = (score, child, cstate, ctasks);
+                        }
+                    }
+                }
+            }
+        }
+        next.sort_by_key(|e| (e.0, e.1.tick));
+        next.truncate(opts.beam_width);
+        beam = next;
+    }
+    let (ticks, tasks) = best_done?;
+    Some((tasks, ticks, states_expanded))
+}
+
+/// Build the layout for one `cfg` and beam-search it. None if the layout or every schedule is infeasible.
+pub fn search_config<D: ScheduleDomain>(
+    domain: &D,
+    prototypes: &Prototypes,
+    cfg: &D::Config,
+    opts: &SearchOptions,
+) -> Option<SearchResult<D>> {
+    let layout = Arc::new(domain.build_layout(cfg).ok()?);
+    let (tasks, est_ticks, states_expanded) = beam_search::<D>(&layout, prototypes, cfg, opts)?;
+    Some(SearchResult { config: cfg.clone(), layout, tasks, est_ticks, candidates_evaluated: 1, states_expanded })
+}
+
+/// Replay `result.tasks` from a fresh state with exact routing, returning the final sim and goal state. Fails if a
+/// task fails or the schedule does not reach the goal.
+pub fn replay<'a, D: ScheduleDomain>(
+    result: &'a SearchResult<D>,
+    prototypes: &'a Prototypes,
+    record_steps: bool,
+) -> SimResult<(SimState<'a>, D::State)> {
+    let layout = &*result.layout;
+    let mut sim = SimState::new(D::route_cache(layout), prototypes, record_steps, false);
+    let mut state = D::State::default();
+    for &task in &result.tasks {
+        state = D::execute_task(&mut sim, &state, task, layout, &result.config)?;
+    }
+    if !D::is_done(&state) {
+        sim_bail!("replayed schedule did not finish");
+    }
+    Ok((sim, state))
+}
+
+/// Replay `result.tasks` with exact routing (no steps) to get the true simulated ticks.
+pub fn exact_replay_ticks<D: ScheduleDomain>(result: &SearchResult<D>, prototypes: &Prototypes) -> Option<i64> {
+    replay(result, prototypes, false).ok().map(|(sim, _)| sim.tick)
+}
+
+/// Level-1 candidates + parallel Level-2 beam search, then exact-route the top finalists and keep the fastest.
+pub fn optimize<D: ScheduleDomain>(domain: &D, prototypes: &Prototypes, opts: &SearchOptions) -> Result<SearchResult<D>> {
+    let candidates = domain.candidates();
+    let n = candidates.len();
+    let searched: Vec<Option<SearchResult<D>>> = candidates
+        .par_iter()
+        .enumerate()
+        .map(|(idx, cfg)| {
+            let res = search_config(domain, prototypes, cfg, opts);
+            if opts.verbose {
+                match &res {
+                    Some(r) => println!(
+                        "  [{}/{n}] {} -> fast_est={}t ({:.1}s, {} states)",
+                        idx + 1,
+                        domain.config_label(cfg),
+                        r.est_ticks,
+                        r.est_ticks as f64 / 60.0,
+                        r.states_expanded
+                    ),
+                    None => println!("  [{}/{n}] {cfg} -> infeasible", idx + 1),
+                }
+            }
+            res
+        })
+        .collect();
+    let evaluated = searched.len();
+    let mut results: Vec<SearchResult<D>> = searched.into_iter().flatten().collect();
+    let total_expanded: usize = results.iter().map(|r| r.states_expanded).sum();
+    if results.is_empty() {
+        bail!("No feasible {} schedule found across all macro candidates", domain.name());
+    }
+
+    // Re-evaluate the top finalists with exact routing so obstacle detours are accounted for accurately.
+    results.sort_by_key(|r| r.est_ticks);
+    results.truncate(opts.finalists);
+    let exact: Vec<Option<i64>> = results.par_iter().map(|r| exact_replay_ticks(r, prototypes)).collect();
+    let mut best: Option<SearchResult<D>> = None;
+    for (finalist, exact_t) in results.into_iter().zip(exact) {
+        let Some(exact_t) = exact_t else { continue };
+        if opts.verbose {
+            println!(
+                "  exact replay: {} -> {exact_t}t ({:.1}s)",
+                domain.config_label(&finalist.config),
+                exact_t as f64 / 60.0
+            );
+        }
+        if best.as_ref().is_none_or(|b| exact_t < b.est_ticks) {
+            best = Some(SearchResult { est_ticks: exact_t, ..finalist });
+        }
+    }
+    let best = best.ok_or_else(|| anyhow!("No finalist survived exact replay"))?;
+    Ok(SearchResult { candidates_evaluated: evaluated, states_expanded: total_expanded, ..best })
+}

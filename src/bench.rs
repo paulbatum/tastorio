@@ -1,7 +1,8 @@
-//! Benchmarking the Steel Axe% solver across the seed corpus into a `BenchReport`.
+//! Benchmarking a goal's solver across the seed corpus into a `BenchReport`.
 //!
-//! The per-seed pipeline is supplied by the caller as a `runner` closure;
-//! [`run_benchmark`] runs it in parallel, streams one status line per finished seed, and writes the report.
+//! [`BenchConfig`] names the goal ([`GoalSpec`]), whose `run_seed` is the per-seed pipeline. The caller supplies that
+//! pipeline as a `runner` closure; [`run_benchmark`] runs it in parallel, streams one status line per finished seed,
+//! and writes the report. Passes are counted against the goal's `target_ticks`.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -13,8 +14,10 @@ use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use serde_json::Value;
 
+use crate::goals::GoalSpec;
 use crate::headless::{self, repo_root, to_json_indented, write_atomic};
-use crate::types::{BenchReport, BenchSummary, SeedMap, SeedResult};
+use crate::types::{BenchReport, BenchSummary, Diagnostic, Plan, Prototypes, SeedMap, SeedResult, Severity};
+use crate::validator::validate_plan;
 
 /// The Any% development corpus.
 pub const DEFAULT_SEEDS: [u64; 10] =
@@ -33,9 +36,6 @@ pub const STRESS_SEEDS: [u64; 50] = [
 pub const EDGE_CASE_SEEDS: &[u64] = &[
     2449426204, // validate/out-of-reach on Steel Axe%
 ];
-
-/// Ticks under which a pass counts toward `under_12m`.
-pub const TWELVE_MINUTES: i64 = 12 * 3600;
 
 /// Directory holding cached seed maps and bench reports.
 pub fn corpus_dir() -> PathBuf {
@@ -97,7 +97,8 @@ fn median(values: &[i64]) -> Option<f64> {
     }
 }
 
-pub fn summarize(results: &[SeedResult]) -> BenchSummary {
+/// Summary counts over `results`; passes finishing under `target_ticks` count toward `under_target`.
+pub fn summarize(results: &[SeedResult], target_ticks: i64) -> BenchSummary {
     let ticks: Vec<i64> = results.iter().filter(|r| r.status == "PASS").filter_map(|r| r.real_ticks).collect();
     let mut failures: BTreeMap<String, usize> = BTreeMap::new();
     for r in results {
@@ -112,7 +113,7 @@ pub fn summarize(results: &[SeedResult]) -> BenchSummary {
         median_ticks: median(&ticks),
         min_ticks: ticks.iter().copied().min(),
         max_ticks: ticks.iter().copied().max(),
-        under_12m: ticks.iter().filter(|&&t| t < TWELVE_MINUTES).count(),
+        under_target: ticks.iter().filter(|&&t| t < target_ticks).count(),
         failures,
     }
 }
@@ -148,6 +149,18 @@ pub fn duration(ticks: Option<f64>) -> String {
 /// [`duration`] for integer tick counts.
 pub fn duration_ticks(ticks: Option<i64>) -> String {
     duration(ticks.map(|t| t as f64))
+}
+
+/// Label of the `under_target` count, e.g. `Under 12m`, `Under 12m30s`, or `Under 43210 ticks`.
+pub fn target_label(target_ticks: i64) -> String {
+    let seconds = target_ticks / 60;
+    if target_ticks % 3600 == 0 {
+        format!("Under {}m", target_ticks / 3600)
+    } else if target_ticks % 60 == 0 {
+        format!("Under {}m{:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("Under {target_ticks} ticks")
+    }
 }
 
 /// The per-seed line printed as each seed finishes.
@@ -189,12 +202,60 @@ pub fn read_report(path: &Path) -> Result<BenchReport> {
     serde_json::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))
 }
 
-/// Report header fields recorded alongside the results.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The benchmarked goal and the report header fields recorded alongside the results.
+#[derive(Debug, Clone, Copy)]
 pub struct BenchConfig {
+    pub goal: &'static GoalSpec,
     pub beam_width: usize,
     pub max_ticks: i64,
     pub skip_headless: bool,
+}
+
+/// Validate a goal's `plan` against `seed_map` and, unless `config.skip_headless`, run it headless for
+/// `config.max_ticks` ticks with `stall_ticks`, recording the counts and verdict in `result`. A run passes when it
+/// reaches the plan's goal with no warnings or errors. `stage` is set to the step in progress, so a goal's `run_seed`
+/// can report an error as `FAIL:<stage>`.
+pub fn check_plan(
+    plan: &Plan,
+    seed_map: &SeedMap,
+    prototypes: &Prototypes,
+    config: &BenchConfig,
+    stall_ticks: i64,
+    result: &mut SeedResult,
+    stage: &mut &'static str,
+) -> Result<()> {
+    *stage = "validate";
+    let diagnostics = validate_plan(plan, prototypes, Some(seed_map));
+    let errors: Vec<&Diagnostic> = diagnostics.iter().filter(|d| d.severity == Severity::Error).collect();
+    result.validation_errors = errors.len();
+    result.validation_warnings = diagnostics.iter().filter(|d| d.severity == Severity::Warning).count();
+    if let Some(first) = errors.first() {
+        result.status = "FAIL:validate".into();
+        result.reason = first.code.clone();
+        result.detail = first.message.clone();
+    } else if config.skip_headless {
+        result.status = "VALIDATED".into();
+    } else {
+        *stage = "headless";
+        let run = headless::run_plan_headless(plan, config.max_ticks, prototypes, stall_ticks)?;
+        result.real_ticks = if run.completed { run.final_tick } else { None };
+        result.headless_warnings = run.warnings.len();
+        result.headless_errors = run.errors.len();
+        if run.reason.as_deref() == Some("goal") && run.warnings.is_empty() && run.errors.is_empty() {
+            result.status = "PASS".into();
+        } else {
+            result.status = "FAIL:headless".into();
+            result.reason = match run.reason.as_deref() {
+                Some("goal") => (if run.errors.is_empty() { "warnings" } else { "errors" }).into(),
+                Some(other) => other.into(),
+                None => "tick limit".into(),
+            };
+            if let Some(first) = run.errors.first().or(run.warnings.first()) {
+                result.detail = first.to_string();
+            }
+        }
+    }
+    Ok(())
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -247,10 +308,12 @@ where
             .collect()
     });
     let report = BenchReport {
+        goal: config.goal.name.into(),
         beam_width: config.beam_width,
         max_ticks: config.max_ticks,
+        target_ticks: config.goal.target_ticks,
         skip_headless: config.skip_headless,
-        summary: summarize(&results),
+        summary: summarize(&results, config.goal.target_ticks),
         results,
     };
     if let Some(path) = out_path {
@@ -269,7 +332,7 @@ pub fn summary_text(report: &BenchReport, out_path: &Path) -> String {
     lines.push(format!("{:17} {}", "Median finish", duration(s.median_ticks)));
     lines.push(format!("{:17} {}", "Min finish", duration_ticks(s.min_ticks)));
     lines.push(format!("{:17} {}", "Max finish", duration_ticks(s.max_ticks)));
-    lines.push(format!("Under 12m         {}", s.under_12m));
+    lines.push(format!("{:17} {}", target_label(report.target_ticks), s.under_target));
     for (failure, count) in &s.failures {
         lines.push(format!("  {failure}  {count}"));
     }
@@ -322,13 +385,21 @@ fn seed_verdict(old: &SeedResult, new: &SeedResult, ticks: fn(&SeedResult) -> Op
     }
 }
 
-/// A diff of `new` against `baseline`: summary deltas, a per-seed table for shared seeds (status flips and tick
-/// deltas, with regressions flagged), and seeds present on only one side. Finish times are compared on `real_ticks`,
-/// or on `est_ticks` when either report skipped headless verification.
+/// A diff of `new` against `baseline`: a warning when they differ in goal or target, summary deltas, a per-seed table
+/// for shared seeds (status flips and tick deltas, with regressions flagged), and seeds present on only one side.
+/// Finish times are compared on `real_ticks`, or on `est_ticks` when either report skipped headless verification.
 pub fn format_comparison(new: &BenchReport, baseline: &BenchReport) -> String {
     let (n, b) = (&new.summary, &baseline.summary);
     let use_est = new.skip_headless || baseline.skip_headless;
     let mut lines = vec!["\nComparison against baseline".to_string()];
+    if new.goal != baseline.goal {
+        lines.push(format!("Warning: goal {} differs from the baseline's goal {}", new.goal, baseline.goal));
+    } else if new.target_ticks != baseline.target_ticks {
+        lines.push(format!(
+            "Warning: target {} ticks differs from the baseline's target {} ticks",
+            new.target_ticks, baseline.target_ticks
+        ));
+    }
     let count = |label: &str, old: usize, new_value: usize, old_total: usize, new_total: usize| {
         let delta = new_value as i64 - old as i64;
         let delta = if delta == 0 { String::new() } else { format!("  ({delta:+})") };
@@ -356,9 +427,9 @@ pub fn format_comparison(new: &BenchReport, baseline: &BenchReport) -> String {
         lines.push(stat("Min estimate", f(bmin), f(nmin)));
         lines.push(stat("Max estimate", f(bmax), f(nmax)));
     }
-    let delta = n.under_12m as i64 - b.under_12m as i64;
+    let delta = n.under_target as i64 - b.under_target as i64;
     let delta = if delta == 0 { String::new() } else { format!("  ({delta:+})") };
-    lines.push(format!("{:17} {} -> {}{delta}", "Under 12m", b.under_12m, n.under_12m));
+    lines.push(format!("{:17} {} -> {}{delta}", target_label(new.target_ticks), b.under_target, n.under_target));
 
     let old_by_seed: BTreeMap<u64, &SeedResult> = baseline.results.iter().map(|r| (r.seed, r)).collect();
     let new_seeds: std::collections::BTreeSet<u64> = new.results.iter().map(|r| r.seed).collect();
@@ -425,7 +496,10 @@ pub fn exit_code(report: &BenchReport) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::goals::steel_axe::SPEC;
     use crate::headless::TempDir;
+
+    const TARGET: i64 = 12 * 3600;
 
     fn result(seed: u64, status: &str, reason: &str, real: Option<i64>) -> SeedResult {
         let mut r = SeedResult::new(seed, status);
@@ -459,11 +533,13 @@ mod tests {
             result(6, "FAIL:optimize", "RuntimeError", None),
             result(7, "VALIDATED", "", None),
         ];
-        let s = summarize(&results);
+        let s = summarize(&results, TARGET);
         assert_eq!((s.total, s.passed, s.validated_only), (7, 3, 1));
         assert_eq!(s.median_ticks, Some(44000.0));
         assert_eq!((s.min_ticks, s.max_ticks), (Some(40000), Some(50000)));
-        assert_eq!(s.under_12m, 1);
+        assert_eq!(s.under_target, 1);
+        assert_eq!(summarize(&results, 44001).under_target, 2);
+        assert_eq!(summarize(&results, 40000).under_target, 0);
         assert_eq!(
             s.failures,
             BTreeMap::from([("headless/warnings".into(), 2), ("optimize/RuntimeError".into(), 1)])
@@ -474,9 +550,9 @@ mod tests {
 
     #[test]
     fn summarize_even_and_empty() {
-        let s = summarize(&[result(1, "PASS", "", Some(100)), result(2, "PASS", "", Some(201))]);
+        let s = summarize(&[result(1, "PASS", "", Some(100)), result(2, "PASS", "", Some(201))], TARGET);
         assert_eq!(s.median_ticks, Some(150.5));
-        let empty = summarize(&[]);
+        let empty = summarize(&[], TARGET);
         assert_eq!((empty.median_ticks, empty.min_ticks, empty.max_ticks), (None, None, None));
         assert!(empty.failures.is_empty());
     }
@@ -489,6 +565,13 @@ mod tests {
         assert_eq!(duration(Some(47605.5)), "13:13 (47605.5 ticks)");
         assert_eq!(duration(Some(47605.25)), "13:13 (47605.2 ticks)");
         assert_eq!(duration_ticks(Some(6_000_000)), "1666:40 (6e+06 ticks)");
+    }
+
+    #[test]
+    fn target_labels() {
+        assert_eq!(target_label(12 * 3600), "Under 12m");
+        assert_eq!(target_label(750 * 60), "Under 12m30s");
+        assert_eq!(target_label(43210), "Under 43210 ticks");
     }
 
     #[test]
@@ -524,18 +607,15 @@ mod tests {
 
     #[test]
     fn report_json_schema() {
-        let config = BenchConfig { beam_width: 20, max_ticks: 70000, skip_headless: false };
         let results = vec![result(1, "PASS", "", Some(44749))];
-        let report = BenchReport {
-            beam_width: config.beam_width,
-            max_ticks: config.max_ticks,
-            skip_headless: config.skip_headless,
-            summary: summarize(&results),
-            results,
-        };
+        let report = report(false, results);
         let text = report_json(&report).unwrap();
-        assert!(text.starts_with("{\n  \"beam_width\": 20,\n  \"max_ticks\": 70000,\n  \"skip_headless\": false,\n  \"summary\": {"));
+        assert!(text.starts_with(concat!(
+            "{\n  \"goal\": \"steel-axe\",\n  \"beam_width\": 20,\n  \"max_ticks\": 70000,\n",
+            "  \"target_ticks\": 43200,\n  \"skip_headless\": false,\n  \"summary\": {"
+        )));
         assert!(text.contains("\"median_ticks\": 44749,"));
+        assert!(text.contains("\"under_target\": 0,") && !text.contains("under_12m"));
         assert!(text.ends_with("}\n"));
         let back: BenchReport = serde_json::from_str(&text).unwrap();
         assert_eq!(back, report);
@@ -546,17 +626,56 @@ mod tests {
         let path = corpus_dir().join("baseline.json");
         let Ok(text) = std::fs::read_to_string(&path) else { return };
         let report = read_report(&path).unwrap();
-        assert_eq!(summarize(&report.results), report.summary);
-        let original: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(summarize(&report.results, report.target_ticks), report.summary);
+        // Re-serialized, the report gains its defaulted goal and target and renames the summary's `under_12m`.
+        let mut original: Value = serde_json::from_str(&text).unwrap();
+        original["goal"] = Value::from(report.goal.clone());
+        original["target_ticks"] = Value::from(report.target_ticks);
+        if let Some(under) = original["summary"].as_object_mut().and_then(|s| s.remove("under_12m")) {
+            original["summary"]["under_target"] = under;
+        }
         let ours: Value = serde_json::from_str(&report_json(&report).unwrap()).unwrap();
         assert_eq!(ours, original);
+    }
+
+    #[test]
+    fn old_format_report_defaults_to_steel_axe() {
+        let text = r#"{
+            "beam_width": 20, "max_ticks": 70000, "skip_headless": true,
+            "summary": {"total": 1, "passed": 1, "validated_only": 0, "median_ticks": 40000, "min_ticks": 40000,
+                        "max_ticks": 40000, "under_12m": 1, "failures": {}},
+            "results": [{"seed": 1, "status": "PASS", "real_ticks": 40000}]
+        }"#;
+        let report: BenchReport = serde_json::from_str(text).unwrap();
+        assert_eq!((report.goal.as_str(), report.target_ticks), ("steel-axe", 43200));
+        assert_eq!(report.summary.under_target, 1);
+        assert_eq!(report.summary, summarize(&report.results, report.target_ticks));
+    }
+
+    #[test]
+    fn corpus_reports_parse() {
+        let Ok(entries) = std::fs::read_dir(corpus_dir()) else { return };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.ends_with(".json") || name.starts_with("seed-") {
+                continue;
+            }
+            // Only files shaped like bench reports; other JSON (plans, seed maps) may also be saved here.
+            let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()) else {
+                continue;
+            };
+            if fields.contains_key("results") && fields.contains_key("summary") {
+                read_report(&path).unwrap_or_else(|e| panic!("{e:#}"));
+            }
+        }
     }
 
     #[test]
     fn run_benchmark_parallel_ordered_and_written() {
         let dir = TempDir::new("tastorio-bench-test-").unwrap();
         let out = dir.path().join("sub/report.json");
-        let config = BenchConfig { beam_width: 3, max_ticks: 100, skip_headless: true };
+        let config = BenchConfig { goal: &SPEC, beam_width: 3, max_ticks: 100, skip_headless: true };
         let seeds = [5, 1, 4, 2, 3];
         let report = run_benchmark(
             &seeds,
@@ -574,6 +693,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.results.iter().map(|r| r.seed).collect::<Vec<_>>(), seeds);
+        assert_eq!((report.goal.as_str(), report.target_ticks), ("steel-axe", 43200));
         assert_eq!(report.results[2].status, "FAIL:worker");
         assert_eq!(report.results[2].detail, "boom 4");
         assert!(report.results.iter().all(|r| r.wall_seconds > 0.0));
@@ -586,6 +706,7 @@ mod tests {
         assert!(text.contains("Verified passes   3/5") && text.contains("Validated only    0/5"));
         assert!(text.contains("Median finish     00:50 (3000 ticks)"));
         assert!(text.contains("  validate/E1  1") && text.contains("  worker/panic  1"));
+        assert!(text.contains("Under 12m         3\n"));
         assert!(run_benchmark(&seeds, 0, config, |s| SeedResult::new(s, "PASS"), None).is_err());
     }
 
@@ -612,7 +733,15 @@ mod tests {
     }
 
     fn report(skip_headless: bool, results: Vec<SeedResult>) -> BenchReport {
-        BenchReport { beam_width: 20, max_ticks: 70000, skip_headless, summary: summarize(&results), results }
+        BenchReport {
+            goal: SPEC.name.into(),
+            beam_width: 20,
+            max_ticks: 70000,
+            target_ticks: SPEC.target_ticks,
+            skip_headless,
+            summary: summarize(&results, SPEC.target_ticks),
+            results,
+        }
     }
 
     fn row<'a>(text: &'a str, seed: u64) -> &'a str {
@@ -709,5 +838,20 @@ mod tests {
         assert!(text.contains("Only in baseline (2): 1, 2"));
         let empty = format_comparison(&report(false, vec![]), &report(false, vec![]));
         assert!(empty.contains("Median finish     - -> -") && !empty.contains("Only in"));
+        assert!(!empty.contains("Warning"));
+    }
+
+    #[test]
+    fn comparison_warns_on_goal_or_target_mismatch() {
+        let baseline = report(false, vec![result(1, "PASS", "", Some(40000))]);
+        let mut new = report(false, vec![result(1, "PASS", "", Some(40000))]);
+        new.target_ticks = 750 * 60;
+        let text = format_comparison(&new, &baseline);
+        assert!(text.contains("\nWarning: target 45000 ticks differs from the baseline's target 43200 ticks\n"), "{text}");
+        assert!(text.contains("Under 12m30s      1 -> 1\n"), "{text}");
+        new.goal = "other".into();
+        let text = format_comparison(&new, &baseline);
+        assert!(text.contains("\nWarning: goal other differs from the baseline's goal steel-axe\n"), "{text}");
+        assert!(!text.contains("Warning: target"));
     }
 }

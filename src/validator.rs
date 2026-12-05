@@ -765,6 +765,18 @@ pub fn validate_plan_with_inventory(
     Run::new(prototypes, seed_map, inventory).run(plan)
 }
 
+pub fn severity_name(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Warning => "warning",
+        Severity::Error => "error",
+    }
+}
+
+/// `step <index> <severity> <code>: <message>`.
+pub fn format_diagnostic(d: &Diagnostic) -> String {
+    format!("step {} {} {}: {}", d.step_index, severity_name(d.severity), d.code, d.message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

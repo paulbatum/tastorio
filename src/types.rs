@@ -658,18 +658,34 @@ pub struct BenchSummary {
     pub median_ticks: Option<f64>,
     pub min_ticks: Option<i64>,
     pub max_ticks: Option<i64>,
-    pub under_12m: usize,
+    /// Passes finishing under the report's `target_ticks`.
+    #[serde(alias = "under_12m")]
+    pub under_target: usize,
     /// "<stage>/<reason>" -> count, sorted by key.
     pub failures: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchReport {
+    /// The benchmarked goal's CLI name; reports without one are Steel Axe% reports.
+    #[serde(default = "steel_axe_goal")]
+    pub goal: String,
     pub beam_width: usize,
     pub max_ticks: i64,
+    /// Pass time counted by `BenchSummary.under_target`.
+    #[serde(default = "steel_axe_target_ticks")]
+    pub target_ticks: i64,
     pub skip_headless: bool,
     pub summary: BenchSummary,
     pub results: Vec<SeedResult>,
+}
+
+fn steel_axe_goal() -> String {
+    "steel-axe".into()
+}
+
+fn steel_axe_target_ticks() -> i64 {
+    12 * 3600
 }
 
 #[cfg(test)]

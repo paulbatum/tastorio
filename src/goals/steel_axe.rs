@@ -1,11 +1,11 @@
-//! Two-level hybrid schedule optimizer for Steel Axe%.
+//! Steel Axe%: the schedule domain, the TAS plan compiler, and the per-seed benchmark runner.
 //!
-//! Level 1 generates a small candidate set of macro configurations (iron/copper/lab/steel-furnace counts, rocks-only
-//! vs stone drills) from the seed's sites. Level 2 runs, for each candidate in parallel, a beam search over atomic
-//! macro-tasks executed on the fast cloneable [`SimState`]. Walks between the layout's static points of interest
+//! [`SteelAxe`] implements [`ScheduleDomain`]. Level 1 generates a small candidate set of macro configurations
+//! (iron/copper/lab/steel-furnace counts, rocks-only vs stone drills) from the seed's sites; Level 2 beam-searches
+//! atomic macro-tasks on the fast cloneable [`SimState`]. Walks between the layout's static points of interest
 //! (stands, rock approaches, wreck loot points) use exact routes precomputed by the layout's `PoiRouter`, so search
-//! times them exactly; only dynamic targets (trees, stepping off footprints) are estimated. The top finalists are
-//! then replayed with exact routing, and the winner once more with `record_steps` to emit the `Plan`.
+//! times them exactly; only dynamic targets (trees, stepping off footprints) are estimated. [`build_steel_axe_plan`]
+//! runs [`optimize_steel_axe_schedule`] and replays the winning schedule into a `Plan`.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -13,16 +13,18 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Result, anyhow, bail};
-use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde_json::Value;
 
+use crate::bench::{self, BenchConfig};
 use crate::blocks::{drill_output, find_coal_loop, find_furnace_row, find_power_lab_block, occupied};
+use crate::goals::GoalSpec;
+use crate::search::{self, ScheduleDomain, SearchOptions, SearchResult};
 use crate::sim::{CoalLoopState, Metal, RouteCache, SimResult, SimState, StoneDrillState, note, sim_bail};
 use crate::sites::{PoiRouter, at, dist, extract_sites, footprint};
 use crate::types::{
-    CoalLoop, DrillFurnaceSlot, EntityPlacement, FurnaceRow, Plan, Point, PowerLabBlock, Prototypes, SeedMap, Sites,
-    Tile, Wreck,
+    CoalLoop, DrillFurnaceSlot, EntityPlacement, FurnaceRow, Plan, Point, PowerLabBlock, Prototypes, SeedMap,
+    SeedResult, Sites, Tile, Wreck,
 };
 use crate::validator::distance;
 
@@ -36,6 +38,19 @@ pub const BIG_ROCK_TICKS: i64 = 240;
 pub const TREE_TICKS: i64 = 60;
 /// Hand-mining tiles must hold more ore than any schedule mines from one (stone: <= 180).
 pub const HANDMINE_MIN_ORE: i64 = 250;
+/// ~19.4 min cap for headless verification.
+pub const VERIFY_TICKS: i64 = 70000;
+/// Stall limit for headless verification runs.
+pub const VERIFY_STALL_TICKS: i64 = 1200;
+
+/// The Steel Axe% benchmark goal.
+pub static SPEC: GoalSpec = GoalSpec {
+    name: "steel-axe",
+    goal: "research steel-axe",
+    default_max_ticks: VERIFY_TICKS,
+    target_ticks: 12 * 3600,
+    run_seed,
+};
 
 /// Macro buildout configuration evaluated by the Level-2 schedule search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -199,9 +214,13 @@ pub struct Progress {
     pub steel_iron: bool,
     pub steel_row_built: bool,
     pub done: bool,
+    /// Tick the red science assemblers finish (automation schedules).
+    pub asm_done_tick: i64,
+    /// Red science loaded into each assembler (automation schedules).
+    pub asm_packs: Vec<i64>,
 }
 
-/// Beam deduplication key: progress with mined/used sets reduced to their sizes.
+/// Beam deduplication key: progress with mined/used sets reduced to their sizes (assembler timings excluded).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProgressKey {
     flags: [bool; 8],
@@ -238,18 +257,11 @@ impl Progress {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ScheduleSearchResult {
-    pub config: ScheduleConfig,
-    pub layout: Arc<SteelAxeLayout>,
-    pub tasks: Vec<Task>,
-    pub est_ticks: i64,
-    pub candidates_evaluated: usize,
-    pub states_expanded: usize,
-}
+/// A searched Steel Axe% schedule. It holds no borrows of the seed map or prototypes it was searched with.
+pub type ScheduleSearchResult = SearchResult<SteelAxe<'static>>;
 
 // ---------------------------------------------------------------------------------------------------------------
-// Geometry helpers (baseline.approach, burner.loot_point)
+// Geometry helpers
 // ---------------------------------------------------------------------------------------------------------------
 
 /// `v` rounded to 2 decimal places.
@@ -826,7 +838,7 @@ pub fn execute_task<'a>(
             sim.walk_to(pb.stand, "Walk to power block for automation")?;
             sim.set_tech("automation", "Queue automation research");
             let t_auto_done = sim.load_labs(&pb.labs, 10, 600)?;
-            sim.automation_done_tick = Some(t_auto_done);
+            sim.set_tech_done("automation", t_auto_done);
 
             let need_iron = 22 * n_asms as i64 + 100;
             let need_cop = (4.5 * n_asms as f64).ceil() as i64 + 50;
@@ -850,24 +862,24 @@ pub fn execute_task<'a>(
                 sim.put(asm.position, "copper-plate", per_asm[idx], "input", "Load copper into assembler")?;
                 sim.put(asm.position, "iron-gear-wheel", per_asm[idx], "input", "Load gears into assembler")?;
             }
-            sim.asm_done_tick = sim.tick + per_asm.iter().max().unwrap() * 600 + 60;
-            sim.asm_packs = per_asm;
+            next.asm_done_tick = sim.tick + per_asm.iter().max().unwrap() * 600 + 60;
+            next.asm_packs = per_asm;
             next.auto_started = true;
         }
         Task::CollectAssemblersAndLoadLabs => {
             let pb = &layout.power_block;
             sim.walk_to(pb.stand, "Return to assemblers to load labs")?;
             top_up_boiler(sim, layout, 12000)?;
-            if sim.tick < sim.asm_done_tick {
-                sim.wait(sim.asm_done_tick - sim.tick, "Wait for assemblers to finish 50 red science");
+            if sim.tick < prog.asm_done_tick {
+                sim.wait(prog.asm_done_tick - sim.tick, "Wait for assemblers to finish 50 red science");
             }
-            for (idx, asm) in pb.assemblers.iter().enumerate().take(sim.asm_packs.len()) {
-                let packs = sim.asm_packs[idx];
+            for (idx, asm) in pb.assemblers.iter().enumerate().take(prog.asm_packs.len()) {
+                let packs = prog.asm_packs[idx];
                 sim.take(asm.position, "automation-science-pack", packs, "output", &note!(sim, "Take {packs} red science from assembler {}", idx + 1));
             }
             sim.lab_busy_until = vec![0; pb.labs.len()];
             let t_sp_done = sim.load_labs(&pb.labs, 50, 300)?;
-            sim.steel_processing_done_tick = Some(t_sp_done);
+            sim.set_tech_done("steel-processing", t_sp_done);
             next.red_loaded = 50;
         }
         Task::QueueRedScience { batch } => {
@@ -895,7 +907,7 @@ pub fn execute_task<'a>(
             let t_done = sim.load_labs(&pb.labs, count, RED_LAB_TICKS)?;
             next.red_loaded = prog.red_loaded + count;
             if next.red_loaded >= 50 {
-                sim.steel_processing_done_tick = Some(t_done);
+                sim.set_tech_done("steel-processing", t_done);
             }
         }
         Task::StockpileSteelIron => {
@@ -915,7 +927,6 @@ pub fn execute_task<'a>(
                 sim.build(f, &note!(sim, "Place steel furnace {}", idx + 1))?;
                 sim.put(f.position, "coal", per_sf_coal, "fuel", &note!(sim, "Fuel steel furnace {}", idx + 1))?;
             }
-            sim.steel_row_built = true;
             next.steel_row_built = true;
         }
         Task::SmeltSteelAndFinish => {
@@ -949,7 +960,7 @@ pub fn execute_task<'a>(
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Beam search over task sequences
+// Task choice and the search heuristic
 // ---------------------------------------------------------------------------------------------------------------
 
 fn total_stone_remaining(prog: &Progress, cfg: &ScheduleConfig, layout: &SteelAxeLayout) -> i64 {
@@ -1181,88 +1192,11 @@ pub fn estimate_remaining_ticks(sim: &SimState<'_>, prog: &Progress, layout: &St
         if cfg.use_automation && !prog.auto_started {
             sp += ceil_div(10, n_labs.max(1)) * 600 + ceil_div(50, n_asms.max(1)) * 600;
         } else if cfg.use_automation && prog.auto_started {
-            sp += (sim.asm_done_tick - sim.tick).max(0);
+            sp += (prog.asm_done_tick - sim.tick).max(0);
         }
         sp_rem = sp;
     }
     iron_ticks.max(sp_rem).max(craft_rem) + steel_smelt_ticks
-}
-
-/// Beam search over macro-task sequences for one `cfg`. None if the layout or every schedule is infeasible.
-pub fn search_schedule_for_config(
-    sites: &Arc<Sites>,
-    seed_map: &SeedMap,
-    prototypes: &Prototypes,
-    cfg: &ScheduleConfig,
-    beam_width: usize,
-    max_depth: usize,
-) -> Option<ScheduleSearchResult> {
-    let layout = Arc::new(build_layout(sites, seed_map, prototypes, cfg).ok()?);
-    let (tasks, est_ticks, states_expanded) = beam_search(&layout, prototypes, cfg, beam_width, max_depth)?;
-    Some(ScheduleSearchResult { config: *cfg, layout, tasks, est_ticks, candidates_evaluated: 1, states_expanded })
-}
-
-type BeamEntry<'a> = (i64, SimState<'a>, Progress, Vec<Task>);
-
-fn beam_search(
-    layout: &SteelAxeLayout,
-    prototypes: &Prototypes,
-    cfg: &ScheduleConfig,
-    beam_width: usize,
-    max_depth: usize,
-) -> Option<(Vec<Task>, i64, usize)> {
-    let init = SimState::new(&layout.route_cache, prototypes, false, true);
-    let mut beam: Vec<BeamEntry<'_>> = vec![(0, init, Progress::default(), Vec::new())];
-    let mut best_done: Option<(i64, Vec<Task>)> = None;
-    let mut states_expanded = 0;
-
-    for _ in 0..max_depth {
-        if beam.is_empty() {
-            break;
-        }
-        // Insertion-ordered map: a better state for a key replaces the old one in place.
-        let mut next: Vec<BeamEntry<'_>> = Vec::new();
-        let mut index: FxHashMap<ProgressKey, usize> = FxHashMap::default();
-        for (_, mut sim, prog, tasks) in beam {
-            if best_done.as_ref().is_some_and(|b| sim.tick >= b.0) {
-                continue;
-            }
-            for task in legal_next_tasks(&mut sim, &prog, layout, cfg) {
-                states_expanded += 1;
-                let mut child = sim.clone_with(Some(false));
-                let Ok(cprog) = execute_task(&mut child, &prog, task, layout, cfg) else { continue };
-                let mut ctasks = tasks.clone();
-                ctasks.push(task);
-                if cprog.done {
-                    if best_done.as_ref().is_none_or(|b| child.tick < b.0) {
-                        best_done = Some((child.tick, ctasks));
-                    }
-                    continue;
-                }
-                if best_done.as_ref().is_some_and(|b| child.tick >= b.0) {
-                    continue;
-                }
-                let score = child.tick + estimate_remaining_ticks(&child, &cprog, layout, cfg);
-                let key = cprog.key();
-                match index.get(&key) {
-                    None => {
-                        index.insert(key, next.len());
-                        next.push((score, child, cprog, ctasks));
-                    }
-                    Some(&i) => {
-                        if child.tick < next[i].1.tick {
-                            next[i] = (score, child, cprog, ctasks);
-                        }
-                    }
-                }
-            }
-        }
-        next.sort_by_key(|e| (e.0, e.1.tick));
-        next.truncate(beam_width);
-        beam = next;
-    }
-    let (ticks, tasks) = best_done?;
-    Some((tasks, ticks, states_expanded))
 }
 
 /// A compact set of macro candidates for the Level-2 schedule search.
@@ -1310,97 +1244,152 @@ pub fn generate_macro_candidates(sites: &Sites, seed_map: &SeedMap) -> Vec<Sched
     candidates
 }
 
-fn replay<'a>(result: &'a ScheduleSearchResult, prototypes: &'a Prototypes, record_steps: bool) -> SimResult<SimState<'a>> {
-    let layout = &*result.layout;
-    let mut sim = SimState::new(&layout.route_cache, prototypes, record_steps, false);
-    let mut prog = Progress::default();
-    for &task in &result.tasks {
-        prog = execute_task(&mut sim, &prog, task, layout, &result.config)?;
+// ---------------------------------------------------------------------------------------------------------------
+// Search domain
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The Steel Axe% schedule search for one seed.
+pub struct SteelAxe<'a> {
+    pub seed_map: &'a SeedMap,
+    pub prototypes: &'a Prototypes,
+    pub sites: Arc<Sites>,
+}
+
+impl<'a> SteelAxe<'a> {
+    pub fn new(seed_map: &'a SeedMap, prototypes: &'a Prototypes) -> Self {
+        Self { seed_map, prototypes, sites: Arc::new(extract_sites(seed_map, prototypes)) }
     }
-    if !prog.done {
-        sim_bail!("replayed schedule did not finish");
+}
+
+impl ScheduleDomain for SteelAxe<'_> {
+    type Config = ScheduleConfig;
+    type Layout = SteelAxeLayout;
+    type Task = Task;
+    type State = Progress;
+    type Key = ProgressKey;
+
+    fn name(&self) -> &str {
+        "Steel Axe%"
     }
-    Ok(sim)
+
+    fn candidates(&self) -> Vec<ScheduleConfig> {
+        generate_macro_candidates(&self.sites, self.seed_map)
+    }
+
+    fn build_layout(&self, cfg: &ScheduleConfig) -> Result<SteelAxeLayout> {
+        build_layout(&self.sites, self.seed_map, self.prototypes, cfg)
+    }
+
+    fn config_label(&self, cfg: &ScheduleConfig) -> String {
+        format!(
+            "iron={} cop={} stone={} labs={} steel={}",
+            cfg.n_iron_drills, cfg.n_copper_drills, cfg.n_stone_drills, cfg.n_labs, cfg.n_steel_furnaces
+        )
+    }
+
+    fn route_cache(layout: &SteelAxeLayout) -> &RouteCache {
+        &layout.route_cache
+    }
+
+    fn legal_next_tasks(sim: &mut SimState<'_>, prog: &Progress, layout: &SteelAxeLayout, cfg: &ScheduleConfig) -> Vec<Task> {
+        legal_next_tasks(sim, prog, layout, cfg)
+    }
+
+    fn execute_task<'s>(
+        sim: &mut SimState<'s>,
+        prog: &Progress,
+        task: Task,
+        layout: &'s SteelAxeLayout,
+        cfg: &ScheduleConfig,
+    ) -> SimResult<Progress> {
+        execute_task(sim, prog, task, layout, cfg)
+    }
+
+    fn estimate_remaining_ticks(sim: &SimState<'_>, prog: &Progress, layout: &SteelAxeLayout, cfg: &ScheduleConfig) -> i64 {
+        estimate_remaining_ticks(sim, prog, layout, cfg)
+    }
+
+    fn is_done(prog: &Progress) -> bool {
+        prog.done
+    }
+
+    fn key(prog: &Progress) -> ProgressKey {
+        prog.key()
+    }
 }
 
-/// Replay the winning task sequence with exact routing and recorded steps to emit the `Plan`.
-pub fn replay_schedule(result: &ScheduleSearchResult, prototypes: &Prototypes, map_gen_settings: Option<Value>) -> Result<Plan> {
-    let sim = replay(result, prototypes, true).map_err(|e| anyhow!("replay failed: {e}"))?;
-    Ok(sim.to_plan("research steel-axe", map_gen_settings))
-}
-
-/// Replay `result.tasks` with exact routing (no steps) to get the true simulated ticks.
-pub fn exact_replay_ticks(result: &ScheduleSearchResult, prototypes: &Prototypes) -> Option<i64> {
-    replay(result, prototypes, false).ok().map(|sim| sim.tick)
-}
-
-/// Level-1 candidate generation + parallel Level-2 beam search, then exact-route the top finalists.
+/// Search the fastest Steel Axe% schedule for `seed_map`, choosing among the Level-1 candidates by exact replay.
 pub fn optimize_steel_axe_schedule(
     seed_map: &SeedMap,
     prototypes: &Prototypes,
     beam_width: usize,
     verbose: bool,
 ) -> Result<ScheduleSearchResult> {
-    let sites = Arc::new(extract_sites(seed_map, prototypes));
-    let candidates = generate_macro_candidates(&sites, seed_map);
-    let n = candidates.len();
-    let searched: Vec<Option<ScheduleSearchResult>> = candidates
-        .par_iter()
-        .enumerate()
-        .map(|(idx, cfg)| {
-            let res = search_schedule_for_config(&sites, seed_map, prototypes, cfg, beam_width, 40);
-            if verbose {
-                match &res {
-                    Some(r) => println!(
-                        "  [{}/{n}] iron={} cop={} stone={} labs={} steel={} -> fast_est={}t ({:.1}s, {} states)",
-                        idx + 1,
-                        cfg.n_iron_drills,
-                        cfg.n_copper_drills,
-                        cfg.n_stone_drills,
-                        cfg.n_labs,
-                        cfg.n_steel_furnaces,
-                        r.est_ticks,
-                        r.est_ticks as f64 / 60.0,
-                        r.states_expanded
-                    ),
-                    None => println!("  [{}/{n}] {cfg} -> infeasible", idx + 1),
-                }
-            }
-            res
-        })
-        .collect();
-    let evaluated = searched.len();
-    let mut results: Vec<ScheduleSearchResult> = searched.into_iter().flatten().collect();
-    let total_expanded: usize = results.iter().map(|r| r.states_expanded).sum();
-    if results.is_empty() {
-        bail!("No feasible Steel Axe% schedule found across all macro candidates");
-    }
+    let domain = SteelAxe::new(seed_map, prototypes);
+    let r = search::optimize(&domain, prototypes, &SearchOptions { verbose, ..SearchOptions::new(beam_width) })?;
+    // The result's config, layout and task types do not borrow, so it can be retyped free of the domain's lifetime.
+    Ok(SearchResult {
+        config: r.config,
+        layout: r.layout,
+        tasks: r.tasks,
+        est_ticks: r.est_ticks,
+        candidates_evaluated: r.candidates_evaluated,
+        states_expanded: r.states_expanded,
+    })
+}
 
-    // Re-evaluate the top 8 finalists with exact routing so obstacle detours are accounted for accurately.
-    results.sort_by_key(|r| r.est_ticks);
-    results.truncate(8);
-    let exact: Vec<Option<i64>> = results.par_iter().map(|r| exact_replay_ticks(r, prototypes)).collect();
-    let mut best: Option<ScheduleSearchResult> = None;
-    for (finalist, exact_t) in results.into_iter().zip(exact) {
-        let Some(exact_t) = exact_t else { continue };
-        if verbose {
-            let c = &finalist.config;
-            println!(
-                "  exact replay: iron={} cop={} stone={} labs={} steel={} -> {exact_t}t ({:.1}s)",
-                c.n_iron_drills,
-                c.n_copper_drills,
-                c.n_stone_drills,
-                c.n_labs,
-                c.n_steel_furnaces,
-                exact_t as f64 / 60.0
-            );
-        }
-        if best.as_ref().is_none_or(|b| exact_t < b.est_ticks) {
-            best = Some(ScheduleSearchResult { est_ticks: exact_t, ..finalist });
-        }
+/// Replay the winning task sequence with exact routing and recorded steps to emit the `Plan`.
+pub fn replay_schedule(result: &ScheduleSearchResult, prototypes: &Prototypes, map_gen_settings: Option<Value>) -> Result<Plan> {
+    let (sim, _) = search::replay(result, prototypes, true).map_err(|e| anyhow!("replay failed: {e}"))?;
+    Ok(sim.to_plan(SPEC.goal, map_gen_settings))
+}
+
+/// Replay `result.tasks` with exact routing (no steps) to get the true simulated ticks.
+pub fn exact_replay_ticks(result: &ScheduleSearchResult, prototypes: &Prototypes) -> Option<i64> {
+    search::exact_replay_ticks(result, prototypes)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Plans and the benchmark runner
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Search the fastest Steel Axe% schedule for `seed_map` and replay it into a plan.
+pub fn build_steel_axe_plan(
+    seed_map: &SeedMap,
+    prototypes: &Prototypes,
+    beam_width: usize,
+    map_gen_settings: Option<Value>,
+    verbose: bool,
+) -> Result<(ScheduleSearchResult, Plan)> {
+    let search = optimize_steel_axe_schedule(seed_map, prototypes, beam_width, verbose)?;
+    let plan = replay_schedule(&search, prototypes, map_gen_settings)?;
+    Ok((search, plan))
+}
+
+/// Solve, validate, and (unless `config.skip_headless`) verify one corpus seed for the benchmark.
+pub fn run_seed(seed: u64, config: &BenchConfig) -> SeedResult {
+    let mut result = SeedResult::new(seed, "FAIL:inspect");
+    let mut stage = "inspect";
+    let outcome = (|| -> Result<()> {
+        let settings = bench::load_map_settings()?;
+        let seed_map = bench::cached_seed_map(seed, Some(&settings))?;
+
+        stage = "optimize";
+        let prototypes = Prototypes::shared()?;
+        let search = optimize_steel_axe_schedule(&seed_map, prototypes, config.beam_width, false)?;
+        result.est_ticks = Some(search.est_ticks);
+        stage = "replay";
+        let plan = replay_schedule(&search, prototypes, Some(settings))?;
+        result.steps = Some(plan.steps.len());
+
+        bench::check_plan(&plan, &seed_map, prototypes, config, VERIFY_STALL_TICKS, &mut result, &mut stage)
+    })();
+    if let Err(e) = outcome {
+        result.status = format!("FAIL:{stage}");
+        result.reason = "RuntimeError".into();
+        result.detail = format!("{e:#}");
     }
-    let best = best.ok_or_else(|| anyhow!("No finalist survived exact replay"))?;
-    Ok(ScheduleSearchResult { candidates_evaluated: evaluated, states_expanded: total_expanded, ..best })
+    result
 }
 
 #[cfg(test)]
@@ -1597,9 +1586,10 @@ mod tests {
         let Some((p, map, sites)) = corpus_full(346705522) else { return };
         let cfg = generate_macro_candidates(&sites, &map)[0];
         let started = std::time::Instant::now();
-        let r = search_schedule_for_config(&sites, &map, p, &cfg, 4, 40).expect("feasible");
+        let domain = SteelAxe { seed_map: &map, prototypes: p, sites: sites.clone() };
+        let r = search::search_config(&domain, p, &cfg, &SearchOptions::new(4)).expect("feasible");
         let searched = started.elapsed();
-        let exact = exact_replay_ticks(&r, p).expect("replays");
+        let exact = search::exact_replay_ticks(&r, p).expect("replays");
         eprintln!("search {searched:?}: est {} exact {exact}", r.est_ticks);
         // Static walks are exact in search; only dynamic targets (trees, stepping off footprints) are estimated.
         assert!((exact - r.est_ticks).abs() * 200 <= exact, "est {} vs exact {exact}", r.est_ticks);
