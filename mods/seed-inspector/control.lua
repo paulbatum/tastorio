@@ -34,6 +34,7 @@ local function dump()
 
   helpers.write_file("seed-map.json", helpers.table_to_json{
     seed = surface.map_gen_settings.seed,
+    map_exchange_string = game.get_map_exchange_string(),
     radius = radius,
     spawn = {x = spawn.x, y = spawn.y},
     resources = resources,
