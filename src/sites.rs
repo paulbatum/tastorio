@@ -11,8 +11,8 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
 use std::f64::consts::PI;
 use std::fmt;
+use std::sync::{Arc, OnceLock};
 
-use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::types::{Box2D, DrillFurnaceSlot, DrillSlot, Point, Prototypes, SeedMap, Sites, Tile, Wreck};
@@ -659,42 +659,60 @@ pub fn extract_sites(seed_map: &SeedMap, prototypes: &Prototypes) -> Sites {
 // PoiRouter: precomputed obstacle-aware walks between points of interest
 // ---------------------------------------------------------------------------------------------------------------
 
-const DIAG: f64 = std::f64::consts::SQRT_2;
-const NEIGHBOURS: [(i32, i32, f64); 8] =
-    [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, DIAG), (1, -1, DIAG), (-1, 1, DIAG), (-1, -1, DIAG)];
+/// Grid move costs in 1/10000 tiles (integer Dijkstra keeps fields exact and fast).
+const COST_SCALE: f64 = 10_000.0;
+const ORTHO: u32 = 10_000;
+const DIAG: u32 = 14_142;
+const UNREACHED: u32 = u32::MAX;
+const NEIGHBOURS: [(i32, i32, u32); 8] =
+    [(1, 0, ORTHO), (-1, 0, ORTHO), (0, 1, ORTHO), (0, -1, ORTHO), (1, 1, DIAG), (1, -1, DIAG), (-1, 1, DIAG), (-1, -1, DIAG)];
 
-/// A dense walk-blocked grid over the bounding box of a set of POIs (plus margin), with a Dijkstra distance field
-/// from every POI and the smoothed walk between every ordered pair precomputed, so lookups are O(1).
+/// A dense walk-blocked grid over the bounding box of a set of points (plus margin), with Dijkstra distance fields
+/// from POIs and smoothed walks between ordered POI pairs, so repeated lookups are O(1).
 ///
 /// Grid moves go between clear tile centres, 8-connected, with diagonals only when all four tiles around the
 /// shared corner are clear; such moves are exactly `walkable`. Paths are then smoothed with `walkable` line of
 /// sight and timed with `walk_ticks`, so ticks match what `Sites::route` + `route_ticks` would give for a
-/// comparable route. Tiles outside the grid count as blocked.
+/// comparable route. Tiles outside the grid count as blocked. Fields and paths are computed on first use, so
+/// unused POIs and pairs cost nothing.
 #[derive(Debug, Clone)]
 pub struct PoiRouter {
     origin: Tile,
     width: i32,
     height: i32,
     blocked: Vec<bool>,
+    /// Per cell: bit k set if `NEIGHBOURS[k]` is a legal grid move out of it.
+    moves: Vec<u8>,
     pois: Vec<Point>,
-    /// Per POI: grid distance (tiles) from every cell to that POI's tile; `f32::INFINITY` if unreachable.
-    fields: Vec<Vec<f32>>,
-    /// Row-major `[from * n + to]`: walk targets after `from` (ending at `to`), or None if unreachable.
-    paths: Vec<Option<Vec<Point>>>,
-    ticks: Vec<Option<i64>>,
+    /// POI index by centi-tile coordinates (first wins on duplicates).
+    index_of: FxHashMap<(i64, i64), usize>,
+    /// Per POI: grid distance (1/10000 tiles) from every cell to that POI's tile; `UNREACHED` if unreachable.
+    fields: Vec<OnceLock<Vec<u32>>>,
+    /// Row-major `[from * n + to]`: walk targets after `from` (ending at `to`) and their ticks, or None.
+    paths: Vec<OnceLock<Option<(Arc<[Point]>, i64)>>>,
     speed: f64,
+}
+
+fn poi_key(p: Point) -> (i64, i64) {
+    ((p.x * 100.0).round() as i64, (p.y * 100.0).round() as i64)
 }
 
 impl PoiRouter {
     /// Build a router for `pois` over the walk-blocked predicate `blocked` (e.g. `|t| walk_map.blocked(t)`),
     /// with `margin` tiles of grid around the POIs' bounding box.
     pub fn new(blocked: impl Fn(Tile) -> bool, pois: &[Point], margin: i32, speed: f64) -> Self {
+        Self::grid(blocked, pois, margin, speed).with_pois(pois)
+    }
+
+    /// Just the grid (no POIs yet) over the bounding box of `bounds` plus `margin`: enough for
+    /// `connected_walkable_from`, `clear`, and `walkable`. Add POIs with `with_pois`.
+    pub fn grid(blocked: impl Fn(Tile) -> bool, bounds: &[Point], margin: i32, speed: f64) -> Self {
         let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-        for p in pois {
+        for p in bounds {
             let t = Tile::containing(*p);
             (x0, y0, x1, y1) = (x0.min(t.x), y0.min(t.y), x1.max(t.x), y1.max(t.y));
         }
-        if pois.is_empty() {
+        if bounds.is_empty() {
             (x0, y0, x1, y1) = (0, 0, 0, 0);
         }
         let origin = Tile::new(x0 - margin, y0 - margin);
@@ -705,29 +723,47 @@ impl PoiRouter {
                 grid.push(blocked(Tile::new(origin.x + x, origin.y + y)));
             }
         }
-        let mut router = Self {
+        let free = |x: i32, y: i32| x >= 0 && y >= 0 && x < width && y < height && !grid[(y * width + x) as usize];
+        let mut moves = vec![0u8; grid.len()];
+        for y in 0..height {
+            for x in 0..width {
+                if grid[(y * width + x) as usize] {
+                    continue;
+                }
+                let mut m = 0u8;
+                for (k, (dx, dy, _)) in NEIGHBOURS.into_iter().enumerate() {
+                    if free(x + dx, y + dy) && (dx == 0 || dy == 0 || (free(x + dx, y) && free(x, y + dy))) {
+                        m |= 1 << k;
+                    }
+                }
+                moves[(y * width + x) as usize] = m;
+            }
+        }
+        Self {
             origin,
             width,
             height,
             blocked: grid,
-            pois: pois.to_vec(),
+            moves,
+            pois: Vec::new(),
+            index_of: FxHashMap::default(),
             fields: Vec::new(),
             paths: Vec::new(),
-            ticks: Vec::new(),
             speed,
-        };
-        router.fields = pois.par_iter().map(|p| router.dijkstra(Tile::containing(*p))).collect();
+        }
+    }
+
+    /// This grid with `pois` as its POIs (replacing any previous ones).
+    pub fn with_pois(mut self, pois: &[Point]) -> Self {
         let n = pois.len();
-        let pairs: Vec<(Option<Vec<Point>>, Option<i64>)> = (0..n * n)
-            .into_par_iter()
-            .map(|k| {
-                let path = router.compute_path(k / n, k % n);
-                let ticks = path.as_ref().map(|p| path_ticks(pois[k / n], p, speed));
-                (path, ticks)
-            })
-            .collect();
-        (router.paths, router.ticks) = pairs.into_iter().unzip();
-        router
+        self.pois = pois.to_vec();
+        self.index_of = FxHashMap::default();
+        for (i, p) in pois.iter().enumerate() {
+            self.index_of.entry(poi_key(*p)).or_insert(i);
+        }
+        self.fields = (0..n).map(|_| OnceLock::new()).collect();
+        self.paths = (0..n * n).map(|_| OnceLock::new()).collect();
+        self
     }
 
     /// A router over `sites.walk_blocked`.
@@ -743,22 +779,54 @@ impl PoiRouter {
         self.speed
     }
 
+    /// The index of the POI at `point` (to 0.01 tiles), if any.
+    #[inline]
+    pub fn poi_index(&self, point: Point) -> Option<usize> {
+        self.index_of.get(&poi_key(point)).copied()
+    }
+
+    /// Grid width and height in tiles.
+    pub fn grid_size(&self) -> (i32, i32) {
+        (self.width, self.height)
+    }
+
+    /// Whether the tile containing `point` lies on the grid.
+    pub fn on_grid(&self, point: Point) -> bool {
+        self.index(Tile::containing(point)).is_some()
+    }
+
+    fn field(&self, poi: usize) -> &[u32] {
+        self.fields[poi].get_or_init(|| self.dijkstra(Tile::containing(self.pois[poi])))
+    }
+
+    /// Shared walk targets and ticks from POI `from` to POI `to` (see `path`, `ticks`).
+    pub fn route(&self, from: usize, to: usize) -> Option<&(Arc<[Point]>, i64)> {
+        self.paths[from * self.pois.len() + to]
+            .get_or_init(|| {
+                let path = self.compute_path(from, to)?;
+                let ticks = path_ticks(self.pois[from], &path, self.speed);
+                Some((Arc::from(path), ticks))
+            })
+            .as_ref()
+    }
+
     /// Ticks to walk from POI `from` to POI `to`, or None if no walk exists inside the grid.
     #[inline]
     pub fn ticks(&self, from: usize, to: usize) -> Option<i64> {
-        self.ticks[from * self.pois.len() + to]
+        self.route(from, to).map(|p| p.1)
     }
 
     /// Walk targets from POI `from` to POI `to` (like `Sites::route`: excludes the start, ends at `to`).
     #[inline]
     pub fn path(&self, from: usize, to: usize) -> Option<&[Point]> {
-        self.paths[from * self.pois.len() + to].as_deref()
+        self.route(from, to).map(|p| &*p.0)
     }
 
     /// Grid distance in tiles from the tile containing `point` to POI `poi` (None if unreachable or off-grid).
     pub fn grid_distance(&self, point: Point, poi: usize) -> Option<f64> {
-        let d = self.fields[poi][self.index(Tile::containing(point))?];
-        d.is_finite().then_some(d as f64)
+        let i = self.index(Tile::containing(point))?;
+        let d = self.field(poi)[i];
+        (d != UNREACHED).then(|| d as f64 / COST_SCALE)
     }
 
     #[inline]
@@ -783,59 +851,43 @@ impl PoiRouter {
         path_walkable(start, end, |t| self.is_blocked(t))
     }
 
+    /// Grid moves out of cell index `i`: (neighbour index, cost).
     #[inline]
-    fn can_step(&self, t: Tile, dx: i32, dy: i32) -> bool {
-        let n = Tile::new(t.x + dx, t.y + dy);
-        if self.is_blocked(n) {
-            return false;
-        }
-        dx == 0 || dy == 0 || (!self.is_blocked(Tile::new(t.x + dx, t.y)) && !self.is_blocked(Tile::new(t.x, t.y + dy)))
+    fn steps(&self, i: usize) -> impl Iterator<Item = (usize, u32)> + '_ {
+        let w = self.width as isize;
+        let mut m = self.moves[i];
+        std::iter::from_fn(move || {
+            if m == 0 {
+                return None;
+            }
+            let k = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let (dx, dy, cost) = NEIGHBOURS[k];
+            Some(((i as isize + dy as isize * w + dx as isize) as usize, cost))
+        })
     }
 
-    fn dijkstra(&self, source: Tile) -> Vec<f32> {
-        let mut d = vec![f32::INFINITY; self.blocked.len()];
+    fn dijkstra(&self, source: Tile) -> Vec<u32> {
+        let mut d = vec![UNREACHED; self.blocked.len()];
         let Some(si) = self.index(source) else { return d };
         if self.blocked[si] {
             return d;
         }
-        #[derive(PartialEq)]
-        struct E(f64, i32, i32);
-        impl Eq for E {}
-        impl PartialOrd for E {
-            fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-                Some(self.cmp(o))
-            }
-        }
-        impl Ord for E {
-            fn cmp(&self, o: &Self) -> Ordering {
-                o.0.total_cmp(&self.0)
-            }
-        }
-        let mut dd = vec![f64::INFINITY; self.blocked.len()];
-        dd[si] = 0.0;
+        d[si] = 0;
         let mut heap = BinaryHeap::new();
-        heap.push(E(0.0, source.x, source.y));
-        while let Some(E(c, x, y)) = heap.pop() {
-            let t = Tile::new(x, y);
-            let i = self.index(t).unwrap();
-            if c > dd[i] {
+        heap.push(std::cmp::Reverse(si as u64));
+        while let Some(std::cmp::Reverse(key)) = heap.pop() {
+            let (c, i) = ((key >> 32) as u32, (key & 0xFFFF_FFFF) as usize);
+            if c > d[i] {
                 continue;
             }
-            for (dx, dy, w) in NEIGHBOURS {
-                if !self.can_step(t, dx, dy) {
-                    continue;
-                }
-                let n = Tile::new(x + dx, y + dy);
-                let ni = self.index(n).unwrap();
-                let nc = c + w;
-                if nc < dd[ni] {
-                    dd[ni] = nc;
-                    heap.push(E(nc, n.x, n.y));
+            for (n, cost) in self.steps(i) {
+                let nc = c + cost;
+                if nc < d[n] {
+                    d[n] = nc;
+                    heap.push(std::cmp::Reverse(((nc as u64) << 32) | n as u64));
                 }
             }
-        }
-        for (o, v) in d.iter_mut().zip(dd) {
-            *o = v as f32;
         }
         d
     }
@@ -845,34 +897,24 @@ impl PoiRouter {
         if from == to || self.walkable(a, b) {
             return Some(vec![b]);
         }
-        let field = &self.fields[to];
-        let mut t = Tile::containing(a);
-        let mut cur = field[self.index(t)?];
-        if !cur.is_finite() {
+        let field = self.field(to);
+        let mut i = self.index(Tile::containing(a))?;
+        let mut cur = field[i];
+        if cur == UNREACHED {
             return None;
         }
-        let goal = Tile::containing(b);
+        let goal = self.index(Tile::containing(b))?;
+        let w = self.width as usize;
         let mut raw = vec![a];
-        while t != goal {
-            let mut best: Option<(f32, Tile)> = None;
-            for (dx, dy, w) in NEIGHBOURS {
-                if !self.can_step(t, dx, dy) {
-                    continue;
-                }
-                let n = Tile::new(t.x + dx, t.y + dy);
-                let v = field[self.index(n)?] + w as f32;
-                if best.is_none_or(|(bv, _)| v < bv) {
-                    best = Some((v, n));
-                }
-            }
-            let (_, n) = best?;
-            let next = field[self.index(n)?];
-            if next >= cur {
-                return None; // no descent: corrupt field, bail rather than loop
-            }
-            cur = next;
-            t = n;
-            raw.push(t.centre());
+        while i != goal {
+            // Strictly downhill along a shortest-path edge (ties: first in NEIGHBOURS order).
+            let (n, _) = self
+                .steps(i)
+                .filter(|&(n, cost)| field[n] != UNREACHED && field[n] + cost == cur)
+                .min_by_key(|&(n, _)| field[n])?;
+            cur = field[n];
+            i = n;
+            raw.push(Tile::new(self.origin.x + (i % w) as i32, self.origin.y + (i / w) as i32).centre());
         }
         raw.pop(); // the goal tile centre; end exactly at `b` instead
         raw.push(b);
@@ -896,24 +938,24 @@ impl PoiRouter {
 
     /// Clear tiles reachable from `spawn`'s tile by the router's grid moves (empty if spawn is blocked/off-grid).
     pub fn connected_walkable_from(&self, spawn: Point) -> FxHashSet<Tile> {
-        let mut seen = FxHashSet::default();
-        let start = Tile::containing(spawn);
-        if self.is_blocked(start) {
-            return seen;
-        }
+        let Some(start) = self.index(Tile::containing(spawn)).filter(|&i| !self.blocked[i]) else {
+            return FxHashSet::default();
+        };
+        let w = self.width as usize;
+        let mut seen = vec![false; self.blocked.len()];
+        seen[start] = true;
         let mut queue = VecDeque::from([start]);
-        seen.insert(start);
-        while let Some(t) = queue.pop_front() {
-            for (dx, dy, _) in NEIGHBOURS {
-                if self.can_step(t, dx, dy) {
-                    let n = Tile::new(t.x + dx, t.y + dy);
-                    if seen.insert(n) {
-                        queue.push_back(n);
-                    }
+        let mut out = FxHashSet::default();
+        while let Some(i) = queue.pop_front() {
+            out.insert(Tile::new(self.origin.x + (i % w) as i32, self.origin.y + (i / w) as i32));
+            for (n, _) in self.steps(i) {
+                if !seen[n] {
+                    seen[n] = true;
+                    queue.push_back(n);
                 }
             }
         }
-        seen
+        out
     }
 }
 
@@ -1235,6 +1277,14 @@ mod tests {
             let router = PoiRouter::for_sites(&s, &pois, 24);
             let built = started.elapsed();
             let reach = router.connected_walkable_from(s.spawn);
+            // Fields and paths are lazy: the first pass computes them, the second is pure lookups.
+            let started = std::time::Instant::now();
+            for i in 0..pois.len() {
+                for j in 0..pois.len() {
+                    router.ticks(i, j);
+                }
+            }
+            let built = built + started.elapsed();
             let started = std::time::Instant::now();
             let mut total = 0i64;
             for i in 0..pois.len() {

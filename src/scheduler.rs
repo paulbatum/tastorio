@@ -2,8 +2,10 @@
 //!
 //! Level 1 generates a small candidate set of macro configurations (iron/copper/lab/steel-furnace counts, rocks-only
 //! vs stone drills) from the seed's sites. Level 2 runs, for each candidate in parallel, a beam search over atomic
-//! macro-tasks executed on the fast cloneable [`SimState`] with approximate routing; the top finalists are then
-//! replayed with exact routing, and the winner once more with `record_steps` to emit the `Plan`.
+//! macro-tasks executed on the fast cloneable [`SimState`]. Walks between the layout's static points of interest
+//! (stands, rock approaches, wreck loot points) use exact routes precomputed by the layout's `PoiRouter`, so search
+//! times them exactly; only dynamic targets (trees, stepping off footprints) are estimated. The top finalists are
+//! then replayed with exact routing, and the winner once more with `record_steps` to emit the `Plan`.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -17,7 +19,7 @@ use serde_json::Value;
 
 use crate::blocks::{drill_output, find_coal_loop, find_furnace_row, find_power_lab_block, occupied};
 use crate::sim::{CoalLoopState, Metal, RouteCache, SimResult, SimState, StoneDrillState, note, sim_bail};
-use crate::sites::{at, dist, extract_sites, footprint};
+use crate::sites::{PoiRouter, at, dist, extract_sites, footprint};
 use crate::types::{
     CoalLoop, DrillFurnaceSlot, EntityPlacement, FurnaceRow, Plan, Point, PowerLabBlock, Prototypes, SeedMap, Sites,
     Tile, Wreck,
@@ -91,6 +93,10 @@ pub struct SteelAxeLayout {
     pub handmine_stone: Option<(Point, Point)>,
     pub poles_crafts: i64,
     pub need_wood: i64,
+    /// Wood each of `sites.trees` yields when chopped (0 if unknown).
+    pub tree_wood: Vec<i64>,
+    /// Tiles connected to spawn on foot once every planned building stands (empty: unknown, skip the check).
+    pub spawn_reach: FxHashSet<Tile>,
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -291,14 +297,20 @@ pub fn loot_point(sites: &Sites, wreck: &Wreck, toward: Point, prototypes: &Prot
 // Layout extraction
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Grid margin (tiles) around the layout's points of interest for its [`PoiRouter`].
+pub const POI_MARGIN: i32 = 24;
+
+/// Whether the character can stand at `pt` and walk to spawn once everything is built: `pt` is clear on
+/// `sites_after` and its tile lies in `reach` (spawn's connected component of `sites_after`).
+fn spawn_connected(sites_after: &Sites, reach: &FxHashSet<Tile>, pt: Point) -> bool {
+    sites_after.clear(pt) && reach.contains(&Tile::containing(pt))
+}
+
 /// `slot.stand` if it stays connected to spawn after all buildings are placed, else a nearby connected stand.
-fn safe_stand(sites_after: &Sites, slot: &DrillFurnaceSlot, prototypes: &Prototypes) -> Point {
+fn safe_stand(sites_after: &Sites, reach: &FxHashSet<Tile>, slot: &DrillFurnaceSlot, prototypes: &Prototypes) -> Point {
     let limit = prototypes.character.reach_distance - 0.8;
     let connected = |pt: Point| {
-        sites_after.clear(pt)
-            && dist(pt, slot.drill) <= limit
-            && dist(pt, slot.furnace) <= limit
-            && sites_after.route(pt, sites_after.spawn).is_ok()
+        dist(pt, slot.drill) <= limit && dist(pt, slot.furnace) <= limit && spawn_connected(sites_after, reach, pt)
     };
     if connected(slot.stand) {
         return slot.stand;
@@ -349,13 +361,15 @@ fn ore_ok(amount: i64) -> bool {
 }
 
 /// A clear (stand, `ore` tile) pair nearest `near` within resource reach (2.7 - margin), on a tile holding at
-/// least [`HANDMINE_MIN_ORE`] so repeated hand-mining never exhausts it.
+/// least [`HANDMINE_MIN_ORE`] so repeated hand-mining never exhausts it. With `reach`, the stand's tile must be in
+/// it (spawn's connected component).
 pub fn find_handmine_ore(
     sites_after: &Sites,
     seed_map: &SeedMap,
     ore: &str,
     near: Point,
     occupied_tiles: &FxHashSet<Tile>,
+    reach: Option<&FxHashSet<Tile>>,
     prototypes: &Prototypes,
 ) -> Option<(Point, Point)> {
     let res_reach = prototypes.character.reach_resource_distance - 0.25;
@@ -377,7 +391,7 @@ pub fn find_handmine_ore(
         .collect();
     others.sort_by(|a, b| dist(*a, near).total_cmp(&dist(*b, near)));
     for st in std::iter::once(near).chain(others) {
-        if !sites_after.clear(st) {
+        if !sites_after.clear(st) || reach.is_some_and(|r| !r.contains(&Tile::containing(st))) {
             continue;
         }
         let (sx, sy) = (st.x.floor() as i32, st.y.floor() as i32);
@@ -449,17 +463,12 @@ pub fn build_layout(sites: &Arc<Sites>, seed_map: &SeedMap, prototypes: &Prototy
     let mut after = (**sites).clone();
     after.walk_blocked.extend(avoid.iter().copied());
     let sites_after = Arc::new(after);
-    let restand = |slots: &[DrillFurnaceSlot]| -> Vec<DrillFurnaceSlot> {
-        slots.iter().map(|s| DrillFurnaceSlot { stand: safe_stand(&sites_after, s, prototypes), ..s.clone() }).collect()
-    };
-    let iron_slots = restand(iron_slots);
-    let copper_slots = restand(copper_slots);
-    let stone_slots = restand(stone_slots);
+    let speed = prototypes.character.running_speed;
+    let stone_near = nearest_ore(seed_map, "stone", sites.spawn, &avoid);
 
-    let route_cache = RouteCache::new(sites.clone(), Some(sites_after.clone()), prototypes.character.running_speed);
     let iron_wrecks: Vec<Wreck> =
         sites.wrecks.iter().filter(|w| w.items.get("iron-plate").copied().unwrap_or(0) > 0).cloned().collect();
-    // Fast-routing search ignores obstacles, so drop rocks the exact router cannot reach.
+    // Search walks to rocks are timed on the exact router, but still drop rocks terrain makes unreachable.
     let fp = tiles_fingerprint(&sites.walk_blocked);
     let first4 = &sites.huge_rocks[..sites.huge_rocks.len().min(4)];
     let mut huge_rocks: Vec<Point> =
@@ -476,12 +485,67 @@ pub fn build_layout(sites: &Arc<Sites>, seed_map: &SeedMap, prototypes: &Prototy
         .collect();
     big_near.sort_by(|a, b| dist(*a, sites.spawn).total_cmp(&dist(*b, sites.spawn)));
     let big_rocks: Vec<Point> = big_near.into_iter().filter(|&r| reachable_with(sites, fp, r)).take(10).collect();
-    let handmine_ore = find_handmine_ore(&sites_after, seed_map, "iron-ore", iron_slots[0].stand, &avoid, prototypes);
-    let handmine_coal = find_handmine_ore(&sites_after, seed_map, "coal", coal_loop.stand, &avoid, prototypes);
-    let handmine_stone = nearest_ore(seed_map, "stone", sites.spawn, &avoid)
-        .and_then(|near| find_handmine_ore(&sites_after, seed_map, "stone", near, &avoid, prototypes));
+
+    // One walk grid over sites_after covering every static point of interest (restanded stands stay within
+    // reach of their drills, so well inside the margin).
+    let mut bounds = vec![sites.spawn, coal_loop.stand, power_block.stand, steel_row.stand];
+    for s in iron_slots.iter().chain(copper_slots).chain(stone_slots) {
+        bounds.extend([s.stand, s.drill, s.furnace]);
+    }
+    bounds.extend(iron_wrecks.iter().map(|w| w.position));
+    bounds.extend(huge_rocks.iter().chain(&big_rocks).copied());
+    bounds.extend(stone_near);
+    let grid = PoiRouter::grid(|t| sites_after.walk_blocked.contains(&t), &bounds, POI_MARGIN, speed);
+    let reach = grid.connected_walkable_from(sites.spawn);
+    // A blocked spawn leaves `reach` empty; then skip connectivity filtering rather than reject every stand.
+    let reach_filter = (!reach.is_empty()).then_some(&reach);
+
+    let restand = |slots: &[DrillFurnaceSlot]| -> Vec<DrillFurnaceSlot> {
+        slots
+            .iter()
+            .map(|s| match reach_filter {
+                Some(r) => DrillFurnaceSlot { stand: safe_stand(&sites_after, r, s, prototypes), ..s.clone() },
+                None => s.clone(),
+            })
+            .collect()
+    };
+    let iron_slots = restand(iron_slots);
+    let copper_slots = restand(copper_slots);
+    let stone_slots = restand(stone_slots);
+    let handmine = |ore: &str, near: Point| find_handmine_ore(&sites_after, seed_map, ore, near, &avoid, reach_filter, prototypes);
+    let handmine_ore = handmine("iron-ore", iron_slots[0].stand);
+    let handmine_coal = handmine("coal", coal_loop.stand);
+    let handmine_stone = stone_near.and_then(|near| handmine("stone", near));
+
+    // Exact routes between the static walk targets `execute_task` uses.
+    let mut pois = vec![sites.spawn, coal_loop.stand, power_block.stand, steel_row.stand];
+    pois.extend(iron_slots.iter().chain(&copper_slots).chain(&stone_slots).map(|s| s.stand));
+    pois.extend(iron_wrecks.iter().filter_map(|w| loot_point(sites, w, iron_slots[0].stand, prototypes).ok()));
+    pois.extend(huge_rocks.iter().chain(&big_rocks).filter_map(|&r| approach(sites, r).ok()));
+    pois.extend([handmine_ore, handmine_coal, handmine_stone].into_iter().flatten().map(|(stand, _)| stand));
+    let mut seen = FxHashSet::default();
+    pois.retain(|&p| {
+        grid.on_grid(p)
+            && sites_after.clear(p)
+            && reach_filter.is_none_or(|r| r.contains(&Tile::containing(p)))
+            && seen.insert((p.x.to_bits(), p.y.to_bits()))
+    });
+    let router = Arc::new(grid.with_pois(&pois));
+    let route_cache = RouteCache::new(sites.clone(), Some(sites_after.clone()), speed).with_poi_router(router);
     let poles_crafts = power_block.poles.len().div_ceil(2) as i64;
     let need_wood = 2 * n_stone as i64 + poles_crafts;
+    let tree_names: FxHashMap<(u64, u64), &str> =
+        seed_map.trees.iter().map(|t| ((t.x.to_bits(), t.y.to_bits()), t.name.as_str())).collect();
+    let tree_wood = sites
+        .trees
+        .iter()
+        .map(|t| {
+            let Some(e) = tree_names.get(&(t.x.to_bits(), t.y.to_bits())).and_then(|n| prototypes.entities.get(*n)) else {
+                return 0;
+            };
+            e.minable_results.iter().filter(|(item, _)| item == "wood").map(|(_, n)| n.floor() as i64).sum()
+        })
+        .collect();
 
     Ok(SteelAxeLayout {
         sites: sites.clone(),
@@ -501,6 +565,8 @@ pub fn build_layout(sites: &Arc<Sites>, seed_map: &SeedMap, prototypes: &Prototy
         handmine_stone,
         poles_crafts,
         need_wood,
+        tree_wood,
+        spawn_reach: reach,
     })
 }
 
@@ -591,16 +657,18 @@ pub fn execute_task<'a>(
                 .collect();
             cands.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut chosen = None;
-            for &(_, i) in cands.iter().take(30) {
+            for &(_, i) in cands.iter().filter(|&&(_, i)| layout.tree_wood.get(i).is_some_and(|&w| w > 0)).take(30) {
                 let Ok(ap) = approach(&layout.sites_after, trees[i]) else { continue };
-                if layout.sites_after.clear(ap) {
+                let connected = layout.spawn_reach.is_empty() || layout.spawn_reach.contains(&Tile::containing(ap));
+                if layout.sites_after.clear(ap) && connected {
                     chosen = Some((i, ap));
                     break;
                 }
             }
             let Some((i, ap)) = chosen else { sim_bail!("no reachable tree to chop") };
             sim.walk_to(ap, "Walk to tree for wood")?;
-            sim.mine_entity(trees[i], TREE_TICKS, &[("wood", 4)], "Chop tree for 4 wood");
+            let wood = layout.tree_wood[i];
+            sim.mine_entity(trees[i], TREE_TICKS, &[("wood", wood)], &note!(sim, "Chop tree for {wood} wood"));
             next.used_trees.push(i);
         }
         Task::PlaceIronSmelters { count, initial_coal } => {
@@ -1371,19 +1439,19 @@ mod tests {
         let mut seed_map = mini_map();
         let near = pt(-38.5, 14.5);
         let none = FxHashSet::default();
-        let (_, ore) = find_handmine_ore(&sites, &seed_map, "iron-ore", near, &none, p).unwrap();
+        let (_, ore) = find_handmine_ore(&sites, &seed_map, "iron-ore", near, &none, None, p).unwrap();
         let tile = Tile::containing(ore);
         for r in &mut seed_map.resources {
             if Tile::containing(Point::new(r.x, r.y)) == tile {
                 r.amount = HANDMINE_MIN_ORE - 1;
             }
         }
-        let (_, other) = find_handmine_ore(&sites, &seed_map, "iron-ore", near, &none, p).unwrap();
+        let (_, other) = find_handmine_ore(&sites, &seed_map, "iron-ore", near, &none, None, p).unwrap();
         assert_ne!(other, ore);
         for r in &mut seed_map.resources {
             r.amount = 61;
         }
-        assert!(find_handmine_ore(&sites, &seed_map, "iron-ore", near, &none, p).is_none());
+        assert!(find_handmine_ore(&sites, &seed_map, "iron-ore", near, &none, None, p).is_none());
     }
 
     #[test]
@@ -1417,6 +1485,8 @@ mod tests {
             handmine_stone: None,
             poles_crafts: 0,
             need_wood: 0,
+            tree_wood: vec![],
+            spawn_reach: FxHashSet::default(),
         };
         let cfg = ScheduleConfig {
             n_iron_drills: 2,
@@ -1444,6 +1514,95 @@ mod tests {
             .collect();
         assert_eq!(loads, vec![5]);
         assert!(sim.tech_done_tick("steel-processing").is_some());
+    }
+
+    /// Full prototypes plus a corpus seed map and its sites (None when fixtures are missing).
+    fn corpus_full(seed: u64) -> Option<(&'static Prototypes, SeedMap, Arc<Sites>)> {
+        let p = Prototypes::shared().ok()?;
+        let map = crate::sites::test_support::seed_map(seed)?;
+        let sites = Arc::new(extract_sites(&map, p));
+        Some((p, map, sites))
+    }
+
+    #[test]
+    fn layout_poi_router_covers_static_walk_targets() {
+        let Some((p, map, sites)) = corpus_full(346705522) else { return };
+        let cfg = generate_macro_candidates(&sites, &map)[0];
+        let started = std::time::Instant::now();
+        let layout = build_layout(&sites, &map, p, &cfg).unwrap();
+        eprintln!("build_layout {:?}", started.elapsed());
+        let poi = layout.route_cache.poi.as_deref().expect("layout builds a PoiRouter");
+        assert!(!layout.spawn_reach.is_empty());
+        let mut stands = vec![layout.coal_loop.stand, layout.power_block.stand, layout.steel_row.stand];
+        stands.extend(layout.iron_slots.iter().chain(&layout.copper_slots).chain(&layout.stone_slots).map(|s| s.stand));
+        stands.extend(layout.handmine_ore.iter().chain(&layout.handmine_coal).chain(&layout.handmine_stone).map(|h| h.0));
+        let empty: Arc<[Tile]> = Arc::from(Vec::new());
+        for &stand in &stands {
+            assert!(layout.spawn_reach.contains(&Tile::containing(stand)), "{stand:?} not spawn-connected");
+            assert!(poi.poi_index(stand).is_some(), "{stand:?} is not a POI");
+            let (route, ticks) = layout.route_cache.route(sites.spawn, stand, &empty).unwrap();
+            let (exact, exact_ticks) = layout.route_cache.poi_route(sites.spawn, stand).unwrap();
+            assert!(Arc::ptr_eq(&route, &exact) && ticks == exact_ticks);
+            // Valid with every planned building in place.
+            let mut prev = sites.spawn;
+            for &w in route.iter() {
+                assert!(layout.sites_after.walkable(prev, w), "{prev:?} -> {w:?}");
+                prev = w;
+            }
+            assert_eq!(prev, stand);
+        }
+        // Every rock and wreck walk target is routed exactly too (when clear once everything is built).
+        for &rock in layout.huge_rocks.iter().chain(&layout.big_rocks) {
+            let ap = approach(&sites, rock).unwrap();
+            if layout.sites_after.clear(ap) && layout.spawn_reach.contains(&Tile::containing(ap)) {
+                assert!(poi.poi_index(ap).is_some(), "rock approach {ap:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn safe_stand_moves_off_an_enclosed_stand() {
+        let Some((p, sites)) = fixture() else { return };
+        let slot = sites.iron_slots[0].clone();
+        let t = Tile::containing(slot.stand);
+        let mut after = (*sites).clone();
+        // A ring around the stand's tile cuts it off from spawn.
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if dx != 0 || dy != 0 {
+                    after.walk_blocked.insert(Tile::new(t.x + dx, t.y + dy));
+                }
+            }
+        }
+        let grid = PoiRouter::grid(|t| after.walk_blocked.contains(&t), &[after.spawn, slot.stand], POI_MARGIN, 0.15);
+        let reach = grid.connected_walkable_from(after.spawn);
+        assert!(!reach.contains(&t));
+        let stand = safe_stand(&after, &reach, &slot, p);
+        assert_ne!(stand, slot.stand);
+        assert!(spawn_connected(&after, &reach, stand));
+        let limit = p.character.reach_distance - 0.8;
+        assert!(dist(stand, slot.drill) <= limit && dist(stand, slot.furnace) <= limit);
+        assert!(after.route(stand, after.spawn).is_ok());
+        // Hand-mining stands honour the same connectivity.
+        let near = slot.stand;
+        let map = mini_map();
+        let none = FxHashSet::default();
+        if let Some((st, _)) = find_handmine_ore(&after, &map, "iron-ore", near, &none, Some(&reach), p) {
+            assert!(reach.contains(&Tile::containing(st)));
+        }
+    }
+
+    #[test]
+    fn search_estimate_matches_exact_replay() {
+        let Some((p, map, sites)) = corpus_full(346705522) else { return };
+        let cfg = generate_macro_candidates(&sites, &map)[0];
+        let started = std::time::Instant::now();
+        let r = search_schedule_for_config(&sites, &map, p, &cfg, 4, 40).expect("feasible");
+        let searched = started.elapsed();
+        let exact = exact_replay_ticks(&r, p).expect("replays");
+        eprintln!("search {searched:?}: est {} exact {exact}", r.est_ticks);
+        // Static walks are exact in search; only dynamic targets (trees, stepping off footprints) are estimated.
+        assert!((exact - r.est_ticks).abs() * 200 <= exact, "est {} vs exact {exact}", r.est_ticks);
     }
 
     #[test]

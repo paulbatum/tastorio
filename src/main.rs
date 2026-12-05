@@ -47,7 +47,7 @@ enum Command {
     },
     /// Benchmark the Steel Axe% solver on the seed corpus.
     Bench {
-        /// `default` or comma-separated seeds.
+        /// `default` (10 seeds), `stress50` (50 seeds), or comma-separated seeds.
         #[arg(long, default_value = "default")]
         seeds: String,
         #[arg(long, default_value_t = 4)]
@@ -62,6 +62,9 @@ enum Command {
         /// Report path (default runs/corpus/latest.json).
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Baseline report to diff the new report against.
+        #[arg(long, value_name = "PATH")]
+        compare: Option<PathBuf>,
     },
     /// Check a plan offline against prototypes and (optionally) its seed map.
     Validate {
@@ -266,14 +269,18 @@ fn run() -> Result<ExitCode> {
         Command::SteelAxe { seed, seed_map, map_gen_settings, beam_width, out, verify } => {
             steel_axe_command(seed, seed_map, map_gen_settings, beam_width, out, verify)
         }
-        Command::Bench { seeds, workers, beam_width, max_ticks, skip_headless, out } => {
+        Command::Bench { seeds, workers, beam_width, max_ticks, skip_headless, out, compare } => {
             anyhow::ensure!(workers >= 1 && beam_width >= 1 && max_ticks >= 1, "--workers, --beam-width and --max-ticks must be positive");
             let seeds = bench::parse_seeds(&seeds).map_err(|e| anyhow::anyhow!("--seeds: {e}"))?;
             let out = out.unwrap_or_else(|| bench::corpus_dir().join("latest.json"));
+            let baseline = compare.as_deref().map(bench::read_report).transpose()?;
             let config = BenchConfig { beam_width, max_ticks, skip_headless };
             let runner = |seed| steel_axe::run_seed(seed, beam_width, max_ticks, skip_headless);
             let report = bench::run_benchmark(&seeds, workers, config, runner, Some(&out))?;
             println!("{}", bench::summary_text(&report, &out));
+            if let Some(baseline) = &baseline {
+                println!("{}", bench::format_comparison(&report, baseline));
+            }
             Ok(ExitCode::from(bench::exit_code(&report) as u8))
         }
         Command::Validate { plan, seed_map } => {

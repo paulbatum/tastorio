@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::blocks::placement_tiles;
-use crate::sites::{WalkMap, dist, walk_path, walk_ticks};
+use crate::sites::{PoiRouter, WalkMap, dist, walk_path, walk_ticks};
 use crate::trace_diff::StepRecorder;
 use crate::types::{CoalLoop, DrillFurnaceSlot, EntityPlacement, Plan, Point, Prototypes, Sites, Step, StepKind, Tile};
 
@@ -242,9 +242,14 @@ struct RouteCaches {
 
 /// Memoised walk routes. Routes clear of `sites_after` (every planned building) stay valid all run and are
 /// shared; other routes are keyed by the tiles built so far (on top of `sites.walk_blocked`).
+///
+/// With a [`PoiRouter`] over `sites_after` (see `with_poi_router`), walks between two of its POIs use its
+/// precomputed grid-shortest smoothed paths: an O(1) lock-free lookup, identical in search and replay.
 pub struct RouteCache {
     pub sites: Arc<Sites>,
     pub sites_after: Option<Arc<Sites>>,
+    /// Exact routes between the layout's static points of interest, over `sites_after`.
+    pub poi: Option<Arc<PoiRouter>>,
     pub speed: f64,
     caches: Mutex<RouteCaches>,
 }
@@ -257,7 +262,33 @@ impl fmt::Debug for RouteCache {
 
 impl RouteCache {
     pub fn new(sites: Arc<Sites>, sites_after: Option<Arc<Sites>>, speed: f64) -> Self {
-        Self { sites, sites_after, speed, caches: Mutex::new(RouteCaches::default()) }
+        Self { sites, sites_after, poi: None, speed, caches: Mutex::new(RouteCaches::default()) }
+    }
+
+    /// Route walks between `router`'s POIs through it. Its grid must be `sites_after`'s walk-blocked tiles and
+    /// its POIs clear there, so its paths stay valid whatever has been built.
+    pub fn with_poi_router(mut self, router: Arc<PoiRouter>) -> Self {
+        assert!(self.sites_after.is_some(), "a PoiRouter routes over sites_after");
+        assert!((router.speed() - self.speed).abs() < 1e-12, "PoiRouter speed {} != {}", router.speed(), self.speed);
+        self.poi = Some(router);
+        self
+    }
+
+    /// The precomputed route from `start` to `end` if both are POIs of the router and a walk exists.
+    #[inline]
+    pub fn poi_route(&self, start: Point, end: Point) -> Option<Route> {
+        let poi = self.poi.as_deref()?;
+        let (a, b) = (poi.poi_index(start)?, poi.poi_index(end)?);
+        poi.route(a, b).cloned()
+    }
+
+    /// Obstacle-aware grid distance (tiles) between `start` and `end` when either is a POI, else None.
+    pub fn poi_distance(&self, start: Point, end: Point) -> Option<f64> {
+        let poi = self.poi.as_deref()?;
+        if let Some(b) = poi.poi_index(end) {
+            return poi.grid_distance(start, b);
+        }
+        poi.grid_distance(end, poi.poi_index(start)?)
     }
 
     fn ticks(&self, start: Point, waypoints: &[Point]) -> i64 {
@@ -277,6 +308,9 @@ impl RouteCache {
     pub fn route(&self, start: Point, end: Point, built: &Arc<[Tile]>) -> SimResult<Route> {
         if dist(start, end) <= 0.1 {
             return Ok((Arc::from(Vec::new()), 0));
+        }
+        if let Some(found) = self.poi_route(start, end) {
+            return Ok(found);
         }
         let key = (round2(start.x), round2(start.y), round2(end.x), round2(end.y));
         if let Some(after) = &self.sites_after
@@ -623,13 +657,26 @@ impl<'a> SimState<'a> {
             return Ok(());
         }
         let (before, last): (i64, (Point, Point, i64));
-        if self.fast_routing && !self.record_steps {
-            let d = dist(self.pos, target);
-            let factor = if d > 25.0 { 1.15 } else { 1.05 };
+        let fast = self.fast_routing && !self.record_steps;
+        // Search walks between layout POIs take the exact precomputed route; other fast walks are estimated.
+        let exact = if fast { self.route_cache.poi_route(self.pos, target).map(|r| r.0) } else { None };
+        if fast && exact.is_none() {
+            let euclid = walk_ticks(self.pos, target, self.speed);
+            let ticks = match self.route_cache.poi_distance(self.pos, target) {
+                // Grid distance already includes detours (in the runner's octile metric).
+                Some(d) => euclid.max((d / self.speed).ceil() as i64),
+                None => {
+                    let factor = if dist(self.pos, target) > 25.0 { 1.15 } else { 1.05 };
+                    (euclid as f64 * factor).ceil() as i64
+                }
+            };
             before = 0;
-            last = (self.pos, target, (walk_ticks(self.pos, target, self.speed) as f64 * factor).ceil() as i64);
+            last = (self.pos, target, ticks);
         } else {
-            let waypoints = self.route_waypoints(target)?;
+            let waypoints = match exact {
+                Some(w) => w,
+                None => self.route_waypoints(target)?,
+            };
             if self.record_steps {
                 let first = self.steps.len();
                 for &w in waypoints.iter() {
@@ -1703,6 +1750,66 @@ mod tests {
         assert!(Arc::ptr_eq(&cache.route(start, end, &empty).unwrap().0, &first.0));
         assert_eq!(cache.static_len(), 0);
         assert_eq!(*first.0.last().unwrap(), end);
+    }
+
+    /// A RouteCache over `sites` with a wall at x = 10 (y in -20..=20) and a PoiRouter for `pois` on it.
+    fn walled_cache(f: &Fixture, pois: &[Point]) -> RouteCache {
+        let mut walled = (*f.cache.sites).clone();
+        walled.walk_blocked.extend((-20..=20).map(|y| Tile::new(10, y)));
+        let walled = Arc::new(walled);
+        let speed = f.p.character.running_speed;
+        let router = PoiRouter::new(|t| walled.walk_blocked.contains(&t), pois, 24, speed);
+        RouteCache::new(walled.clone(), Some(walled), speed).with_poi_router(Arc::new(router))
+    }
+
+    #[test]
+    fn poi_walks_are_identical_in_search_and_replay() {
+        let Some(f) = fixture() else { return };
+        let pois = [f.sites().spawn, pt(20.5, 0.5), pt(20.5, 25.5), pt(-10.5, 8.5)];
+        let cache = walled_cache(&f, &pois);
+        let mut fast = SimState::new(&cache, f.p, false, true);
+        let mut exact = SimState::new(&cache, f.p, false, false);
+        let mut rec = SimState::new(&cache, f.p, true, false);
+        for target in [pois[1], pois[2], pois[3], pois[0], pois[1]] {
+            for s in [&mut fast, &mut exact, &mut rec] {
+                s.walk_to(target, "Walk").unwrap();
+            }
+            assert_eq!((fast.tick, fast.walk_end, fast.leg), (exact.tick, exact.walk_end, exact.leg));
+            assert_eq!((rec.tick, rec.walk_end), (exact.tick, exact.walk_end));
+            // Reach entry along the final leg agrees too.
+            assert_eq!(fast.reach_tick(target), exact.reach_tick(target));
+            for s in [&mut fast, &mut exact, &mut rec] {
+                s.arrive();
+            }
+        }
+        // The recorded steps of the first walk are the router's path, which detours around the wall.
+        let poi = cache.poi.as_deref().unwrap();
+        let expected = poi.path(0, 1).unwrap();
+        assert!(expected.len() > 1);
+        assert_eq!(rec.steps[..expected.len()].iter().map(|s| pt(s.x.unwrap(), s.y.unwrap())).collect::<Vec<_>>(), expected);
+        assert_eq!(exact.tick, fast.tick);
+        // POI lookups never touch the A* caches.
+        assert_eq!(cache.static_len(), 0);
+    }
+
+    #[test]
+    fn fast_walks_to_other_points_use_obstacle_aware_distance() {
+        let Some(f) = fixture() else { return };
+        let pois = [f.sites().spawn, pt(20.5, 0.5)];
+        let cache = walled_cache(&f, &pois);
+        let off = pt(20.5, 3.5); // not a POI
+        assert!(cache.poi_route(pois[0], off).is_none());
+        let d = cache.poi_distance(pois[0], off).unwrap();
+        assert!(d > dist(pois[0], off) + 20.0, "grid distance {d} ignores the wall");
+        assert_eq!(cache.poi_distance(off, pois[0]), Some(d));
+        assert!(cache.poi_distance(off, pt(-3.5, 3.5)).is_none()); // neither end is a POI
+        let mut fast = SimState::new(&cache, f.p, false, true);
+        let mut exact = SimState::new(&cache, f.p, false, false);
+        fast.walk_to(off, "").unwrap();
+        exact.walk_to(off, "").unwrap();
+        let (est, real) = (fast.walk_end, exact.walk_end);
+        assert!(est > walk_ticks(pois[0], off, fast.speed));
+        assert!((est - real).abs() * 10 <= real, "estimate {est} vs exact {real}");
     }
 
     #[test]

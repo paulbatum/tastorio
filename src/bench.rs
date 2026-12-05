@@ -20,6 +20,15 @@ use crate::types::{BenchReport, BenchSummary, SeedMap, SeedResult};
 pub const DEFAULT_SEEDS: [u64; 10] =
     [346705522, 3210708451, 97138427, 785026941, 1284916307, 1897342061, 2260384597, 2789613842, 3681950274, 4206831593];
 
+/// The 50-seed stress corpus: [`DEFAULT_SEEDS`] followed by 40 seeds, one from each 1/40th slice of the u32 range.
+pub const STRESS_SEEDS: [u64; 50] = [
+    346705522, 3210708451, 97138427, 785026941, 1284916307, 1897342061, 2260384597, 2789613842, 3681950274, 4206831593,
+    36969181, 122348934, 243199510, 340250435, 458297017, 570775806, 731897143, 805562690, 953805108, 1041666534,
+    1119917914, 1189893619, 1368197240, 1406981184, 1560005710, 1621918216, 1808004958, 1930307106, 1984887326, 2050920644,
+    2227409545, 2298407193, 2449426204, 2488282086, 2681046901, 2697240075, 2854745266, 2955022829, 3041825202, 3188580052,
+    3265491695, 3415810105, 3469896004, 3611001870, 3726063128, 3763684631, 3876944608, 4014537280, 4134335601, 4219349475,
+];
+
 /// Ticks under which a pass counts toward `under_12m`.
 pub const TWELVE_MINUTES: i64 = 12 * 3600;
 
@@ -49,16 +58,18 @@ pub fn cached_seed_map(seed: u64, map_gen_settings: Option<&Value>) -> Result<Se
     headless::inspect_seed(seed, 128, map_gen_settings, Some(&cache))
 }
 
-/// Parse `default` or comma-separated distinct unsigned 32-bit seeds.
+/// Parse `default` (10 seeds), `stress50` (50 seeds) or comma-separated distinct unsigned 32-bit seeds.
 pub fn parse_seeds(value: &str) -> Result<Vec<u64>, String> {
-    if value == "default" {
-        return Ok(DEFAULT_SEEDS.to_vec());
+    match value {
+        "default" => return Ok(DEFAULT_SEEDS.to_vec()),
+        "stress50" => return Ok(STRESS_SEEDS.to_vec()),
+        _ => {}
     }
     let seeds: Vec<i128> = value
         .split(',')
         .map(|part| part.trim().parse::<i128>())
         .collect::<Result<_, _>>()
-        .map_err(|_| "expected default or comma-separated integer seeds".to_string())?;
+        .map_err(|_| "expected default, stress50 or comma-separated integer seeds".to_string())?;
     let mut distinct = seeds.clone();
     distinct.sort_unstable();
     distinct.dedup();
@@ -260,6 +271,146 @@ pub fn summary_text(report: &BenchReport, out_path: &Path) -> String {
     lines.join("\n")
 }
 
+/// Rank of a status for flip detection: PASS > VALIDATED > any failure.
+fn status_rank(status: &str) -> u8 {
+    match status {
+        "PASS" => 2,
+        "VALIDATED" => 1,
+        _ => 0,
+    }
+}
+
+/// A signed tick delta with seconds, e.g. `+412 (+6.9s)`; `0` when equal.
+pub fn tick_delta(delta: i64) -> String {
+    if delta == 0 {
+        return "0".into();
+    }
+    format!("{delta:+} ({:+.1}s)", delta as f64 / 60.0)
+}
+
+/// `new - old` as [`tick_delta`], or `-` when either side is missing.
+fn optional_delta(old: Option<i64>, new: Option<i64>) -> String {
+    match (old, new) {
+        (Some(old), Some(new)) => tick_delta(new - old),
+        _ => "-".into(),
+    }
+}
+
+/// Median/min/max over `est_ticks` of the non-failed (PASS or VALIDATED) results.
+fn est_stats(report: &BenchReport) -> (Option<f64>, Option<i64>, Option<i64>) {
+    let ticks: Vec<i64> = report.results.iter().filter(|r| status_rank(&r.status) > 0).filter_map(|r| r.est_ticks).collect();
+    (median(&ticks), ticks.iter().copied().min(), ticks.iter().copied().max())
+}
+
+/// Seed-level verdict comparing `old` to `new`: a status flip wins over a tick change on the compared measure.
+fn seed_verdict(old: &SeedResult, new: &SeedResult, ticks: fn(&SeedResult) -> Option<i64>) -> &'static str {
+    match status_rank(&new.status).cmp(&status_rank(&old.status)) {
+        std::cmp::Ordering::Less => "REGRESSED",
+        std::cmp::Ordering::Greater => "FIXED",
+        std::cmp::Ordering::Equal => match (ticks(old), ticks(new)) {
+            _ if status_rank(&new.status) == 0 => "",
+            (Some(o), Some(n)) if n > o => "slower",
+            (Some(o), Some(n)) if n < o => "faster",
+            _ => "",
+        },
+    }
+}
+
+/// A diff of `new` against `baseline`: summary deltas, a per-seed table for shared seeds (status flips and tick
+/// deltas, with regressions flagged), and seeds present on only one side. Finish times are compared on `real_ticks`,
+/// or on `est_ticks` when either report skipped headless verification.
+pub fn format_comparison(new: &BenchReport, baseline: &BenchReport) -> String {
+    let (n, b) = (&new.summary, &baseline.summary);
+    let use_est = new.skip_headless || baseline.skip_headless;
+    let mut lines = vec!["\nComparison against baseline".to_string()];
+    let count = |label: &str, old: usize, new_value: usize, old_total: usize, new_total: usize| {
+        let delta = new_value as i64 - old as i64;
+        let delta = if delta == 0 { String::new() } else { format!("  ({delta:+})") };
+        format!("{label:17} {old}/{old_total} -> {new_value}/{new_total}{delta}")
+    };
+    lines.push(count("Verified passes", b.passed, n.passed, b.total, n.total));
+    if use_est {
+        lines.push(count("Validated only", b.validated_only, n.validated_only, b.total, n.total));
+    }
+    let stat = |label: &str, old: Option<f64>, new_value: Option<f64>| {
+        let delta = match (old, new_value) {
+            (Some(o), Some(nv)) => format!("  {}", tick_delta((nv - o).round() as i64)),
+            _ => String::new(),
+        };
+        format!("{label:17} {} -> {}{delta}", duration(old), duration(new_value))
+    };
+    let f = |v: Option<i64>| v.map(|t| t as f64);
+    lines.push(stat("Median finish", b.median_ticks, n.median_ticks));
+    lines.push(stat("Min finish", f(b.min_ticks), f(n.min_ticks)));
+    lines.push(stat("Max finish", f(b.max_ticks), f(n.max_ticks)));
+    if use_est {
+        let (bm, bmin, bmax) = est_stats(baseline);
+        let (nm, nmin, nmax) = est_stats(new);
+        lines.push(stat("Median estimate", bm, nm));
+        lines.push(stat("Min estimate", f(bmin), f(nmin)));
+        lines.push(stat("Max estimate", f(bmax), f(nmax)));
+    }
+    let delta = n.under_12m as i64 - b.under_12m as i64;
+    let delta = if delta == 0 { String::new() } else { format!("  ({delta:+})") };
+    lines.push(format!("{:17} {} -> {}{delta}", "Under 12m", b.under_12m, n.under_12m));
+
+    let old_by_seed: BTreeMap<u64, &SeedResult> = baseline.results.iter().map(|r| (r.seed, r)).collect();
+    let new_seeds: std::collections::BTreeSet<u64> = new.results.iter().map(|r| r.seed).collect();
+    let ticks: fn(&SeedResult) -> Option<i64> = if use_est { |r| r.est_ticks } else { |r| r.real_ticks };
+    let shared: Vec<(&SeedResult, &SeedResult)> =
+        new.results.iter().filter_map(|r| old_by_seed.get(&r.seed).map(|&old| (old, r))).collect();
+    if !shared.is_empty() {
+        lines.push(String::new());
+        lines.push(format!(
+            "{:>10}  {:30}  {:20}  {:20}  {}",
+            "seed", "status", "est delta", "real delta", "verdict"
+        ));
+        let (mut regressed, mut fixed, mut slower, mut faster) = (0, 0, 0, 0);
+        for (old, new_result) in &shared {
+            let status = if old.status == new_result.status {
+                new_result.status.clone()
+            } else {
+                format!("{} -> {}", old.status, new_result.status)
+            };
+            let verdict = seed_verdict(old, new_result, ticks);
+            match verdict {
+                "REGRESSED" => regressed += 1,
+                "FIXED" => fixed += 1,
+                "slower" => slower += 1,
+                "faster" => faster += 1,
+                _ => {}
+            }
+            let marker = if verdict == "REGRESSED" { "!!" } else { "  " };
+            lines.push(
+                format!(
+                    "{:>10}  {status:30}  {:20}  {:20}  {marker}{verdict}",
+                    new_result.seed,
+                    optional_delta(old.est_ticks, new_result.est_ticks),
+                    optional_delta(old.real_ticks, new_result.real_ticks),
+                )
+                .trim_end()
+                .to_string(),
+            );
+        }
+        lines.push(format!(
+            "Shared seeds {}: {regressed} regressed, {fixed} fixed, {slower} slower, {faster} faster ({} ticks)",
+            shared.len(),
+            if use_est { "est" } else { "real" },
+        ));
+    }
+    let only_new: Vec<String> =
+        new.results.iter().filter(|r| !old_by_seed.contains_key(&r.seed)).map(|r| r.seed.to_string()).collect();
+    let only_old: Vec<String> =
+        baseline.results.iter().filter(|r| !new_seeds.contains(&r.seed)).map(|r| r.seed.to_string()).collect();
+    if !only_new.is_empty() {
+        lines.push(format!("Only in new ({}): {}", only_new.len(), only_new.join(", ")));
+    }
+    if !only_old.is_empty() {
+        lines.push(format!("Only in baseline ({}): {}", only_old.len(), only_old.join(", ")));
+    }
+    lines.join("\n")
+}
+
 /// Process exit code: 1 if any seed failed.
 pub fn exit_code(report: &BenchReport) -> i32 {
     i32::from(!report.summary.failures.is_empty())
@@ -428,5 +579,127 @@ mod tests {
         assert!(text.contains("Median finish     00:50 (3000 ticks)"));
         assert!(text.contains("  validate/E1  1") && text.contains("  worker/panic  1"));
         assert!(run_benchmark(&seeds, 0, config, |s| SeedResult::new(s, "PASS"), None).is_err());
+    }
+
+    #[test]
+    fn parse_seeds_stress50() {
+        let seeds = parse_seeds("stress50").unwrap();
+        assert_eq!(seeds.len(), 50);
+        assert_eq!(seeds[..10], DEFAULT_SEEDS);
+        let distinct: std::collections::BTreeSet<u64> = seeds.iter().copied().collect();
+        assert_eq!(distinct.len(), 50);
+        assert!(seeds.iter().all(|&s| s < 1 << 32));
+        // The 40 extra seeds each fall in their own 1/40th slice of the u32 range.
+        let width = (1u64 << 32) / 40;
+        let slices: Vec<u64> = seeds[10..].iter().map(|s| s / width).collect();
+        assert_eq!(slices, (0..40).collect::<Vec<_>>());
+        assert!(parse_seeds("stress").unwrap_err().contains("stress50"));
+    }
+
+    #[test]
+    fn tick_delta_formats() {
+        assert_eq!(tick_delta(0), "0");
+        assert_eq!(tick_delta(412), "+412 (+6.9s)");
+        assert_eq!(tick_delta(-60), "-60 (-1.0s)");
+    }
+
+    fn report(skip_headless: bool, results: Vec<SeedResult>) -> BenchReport {
+        BenchReport { beam_width: 20, max_ticks: 70000, skip_headless, summary: summarize(&results), results }
+    }
+
+    fn row<'a>(text: &'a str, seed: u64) -> &'a str {
+        let prefix = format!("{seed:>10}  ");
+        text.lines().find(|l| l.starts_with(&prefix)).unwrap_or_else(|| panic!("no row for {seed} in\n{text}"))
+    }
+
+    #[test]
+    fn comparison_real_ticks() {
+        let with_est = |mut r: SeedResult, est: i64| {
+            r.est_ticks = Some(est);
+            r
+        };
+        let baseline = report(
+            false,
+            vec![
+                with_est(result(1, "PASS", "", Some(44000)), 43000),
+                with_est(result(2, "PASS", "", Some(40000)), 39000),
+                result(3, "FAIL:headless", "warnings", None),
+                result(4, "PASS", "", Some(50000)),
+                result(5, "FAIL:optimize", "E", None),
+                result(6, "PASS", "", Some(41000)),
+            ],
+        );
+        let new = report(
+            false,
+            vec![
+                with_est(result(1, "PASS", "", Some(43400)), 42500),
+                with_est(result(2, "PASS", "", Some(40120)), 39000),
+                result(3, "PASS", "", Some(42000)),
+                result(4, "FAIL:headless", "warnings", Some(51000)),
+                result(5, "FAIL:validate", "E2", None),
+                result(7, "PASS", "", Some(30000)),
+            ],
+        );
+        let text = format_comparison(&new, &baseline);
+        assert!(text.starts_with("\nComparison against baseline\n"));
+        assert!(text.contains("Verified passes   4/6 -> 4/6\n"), "{text}");
+        assert!(!text.contains("Validated only") && !text.contains("estimate"));
+        // Baseline passes 40000,41000,44000,50000; new passes 30000,40120,42000,43400.
+        assert!(text.contains("Median finish     11:48 (42500 ticks) -> 11:24 (41060 ticks)  -1440 (-24.0s)"), "{text}");
+        assert!(text.contains("Min finish        11:06 (40000 ticks) -> 08:20 (30000 ticks)  -10000 (-166.7s)"));
+        assert!(text.contains("Max finish        13:53 (50000 ticks) -> 12:03 (43400 ticks)  -6600 (-110.0s)"));
+        assert!(text.contains("Under 12m         2 -> 3  (+1)\n"));
+        let r1 = row(&text, 1);
+        assert!(r1.contains(" PASS ") && r1.contains("-500 (-8.3s)") && r1.contains("-600 (-10.0s)") && r1.ends_with("  faster"));
+        let r2 = row(&text, 2);
+        assert!(r2.contains("  0  ") && r2.contains("+120 (+2.0s)") && r2.ends_with("  slower"));
+        assert!(row(&text, 3).contains("FAIL:headless -> PASS") && row(&text, 3).ends_with("  FIXED"));
+        assert!(row(&text, 4).contains("PASS -> FAIL:headless") && row(&text, 4).ends_with("!!REGRESSED"));
+        assert!(row(&text, 4).contains("+1000 (+16.7s)"));
+        let r5 = row(&text, 5);
+        assert!(r5.contains("FAIL:optimize -> FAIL:validate") && !r5.contains("REGRESSED") && r5.ends_with('-'));
+        assert!(text.contains("Shared seeds 5: 1 regressed, 1 fixed, 1 slower, 1 faster (real ticks)"));
+        assert!(text.contains("Only in new (1): 7"));
+        assert!(text.contains("Only in baseline (1): 6"));
+        assert!(!text.lines().any(|l| l.starts_with("         6  ") || l.starts_with("         7  ")));
+    }
+
+    #[test]
+    fn comparison_skip_headless_uses_est_ticks() {
+        let validated = |seed, est| {
+            let mut r = result(seed, "VALIDATED", "", None);
+            r.est_ticks = Some(est);
+            r
+        };
+        let baseline = report(true, vec![validated(1, 45000), validated(2, 46000), result(3, "FAIL:validate", "E", None)]);
+        let mut failed = result(2, "FAIL:validate", "E", None);
+        failed.est_ticks = Some(1);
+        let new = report(true, vec![validated(1, 45300), failed, validated(3, 44000)]);
+        let text = format_comparison(&new, &baseline);
+        assert!(text.contains("Validated only    2/3 -> 2/3"), "{text}");
+        assert!(text.contains("Median finish     - -> -"));
+        // Estimate stats ignore failed seeds, including the failed seed's est_ticks.
+        assert!(text.contains("Median estimate   12:38 (45500 ticks) -> 12:24 (44650 ticks)  -850 (-14.2s)"), "{text}");
+        assert!(text.contains("Min estimate      12:30 (45000 ticks) -> 12:13 (44000 ticks)  -1000 (-16.7s)"));
+        assert!(text.contains("Max estimate      12:46 (46000 ticks) -> 12:35 (45300 ticks)  -700 (-11.7s)"));
+        assert!(row(&text, 1).contains("+300 (+5.0s)") && row(&text, 1).ends_with("  slower"));
+        assert!(row(&text, 2).contains("VALIDATED -> FAIL:validate") && row(&text, 2).ends_with("!!REGRESSED"));
+        assert!(row(&text, 3).contains("FAIL:validate -> VALIDATED") && row(&text, 3).ends_with("  FIXED"));
+        assert!(text.contains("Shared seeds 3: 1 regressed, 1 fixed, 1 slower, 0 faster (est ticks)"));
+        assert!(!text.contains("Only in"));
+    }
+
+    #[test]
+    fn comparison_disjoint_seed_sets() {
+        let baseline = report(false, vec![result(1, "PASS", "", Some(40000)), result(2, "PASS", "", Some(41000))]);
+        let new = report(false, vec![result(3, "PASS", "", Some(42000))]);
+        let text = format_comparison(&new, &baseline);
+        assert!(text.contains("Verified passes   2/2 -> 1/1  (-1)"), "{text}");
+        assert!(text.contains("Under 12m         2 -> 1  (-1)"));
+        assert!(!text.contains("Shared seeds") && !text.contains("verdict"));
+        assert!(text.contains("Only in new (1): 3"));
+        assert!(text.contains("Only in baseline (2): 1, 2"));
+        let empty = format_comparison(&report(false, vec![]), &report(false, vec![]));
+        assert!(empty.contains("Median finish     - -> -") && !empty.contains("Only in"));
     }
 }
