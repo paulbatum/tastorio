@@ -1799,7 +1799,7 @@ local function set_quick_bar(event)
 		if set then
 			for key,val in pairs(set) do
 				local item = string.sub(val, 7, -2)-- removes "[item=" and "]"
-				if item ~= "" then player.set_quick_bar_slot(item, i, key) end
+				if item ~= "" then player.set_quick_bar_slot(i, key, item) end
 			end
 		end
 	end
