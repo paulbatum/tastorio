@@ -302,7 +302,7 @@ impl Ord for HeapEntry {
 }
 
 #[inline]
-fn point_clear(point: Point, blocked: impl Fn(Tile) -> bool) -> bool {
+pub(crate) fn point_clear(point: Point, blocked: impl Fn(Tile) -> bool) -> bool {
     for dx in [-CHARACTER_HALF, CHARACTER_HALF] {
         for dy in [-CHARACTER_HALF, CHARACTER_HALF] {
             if blocked(Tile::new((point.x + dx).floor() as i32, (point.y + dy).floor() as i32)) {
