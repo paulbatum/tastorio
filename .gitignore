@@ -4,3 +4,4 @@ resources/
 __pycache__/
 *.py[cod]
 runs/
+/target/
