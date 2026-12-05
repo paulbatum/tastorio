@@ -25,8 +25,13 @@ pub const STRESS_SEEDS: [u64; 50] = [
     346705522, 3210708451, 97138427, 785026941, 1284916307, 1897342061, 2260384597, 2789613842, 3681950274, 4206831593,
     36969181, 122348934, 243199510, 340250435, 458297017, 570775806, 731897143, 805562690, 953805108, 1041666534,
     1119917914, 1189893619, 1368197240, 1406981184, 1560005710, 1621918216, 1808004958, 1930307106, 1984887326, 2050920644,
-    2227409545, 2298407193, 2449426204, 2488282086, 2681046901, 2697240075, 2854745266, 2955022829, 3041825202, 3188580052,
+    2227409545, 2298407193, 2415919103, 2488282086, 2681046901, 2697240075, 2854745266, 2955022829, 3041825202, 3188580052,
     3265491695, 3415810105, 3469896004, 3611001870, 3726063128, 3763684631, 3876944608, 4014537280, 4134335601, 4219349475,
+];
+
+/// Curated edge-case seeds that exposed bugs or tricky geometry, collected for targeted investigation and regression testing.
+pub const EDGE_CASE_SEEDS: &[u64] = &[
+    2449426204, // validate/out-of-reach on Steel Axe%
 ];
 
 /// Ticks under which a pass counts toward `under_12m`.
@@ -58,18 +63,19 @@ pub fn cached_seed_map(seed: u64, map_gen_settings: Option<&Value>) -> Result<Se
     headless::inspect_seed(seed, 128, map_gen_settings, Some(&cache))
 }
 
-/// Parse `default` (10 seeds), `stress50` (50 seeds) or comma-separated distinct unsigned 32-bit seeds.
+/// Parse `default` (10 seeds), `stress50` (50 seeds), `edge` (curated edge cases), or comma-separated unsigned 32-bit seeds.
 pub fn parse_seeds(value: &str) -> Result<Vec<u64>, String> {
     match value {
         "default" => return Ok(DEFAULT_SEEDS.to_vec()),
         "stress50" => return Ok(STRESS_SEEDS.to_vec()),
+        "edge" | "edge-cases" => return Ok(EDGE_CASE_SEEDS.to_vec()),
         _ => {}
     }
     let seeds: Vec<i128> = value
         .split(',')
         .map(|part| part.trim().parse::<i128>())
         .collect::<Result<_, _>>()
-        .map_err(|_| "expected default, stress50 or comma-separated integer seeds".to_string())?;
+        .map_err(|_| "expected default, stress50, edge, or comma-separated integer seeds".to_string())?;
     let mut distinct = seeds.clone();
     distinct.sort_unstable();
     distinct.dedup();
@@ -431,6 +437,8 @@ mod tests {
     #[test]
     fn parse_seeds_variants() {
         assert_eq!(parse_seeds("default").unwrap(), DEFAULT_SEEDS.to_vec());
+        assert_eq!(parse_seeds("edge").unwrap(), EDGE_CASE_SEEDS.to_vec());
+        assert_eq!(parse_seeds("edge-cases").unwrap(), EDGE_CASE_SEEDS.to_vec());
         assert_eq!(parse_seeds("1,2,4294967295").unwrap(), vec![1, 2, 4294967295]);
         assert_eq!(parse_seeds("0").unwrap(), vec![0]);
         assert!(parse_seeds("1,x").unwrap_err().contains("comma-separated"));

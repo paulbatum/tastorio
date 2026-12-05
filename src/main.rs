@@ -47,7 +47,7 @@ enum Command {
     },
     /// Benchmark the Steel Axe% solver on the seed corpus.
     Bench {
-        /// `default` (10 seeds), `stress50` (50 seeds), or comma-separated seeds.
+        /// `default` (10 seeds), `stress50` (50 seeds), `edge` (curated edge cases), or comma-separated seeds.
         #[arg(long, default_value = "default")]
         seeds: String,
         #[arg(long, default_value_t = 4)]
