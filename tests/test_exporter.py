@@ -2,13 +2,15 @@ import json
 import math
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
-from tastorio.exporter import Raw, emit_steps_lua, export_mod, install_mod, lua, parse_trace, run_plan_headless
+from tastorio.exporter import Raw, emit_steps_lua, export_mod, install_mod, lua, parse_trace, run_plan_headless, zip_mod
 from tastorio.prototypes import Prototypes, default_dump_path
 from tastorio.steps import Plan, Step
 from tastorio.validator import validate_plan
 from tests.test_headless import factorio_available
+from tools import common, headless
 from tools.headless import inspect_seed
 
 
@@ -17,8 +19,8 @@ def setUpModule():
         raise unittest.SkipTest("prototype dump missing; run the resources dump first")
 
 
-def lines(plan: Plan, prototypes: Prototypes) -> list[str]:
-    return [line for line in emit_steps_lua(plan, prototypes).splitlines() if line.startswith("step[") and not line.endswith('{"break"}')]
+def lines(plan: Plan, prototypes: Prototypes, runner: str = "tastorio") -> list[str]:
+    return [line for line in emit_steps_lua(plan, prototypes, runner).splitlines() if line.startswith("step[") and not line.endswith('{"break"}')]
 
 
 class LuaValueTest(unittest.TestCase):
@@ -135,11 +137,38 @@ class EmitStepsTest(unittest.TestCase):
         ])
 
 
+class FtgStepsTest(unittest.TestCase):
+    def test_mine_durations_are_ticks(self):
+        p = Prototypes.load()
+        emitted = lines(Plan("test", 1, [
+            Step("mine", x=-4.375, y=42.3125, amount=1),  # a tree: FTG "All"
+            Step("mine", x=-4.375, y=42.3125),
+            Step("mine", x=1.5, y=2.5),  # one ore on a tile centre: 1 / 0.5 mining speed * 60
+            Step("mine", x=1.5, y=2.5, amount=4),
+            Step("mine", x=1.5, y=2.5, ticks=90, amount=4),
+            Step("build", x=3, y=3, item="wooden-chest"),
+            Step("mine", x=3, y=3),
+        ]), p, runner="ftg")
+        self.assertEqual(emitted, [
+            'step[1] = {1, "mine", {-4.375, 42.3125}, 1000}',
+            'step[2] = {2, "mine", {-4.375, 42.3125}, 1000}',
+            'step[3] = {3, "mine", {1.5, 2.5}, 120}',
+            'step[4] = {4, "mine", {1.5, 2.5}, 480}',
+            'step[5] = {5, "mine", {1.5, 2.5}, 90}',
+            'step[6] = {6, "build", {3, 3}, "wooden-chest", defines.direction.north}',
+            'step[7] = {7, "mine", {3, 3}, 1000}',
+        ])
+        demo = emit_steps_lua(Plan.load(common.ROOT / "plans/demo-hello.json"), p)
+        self.assertIn('step[2] = {2, "mine", {-4.375, 42.3125}, 1000, comment = "Chop tree for wood"}', demo)
+        self.assertNotIn("math.huge", demo)
+        self.assertNotIn("amount =", demo)
+
+
 class ModFilesTest(unittest.TestCase):
     def test_export_mod_writes_a_runner_mod(self):
         plan = Plan("research automation", 7, [Step("walk", x=1, y=1)])
         with tempfile.TemporaryDirectory() as directory:
-            mod = export_mod(plan, Path(directory), Prototypes.load(), mod_name="my-run", stall_ticks=120)
+            mod = export_mod(plan, Path(directory), Prototypes.load(), mod_name="my-run", stall_ticks=120, runner="tastorio")
             self.assertEqual(mod, Path(directory) / "my-run")
             self.assertEqual(sorted(p.name for p in mod.iterdir()), ["control.lua", "info.json", "steps.lua", "variables.lua"])
             info = json.loads((mod / "info.json").read_text())
@@ -148,6 +177,31 @@ class ModFilesTest(unittest.TestCase):
             for line in ('GOAL = "research automation"', 'GOAL_TECH = "automation"', "STALL_TICKS = 120", "CREATE_CRASH_SITE = true"):
                 self.assertIn(line, variables)
             self.assertIn('step[1] = {1, "walk", {1, 1}}', (mod / "steps.lua").read_text())
+
+    def test_ftg_mod_files_and_variables(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mod = export_mod(Plan("demo-hello", 1, [Step("walk", x=1, y=1)]), Path(directory), Prototypes.load(), mod_name="my-run")
+            self.assertEqual(sorted(p.relative_to(mod).as_posix() for p in mod.rglob("*") if p.is_file()),
+                             ["control.lua", "goals.lua", "info.json", "locale/en/locale.cfg", "settings.lua", "steps.lua", "variables.lua"])
+            self.assertEqual((mod / "control.lua").read_bytes(), (common.ROOT / "mods/ftg-runner/control.lua").read_bytes())
+            variables = (mod / "variables.lua").read_text()
+            for line in ('GOAL = "Any%"', "LOGLEVEL = 0", "PRINT_SAVEGAME = true", "PRINT_TECH = true", "PRINT_COMMENT = true",
+                         "local tas_generator = {", '\tname = "Tastorio",', '\tversion = "0.1.0",', '\t\tname = "my-run",',
+                         "\t\ttimestamp = ", "return tas_generator"):
+                self.assertIn(line, variables)
+            export_mod(Plan("steel axe", 1, []), Path(directory), Prototypes.load(), mod_name="my-run")
+            self.assertIn('GOAL = "Steel Axe"', (mod / "variables.lua").read_text())
+
+    def test_zip_mod_layout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mod = export_mod(Plan("g", 1, []), Path(directory), Prototypes.load(), mod_name="my-run")
+            archive = zip_mod(mod)
+            self.assertEqual(archive, Path(directory) / "my-run_0.1.0.zip")
+            names = zipfile.ZipFile(archive).namelist()
+            self.assertIn("my-run_0.1.0/info.json", names)
+            self.assertIn("my-run_0.1.0/locale/en/locale.cfg", names)
+            self.assertTrue(all(name.startswith("my-run_0.1.0/") for name in names))
+            self.assertEqual(zip_mod(mod, Path(directory) / "x.zip"), Path(directory) / "x.zip")
 
     def test_install_mod_enables_it_and_keeps_other_entries(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -215,3 +269,21 @@ class HeadlessRunTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(factorio_available(), "locked headless Factorio is not synced")
+class FtgLoadTest(unittest.TestCase):
+    def test_factorio_loads_the_ftg_mod(self):
+        plan = Plan.load(common.ROOT / "plans/demo-hello.json")
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            mod = export_mod(plan, work / "src", Prototypes.load())
+            # Creating the map runs settings.lua, then control.lua (with goals, variables, steps) and on_init.
+            save = headless.create_save(work, "ftg", seed=plan.seed, mods=[mod])
+            loaded = headless.run_benchmark(work, save, 0, mods=[mod])
+            self.assertEqual(loaded.returncode, 0, loaded.stdout[-2000:])
+            self.assertNotIn("Error", loaded.stdout)
+            # FTG drives game.players[1], which --benchmark does not have, so its first tick fails there.
+            ticked = headless.run_benchmark(work, save, 5, mods=[mod])
+            self.assertNotEqual(ticked.returncode, 0)
+            self.assertIn("attempt to index field 'player' (a nil value)", ticked.stdout)

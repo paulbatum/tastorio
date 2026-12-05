@@ -1,9 +1,12 @@
-"""Compile plans to FTG-format steps.lua, package them with the tastorio runner mod, and run them headless.
+"""Compile plans to FTG-format steps.lua, package them as a runner mod, and run them headless.
 
 `emit_steps_lua` writes `step[n] = {n, "<action>", <positional args>, <modifiers>}` lines ending in `{"break"}`,
-the layout the FTG generator emits. `mine` steps put their tick limit in position 4 (`math.huge` when unbounded)
-and their operation count in `amount = n`; the runner stops mining at whichever comes first, or when the
-entity is gone. See mods/tastorio-runner/control.lua for how each step executes.
+the layout the FTG generator emits. Two runners execute them:
+
+- `ftg` (mods/ftg-runner/, vendored FTG runtime): needs a player, so it is for single player and sharing. `mine`
+  position 4 is a tick count; FTG also advances when the mined entity is destroyed, so 1000 means "All".
+- `tastorio` (mods/tastorio-runner/): also runs headless and writes a trace. `mine` position 4 is a tick limit
+  (`math.huge` when unbounded) and `amount = n` counts operations.
 """
 from __future__ import annotations
 
@@ -12,6 +15,8 @@ import json
 import math
 import shutil
 import tempfile
+import time
+import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -21,7 +26,10 @@ from tastorio.validator import at, contains, rotate
 from tools import common, headless
 from tools.common import fail
 
-RUNNER = common.ROOT / "mods" / "tastorio-runner"
+RUNNERS = {"ftg": common.ROOT / "mods" / "ftg-runner", "tastorio": common.ROOT / "mods" / "tastorio-runner"}
+FTG_FILES = ("control.lua", "goals.lua", "settings.lua", "locale/en/locale.cfg")
+FTG_GOALS = ("Any%", "Steel Axe", "Getting On Track Like A Pro", "Supply challenge")
+FTG_MINE_ALL = 1000
 WSL_MODS_GLOB = "/mnt/c/Users/*/AppData/Roaming/Factorio/mods"
 ACTIONS = {"cancel_craft": "cancel crafting", "never_idle": "never idle", "keep_walking": "keep walking",
            "keep_on_path": "keep on path", "keep_crafting": "keep crafting"}
@@ -57,8 +65,9 @@ def lua(value) -> str:
 
 
 class _Emitter:
-    def __init__(self, prototypes: Prototypes):
+    def __init__(self, prototypes: Prototypes, runner: str):
         self.p = prototypes
+        self.runner = runner
         self.placed: dict[tuple[float, float], tuple[str, str | None]] = {}  # position -> (entity, direction)
 
     def entity_at(self, position) -> str | None:
@@ -84,7 +93,9 @@ class _Emitter:
             case "walk" | "launch":
                 return [pos], {}
             case "mine":
-                self.placed.pop(pos, None)
+                building = self.placed.pop(pos, None)
+                if self.runner == "ftg":
+                    return [pos, step.ticks if step.ticks is not None else self.ftg_mine_ticks(step, building)], {}
                 if step.ticks is not None and step.amount is None:
                     return [pos, step.ticks], {}
                 return [pos, math.inf if step.ticks is None else step.ticks], {"amount": step.amount or 1}
@@ -135,6 +146,15 @@ class _Emitter:
                 return [step.speed or 1], {}
         return [], {}
 
+    def ftg_mine_ticks(self, step: Step, building) -> int:
+        """Ticks to hand-mine `amount` ore, or FTG's "All" for buildings, trees and rocks (FTG advances when they
+        are destroyed). A single operation counts as ore only when it targets a tile centre."""
+        amount = step.amount or 1
+        on_tile_centre = step.x % 1 == 0.5 and step.y % 1 == 0.5
+        if building or (amount == 1 and not on_tile_centre):
+            return FTG_MINE_ALL
+        return math.ceil(amount * self.p.entities["iron-ore"].minable_time * 60 / self.p.character.mining_speed)
+
     def line(self, n: int, step: Step) -> str:
         positional, named = self.args(step)
         if step.comment:
@@ -145,9 +165,9 @@ class _Emitter:
         return f"step[{n}] = {{{', '.join(parts)}}}"
 
 
-def emit_steps_lua(plan: Plan, prototypes: Prototypes) -> str:
+def emit_steps_lua(plan: Plan, prototypes: Prototypes, runner: str = "ftg") -> str:
     """The FTG-format steps.lua for `plan`. Inventories are resolved from the entities earlier steps built."""
-    emitter = _Emitter(prototypes)
+    emitter = _Emitter(prototypes, runner)
     lines = ["local step = {}", ""]
     lines += [emitter.line(n, step) for n, step in enumerate(plan.steps, 1)]
     lines += [f'step[{len(plan.steps) + 1}] = {{"break"}}', "", "return step", ""]
@@ -160,22 +180,63 @@ def goal_tech(plan: Plan, prototypes: Prototypes) -> str | None:
     return name if name in prototypes.technologies else None
 
 
+def ftg_goal(plan: Plan) -> str:
+    """The FTG goal matching the plan's goal; FTG's goals.lua errors on any other, so the rest run as Any%."""
+    return next((g for g in FTG_GOALS if g.lower() == plan.goal.strip().lower()), "Any%")
+
+
+def ftg_variables_lua(plan: Plan, tas_name: str, version: str) -> str:
+    """variables.lua as FTG's GenerateScript::AddVariableFile writes it."""
+    settings = {"GOAL": ftg_goal(plan), "LOGLEVEL": 0, "PRINT_SAVEGAME": True, "PRINT_TECH": True, "PRINT_COMMENT": True}
+    return "".join([
+        "--[[ GENERATED FILE - do not modify this file as it is controlled from the FTG GUI ]]\n\n",
+        *(f"{key} = {lua(value)}\n" for key, value in settings.items()),
+        "\nlocal tas_generator = {\n",
+        '\tname = "Tastorio",\n',
+        f"\tversion = {lua(version)},\n",
+        "\ttas = {\n",
+        f"\t\tname = {lua(tas_name)},\n",
+        f"\t\ttimestamp = {lua(time.strftime('%Y-%m-%d %H:%M:%S'))},\n",
+        "\t},\n}\n\nreturn tas_generator\n",
+    ])
+
+
 def export_mod(plan: Plan, out_dir, prototypes: Prototypes, mod_name: str = "tastorio-run",
-               stall_ticks: int = 600, crash_site: bool = True) -> Path:
-    """Write the runner mod with `plan` as its steps to `out_dir/mod_name` and return that directory."""
+               stall_ticks: int = 600, crash_site: bool = True, runner: str = "ftg") -> Path:
+    """Write `runner`'s mod ("ftg" or "tastorio") with `plan` as its steps to `out_dir/mod_name` and return it."""
+    if runner not in RUNNERS:
+        raise ValueError(f"unknown runner {runner!r}; expected one of {sorted(RUNNERS)}")
     mod = Path(out_dir) / mod_name
     shutil.rmtree(mod, ignore_errors=True)
     mod.mkdir(parents=True)
-    shutil.copy(RUNNER / "control.lua", mod / "control.lua")
-    info = json.loads((RUNNER / "info.json").read_text(encoding="utf-8"))
+    info = json.loads((RUNNERS["tastorio"] / "info.json").read_text(encoding="utf-8"))
     info.update(name=mod_name, title=f"Tastorio run: {plan.goal}", description=f"TAS for: {plan.goal}")
     (mod / "info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
-    variables = {"GOAL": plan.goal, "GOAL_TECH": goal_tech(plan, prototypes), "STALL_TICKS": int(stall_ticks),
-                 "CREATE_CRASH_SITE": crash_site}
-    body = "".join(f"  {key} = {lua(value)},\n" for key, value in variables.items())
-    (mod / "variables.lua").write_text(f"return {{\n{body}}}\n", encoding="utf-8")
-    (mod / "steps.lua").write_text(emit_steps_lua(plan, prototypes), encoding="utf-8")
+    if runner == "ftg":
+        for name in FTG_FILES:
+            (mod / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(RUNNERS["ftg"] / name, mod / name)
+        variables = ftg_variables_lua(plan, mod_name, info["version"])
+    else:
+        shutil.copy(RUNNERS["tastorio"] / "control.lua", mod / "control.lua")
+        settings = {"GOAL": plan.goal, "GOAL_TECH": goal_tech(plan, prototypes), "STALL_TICKS": int(stall_ticks),
+                    "CREATE_CRASH_SITE": crash_site}
+        variables = "return {\n" + "".join(f"  {key} = {lua(value)},\n" for key, value in settings.items()) + "}\n"
+    (mod / "variables.lua").write_text(variables, encoding="utf-8")
+    (mod / "steps.lua").write_text(emit_steps_lua(plan, prototypes, runner), encoding="utf-8")
     return mod
+
+
+def zip_mod(mod_dir, out_zip=None) -> Path:
+    """Pack `mod_dir` as `<name>_<version>.zip` (beside it by default) with a `<name>_<version>/` top-level folder."""
+    mod_dir = Path(mod_dir)
+    info = json.loads((mod_dir / "info.json").read_text(encoding="utf-8"))
+    stem = f"{info['name']}_{info['version']}"
+    out_zip = Path(out_zip) if out_zip else mod_dir.parent / f"{stem}.zip"
+    with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(p for p in mod_dir.rglob("*") if p.is_file()):
+            archive.write(path, f"{stem}/{path.relative_to(mod_dir).as_posix()}")
+    return out_zip
 
 
 def default_mods_dir() -> Path:
@@ -242,7 +303,7 @@ def run_plan_headless(plan: Plan, ticks: int, prototypes: Prototypes, work_dir=N
     """Run `plan` on a fresh map of its seed for `ticks` ticks in headless Factorio and parse the runner's trace."""
     with tempfile.TemporaryDirectory(prefix="tastorio-run-") as temporary:
         work = Path(work_dir) if work_dir else Path(temporary)
-        mod = export_mod(plan, work / "mod-src", prototypes, stall_ticks=stall_ticks)
+        mod = export_mod(plan, work / "mod-src", prototypes, stall_ticks=stall_ticks, runner="tastorio")
         save = headless.create_save(work, "plan", seed=plan.seed, map_gen_settings=plan.map_gen_settings)
         result = headless.run_benchmark(work, save, ticks, mods=[mod])
         trace = result.script_output_dir / "trace.jsonl"
@@ -260,6 +321,9 @@ def main(argv: list[str] | None = None) -> int:
     export.add_argument("plan", type=Path)
     export.add_argument("--out", type=Path, required=True, help="directory to write the mod folder into")
     export.add_argument("--name", default="tastorio-run", help="mod name")
+    export.add_argument("--runner", choices=sorted(RUNNERS), default="ftg",
+                        help="ftg: the FTG runtime, for playing in the GUI and sharing; tastorio: the headless-capable runner")
+    export.add_argument("--zip", action="store_true", help="also pack the mod as <name>_<version>.zip beside it")
     export.add_argument("--install", nargs="?", const="", metavar="MODS_DIR",
                         help="also install and enable the mod (default: the Windows Factorio mods directory)")
     run = commands.add_parser("run", help="run the plan in headless Factorio and print a summary")
@@ -271,8 +335,10 @@ def main(argv: list[str] | None = None) -> int:
     def command():
         plan, prototypes = Plan.load(args.plan), Prototypes.load()
         if args.command == "export":
-            mod = export_mod(plan, args.out, prototypes, args.name)
+            mod = export_mod(plan, args.out, prototypes, args.name, runner=args.runner)
             print(mod)
+            if args.zip:
+                print(zip_mod(mod))
             if args.install is not None:
                 print(install_mod(mod, args.install or None))
         else:
