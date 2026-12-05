@@ -1,0 +1,14 @@
+{
+  "factorio_version": "2.1.25",
+  "schema": 1,
+  "sources": {
+    "api": {
+      "sha256": "ee2dc3e9d6d3ae9670b5227e5369f2a608e62ecaf64bacd6aa6308367bfcf484",
+      "url": "https://lua-api.factorio.com/2.1.25/static/archive.zip"
+    },
+    "headless": {
+      "sha256": "78da2f5aa99e9e0af7586d6bf82c04aae91165d53036720dabb26e855688f3ae",
+      "url": "https://www.factorio.com/get-download/2.1.25/headless/linux64"
+    }
+  }
+}

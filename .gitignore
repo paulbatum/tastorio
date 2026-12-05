@@ -1,0 +1,6 @@
+.cache/
+resources/
+.venv/
+__pycache__/
+*.py[cod]
+runs/
