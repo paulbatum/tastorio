@@ -1,4 +1,5 @@
 -- Dumps the starting area of nauvis to script-output/seed-map.json on the first tick.
+local crash_site = require("crash-site")
 local config = require("config")
 
 local function positions(entities)
@@ -32,6 +33,28 @@ local function dump()
     water_tiles[#water_tiles + 1] = {name = tile.name, x = tile.position.x, y = tile.position.y}
   end
 
+  local trees = positions(surface.find_entities_filtered{area = area, type = "tree"})
+  local cliffs = positions(surface.find_entities_filtered{area = area, type = "cliff"})
+
+  -- Recreate the freeplay crash site (same call as tastorio-runner and ftg-runner) to record wreck positions & loot.
+  local force = game.forces.player
+  surface.create_entity{name = "character", force = force,
+    position = surface.find_non_colliding_position("character", spawn, 10, 0.5)}
+  crash_site.create_crash_site(surface, {-5, -6}, {["firearm-magazine"] = 8}, {["iron-plate"] = 8})
+  local crash_site_containers = {}
+  for _, entity in pairs(surface.find_entities_filtered{area = {{-60, -60}, {60, 60}}, type = "container"}) do
+    local inv = entity.get_inventory(defines.inventory.chest)
+    local items = {}
+    if inv then
+      for _, item in pairs(inv.get_contents()) do
+        items[item.name] = (items[item.name] or 0) + item.count
+      end
+    end
+    crash_site_containers[#crash_site_containers + 1] = {
+      name = entity.name, x = entity.position.x, y = entity.position.y, items = items,
+    }
+  end
+
   helpers.write_file("seed-map.json", helpers.table_to_json{
     seed = surface.map_gen_settings.seed,
     map_exchange_string = game.get_map_exchange_string(),
@@ -39,9 +62,10 @@ local function dump()
     spawn = {x = spawn.x, y = spawn.y},
     resources = resources,
     rocks = rocks,
-    trees = positions(surface.find_entities_filtered{area = area, type = "tree"}),
-    cliffs = positions(surface.find_entities_filtered{area = area, type = "cliff"}),
+    trees = trees,
+    cliffs = cliffs,
     water_tiles = water_tiles,
+    crash_site = crash_site_containers,
   }, false)
 end
 

@@ -17,11 +17,11 @@ from tastorio.validator import CLIFF_BOX, at
 Point = tuple[float, float]
 Tile = tuple[int, int]
 
-# Freeplay and the runner create the crash site at (-5, -6); its debris flies out along DEBRIS_ANGLE (radians, y
-# pointing south) 8 to 48 tiles from the ship (core/lualib/crash-site.lua). Nothing is built in the radius or corridor.
+# Freeplay and the runner create the crash site at (-5, -6); its debris flies out along entry_angle = 0.70
+# (Factorio orientation -> (0.70 - 0.25) * 2*pi radians, WSW) 8 to 50 tiles from the ship (core/lualib/crash-site.lua).
 CRASH_SITE = (-5.0, -6.0)
 CRASH_SITE_RADIUS = 10.0
-DEBRIS_ANGLE, DEBRIS_RANGE = 0.70, (8.0, 50.0)
+DEBRIS_ANGLE, DEBRIS_RANGE = (0.70 - 0.25) * 2 * math.pi, (8.0, 50.0)
 SLOTS_PER_RESOURCE = 16
 CHARACTER_HALF = 0.25  # half-width of the box a standing or walking character needs clear
 # direction -> offset from drill to the furnace that receives its output
@@ -44,6 +44,13 @@ class DrillSlot:
     distance: float
 
 
+@dataclass(frozen=True)
+class Wreck:
+    name: str
+    position: Point
+    items: dict[str, int]
+
+
 @dataclass
 class Sites:
     seed: int | None
@@ -56,6 +63,7 @@ class Sites:
     stone_slots: list[DrillFurnaceSlot]
     coal_slots: list[DrillSlot]
     nearest_water: Point | None  # centre of the water tile closest to spawn
+    wrecks: list[Wreck] = field(default_factory=list)
     blocked: frozenset[Tile] = field(default=frozenset(), repr=False)  # no building here
     walk_blocked: frozenset[Tile] = field(default=frozenset(), repr=False)  # the character cannot stand here
 
@@ -187,8 +195,17 @@ def _slots(name: str, resources: dict[Tile, str], tiles: list[Tile], blocked: se
 def extract_sites(seed_map: dict, prototypes: Prototypes) -> Sites:
     spawn = (float(seed_map["spawn"]["x"]), float(seed_map["spawn"]["y"]))
     terrain = _terrain(seed_map, prototypes)
-    zone, wrecks = _crash_site_tiles(prototypes)
-    blocked = terrain | zone
+    zone, crash_walk = _crash_site_tiles(prototypes)
+    wrecks: list[Wreck] = []
+    if seed_map.get("crash_site"):
+        crash_walk = set()
+        for row in seed_map["crash_site"]:
+            items = row.get("items")
+            wrecks.append(Wreck(row["name"], (float(row["x"]), float(row["y"])), dict(items) if isinstance(items, dict) else {}))
+            if entity := prototypes.entities.get(row["name"]):
+                crash_walk.update(box_tiles(at(entity.collision_box, (row["x"], row["y"]))))
+        wrecks.sort(key=lambda w: math.dist(w.position, spawn))
+    blocked = terrain | zone | crash_walk
     resources = {(math.floor(r["x"]), math.floor(r["y"])): r["name"] for r in seed_map.get("resources", [])}
     by_name: dict[str, list[Tile]] = {}
     for tile, name in resources.items():
@@ -211,6 +228,7 @@ def extract_sites(seed_map: dict, prototypes: Prototypes) -> Sites:
         stone_slots=slots("stone"),
         coal_slots=slots("coal", with_furnace=False),
         nearest_water=min(water, key=lambda p: math.dist(p, spawn), default=None),
+        wrecks=wrecks,
         blocked=frozenset(blocked),
-        walk_blocked=frozenset(terrain | wrecks),
+        walk_blocked=frozenset(terrain | crash_walk),
     )

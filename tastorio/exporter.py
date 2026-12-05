@@ -153,7 +153,8 @@ class _Emitter:
         on_tile_centre = step.x % 1 == 0.5 and step.y % 1 == 0.5
         if building or (amount == 1 and not on_tile_centre):
             return FTG_MINE_ALL
-        return math.ceil(amount * self.p.entities["iron-ore"].minable_time * 60 / self.p.character.mining_speed)
+        # +2 ticks: 1 tick for mining_state setup + 1 tick for float completion in Factorio 2.1.
+        return math.ceil(amount * self.p.entities["iron-ore"].minable_time * 60 / self.p.character.mining_speed) + 2
 
     def line(self, n: int, step: Step) -> str:
         positional, named = self.args(step)

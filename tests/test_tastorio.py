@@ -132,14 +132,14 @@ class ValidatorTest(unittest.TestCase):
     def test_valid_sequence(self):
         seed_map = {
             "spawn": {"x": 0, "y": 0},
-            "trees": [{"name": "tree-01", "x": 3.5, "y": 0.5}],
-            "rocks": [{"name": "huge-rock", "x": 0, "y": -4}],
+            "trees": [{"name": "tree-01", "x": 2.0, "y": 0.5}],
+            "rocks": [{"name": "huge-rock", "x": 0, "y": -3}],
             "cliffs": [], "water_tiles": [{"name": "water", "x": 20, "y": 20}],
             "resources": [{"name": "iron-ore", "x": x + 0.5, "y": y + 0.5, "amount": 500} for x in range(4, 8) for y in range(2, 8)],
         }
         diagnostics = self.validate(
-            Step("mine", x=3.5, y=0.5),  # tree -> wood
-            Step("mine", x=0, y=-4),  # rock -> stone and coal
+            Step("mine", x=2.0, y=0.5),  # tree -> wood
+            Step("mine", x=0, y=-3),  # rock -> stone and coal
             Step("walk", x=4, y=2),
             Step("build", x=5, y=5, item="burner-mining-drill", direction="south"),
             Step("put", x=5, y=5, item="wood", amount=2, inventory="fuel"),

@@ -100,6 +100,9 @@ class _Run:
                 position = (row["x"], row["y"])
                 self.obstacles.append(Placed(row["name"], position, at(CLIFF_BOX, position), at(CLIFF_BOX, position),
                                              prototypes.entities[row["name"]]))
+            for row in seed_map.get("crash_site", []):
+                if entity := prototypes.entities.get(row["name"]):
+                    self.placed.append(self._place(entity, (row["x"], row["y"]), None))
             self.water = {(math.floor(t["x"]), math.floor(t["y"])) for t in seed_map.get("water_tiles", [])}
             self.resources = {(math.floor(r["x"]), math.floor(r["y"])): r["name"] for r in seed_map.get("resources", [])}
 
@@ -242,14 +245,18 @@ class _Run:
         found = self.target(step.position)
         if found:
             group, placed = found
-            self.reach(i, step, placed.selection, self.c.reach_distance, placed.name)
+            if group is self.obstacles:
+                self.reach(i, step, placed.collision, self.c.reach_resource_distance, placed.name)
+            else:
+                self.reach(i, step, placed.selection, self.c.reach_distance, placed.name)
             group.remove(placed)
             for item, amount in placed.entity.minable_results:
                 self.gain(item, amount)
             return
         tile = (math.floor(step.x), math.floor(step.y))
         if resource := self.resources.get(tile):
-            self.reach(i, step, ((tile[0], tile[1]), (tile[0] + 1, tile[1] + 1)), self.c.reach_resource_distance, resource)
+            res_box = at(self.p.entities[resource].collision_box, (tile[0] + 0.5, tile[1] + 0.5))
+            self.reach(i, step, res_box, self.c.reach_resource_distance, resource)
             self.mined.add(resource)
             operations = None if step.ticks is not None and step.amount is None else step.amount or 1
             for item, amount in self.p.entities[resource].minable_results:

@@ -152,8 +152,8 @@ class FtgStepsTest(unittest.TestCase):
         self.assertEqual(emitted, [
             'step[1] = {1, "mine", {-4.375, 42.3125}, 1000}',
             'step[2] = {2, "mine", {-4.375, 42.3125}, 1000}',
-            'step[3] = {3, "mine", {1.5, 2.5}, 120}',
-            'step[4] = {4, "mine", {1.5, 2.5}, 480}',
+            'step[3] = {3, "mine", {1.5, 2.5}, 122}',
+            'step[4] = {4, "mine", {1.5, 2.5}, 482}',
             'step[5] = {5, "mine", {1.5, 2.5}, 90}',
             'step[6] = {6, "build", {3, 3}, "wooden-chest", defines.direction.north}',
             'step[7] = {7, "mine", {3, 3}, 1000}',
