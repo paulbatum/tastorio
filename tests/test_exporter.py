@@ -159,7 +159,7 @@ class FtgStepsTest(unittest.TestCase):
             'step[7] = {7, "mine", {3, 3}, 1000}',
         ])
         demo = emit_steps_lua(Plan.load(common.ROOT / "plans/demo-hello.json"), p)
-        self.assertIn('step[2] = {2, "mine", {-4.375, 42.3125}, 1000, comment = "Chop tree for wood"}', demo)
+        self.assertIn('step[2] = {2, "mine", {8.0625, 22.125}, 1000, comment = "Mine huge rock for coal and stone"}', demo)
         self.assertNotIn("math.huge", demo)
         self.assertNotIn("amount =", demo)
 
