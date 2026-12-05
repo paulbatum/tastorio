@@ -1,0 +1,19 @@
+{
+ "goal": "demo-hello",
+ "seed": 12345,
+ "map_gen_settings": null,
+ "steps": [
+  {"kind": "walk", "x": -5.88, "y": 42.31, "comment": "Walk to nearest tree"},
+  {"kind": "mine", "x": -4.375, "y": 42.3125, "amount": 1, "comment": "Chop tree for wood"},
+  {"kind": "walk", "x": 56.0, "y": 7.0, "comment": "Walk to iron patch"},
+  {"kind": "build", "x": 58, "y": 6, "item": "burner-mining-drill", "direction": "south", "comment": "Place drill on iron facing south"},
+  {"kind": "build", "x": 58, "y": 8, "item": "stone-furnace", "direction": "north", "comment": "Place furnace under drill output"},
+  {"kind": "put", "x": 58, "y": 6, "item": "wood", "amount": 2, "inventory": "fuel", "comment": "Fuel drill"},
+  {"kind": "put", "x": 58, "y": 8, "item": "wood", "amount": 2, "inventory": "fuel", "comment": "Fuel furnace"},
+  {"kind": "wait", "ticks": 680, "comment": "Wait for drill + furnace to smelt 2 iron plates"},
+  {"kind": "take", "x": 58, "y": 8, "item": "iron-plate", "amount": 2, "inventory": "output", "comment": "Take smelted iron plates"},
+  {"kind": "craft", "recipe": "iron-gear-wheel", "amount": 1, "comment": "Hand-craft first iron gear"},
+  {"kind": "wait", "ticks": 40, "comment": "Wait for gear craft to finish"},
+  {"kind": "pause", "comment": "Pause so you can inspect the result"}
+ ]
+}
