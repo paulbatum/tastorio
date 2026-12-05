@@ -1,0 +1,9 @@
+{
+  "name": "tastorio-runner",
+  "version": "0.1.0",
+  "title": "Tastorio Runner",
+  "author": "tastorio",
+  "factorio_version": "2.1",
+  "description": "Runs an FTG-format steps.lua with the player in single player, or with a script-created character in headless --benchmark.",
+  "dependencies": ["base"]
+}

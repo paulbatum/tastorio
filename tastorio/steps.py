@@ -20,7 +20,7 @@ MODIFIERS = ("walk_towards", "no_order", "wait_for", "cancel", "all", "split")
 # kind -> fields the kind uses (besides modifiers and comment). `amount` is a count; None means "all"/default.
 FIELDS = {
     "walk": ("x", "y"),
-    "mine": ("x", "y", "amount"),  # amount: number of mining operations
+    "mine": ("x", "y", "amount", "ticks"),  # amount: mining operations (default 1); ticks: mine for this long instead
     "craft": ("recipe", "amount"),
     "cancel_craft": ("recipe", "amount"),
     "build": ("x", "y", "item", "direction"),

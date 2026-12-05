@@ -251,8 +251,9 @@ class _Run:
         if resource := self.resources.get(tile):
             self.reach(i, step, ((tile[0], tile[1]), (tile[0] + 1, tile[1] + 1)), self.c.reach_resource_distance, resource)
             self.mined.add(resource)
+            operations = None if step.ticks is not None and step.amount is None else step.amount or 1
             for item, amount in self.p.entities[resource].minable_results:
-                self.gain(item, amount * (step.amount or 1))
+                self.gain(item, None if operations is None else amount * operations)
             return
         self.reach(i, step, (step.position, step.position), self.c.reach_distance, "target", "warning")
         self.uncertain = True
