@@ -96,7 +96,7 @@ enum Command {
         /// `default` (10 seeds), `showcase` (2 original seeds), `stress50` (50 seeds), `edge` (curated edge cases), or comma-separated seeds.
         #[arg(long, default_value = "default")]
         seeds: String,
-        /// Parallel workers (default: 2 for headless Factorio, 8 for --skip-headless).
+        /// Parallel workers (default: goal's headless default, or 8 for --skip-headless).
         #[arg(long)]
         workers: Option<usize>,
         #[arg(long, default_value_t = 20)]
@@ -357,7 +357,7 @@ fn run() -> Result<ExitCode> {
         Command::SteelAxe(args) => solve_command(args, &steel_axe::SPEC, true),
         Command::Gotlap { args, verbose } => solve_command(args, &gotlap::SPEC, verbose),
         Command::Bench { goal, seeds, workers, beam_width, max_ticks, skip_headless, out, compare, no_archive, force_archive, note } => {
-            let workers = workers.unwrap_or(if skip_headless { 8 } else { 2 });
+            let workers = workers.unwrap_or(if skip_headless { 8 } else { goal.default_headless_workers });
             let max_ticks = max_ticks.unwrap_or(goal.default_max_ticks);
             anyhow::ensure!(workers >= 1 && beam_width >= 1 && max_ticks >= 1, "--workers, --beam-width and --max-ticks must be positive");
             let seeds = bench::parse_seeds(&seeds).map_err(|e| anyhow::anyhow!("--seeds: {e}"))?;

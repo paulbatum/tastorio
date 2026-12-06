@@ -14,6 +14,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::hash::Hash;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use anyhow::{Result, bail};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -383,6 +384,28 @@ impl<'a, D: MicroDomain> Beam<'a, D> {
     }
 }
 
+/// A completion bound shared by concurrent searches of the same goal: each search publishes its completion ticks and
+/// stops expanding labels later than the earliest completion of any search plus `slack`.
+#[derive(Debug)]
+pub struct SharedCutoff {
+    best: AtomicI64,
+    slack: i64,
+}
+
+impl SharedCutoff {
+    pub fn new(slack: i64) -> Self {
+        Self { best: AtomicI64::new(i64::MAX), slack }
+    }
+
+    fn publish(&self, tick: i64) {
+        self.best.fetch_min(tick, Ordering::Relaxed);
+    }
+
+    fn limit(&self) -> i64 {
+        self.best.load(Ordering::Relaxed).saturating_add(self.slack)
+    }
+}
+
 /// Time-bucketed Pareto beam search from `seeds` until the completion window closes.
 ///
 /// Buckets are expanded in chronological order; a child landing in the bucket being expanded is expanded in a later
@@ -394,6 +417,18 @@ pub fn time_beam_search<'a, D: MicroDomain>(
     cfg: &D::Config,
     opts: &TimeBeamOptions,
 ) -> MicroSearchResult<'a, D::State, D::Action> {
+    time_beam_search_shared::<D>(seeds, layout, cfg, opts, None)
+}
+
+/// [`time_beam_search`] that also respects (and feeds) a [`SharedCutoff`] across concurrent searches.
+pub fn time_beam_search_shared<'a, D: MicroDomain>(
+    seeds: Vec<SeedState<'a, D::State, D::Action>>,
+    layout: &'a D::Layout,
+    cfg: &D::Config,
+    opts: &TimeBeamOptions,
+    shared: Option<&SharedCutoff>,
+) -> MicroSearchResult<'a, D::State, D::Action> {
+    let shared_limit = || shared.map_or(i64::MAX, SharedCutoff::limit);
     let mut stats = MicroSearchStats::default();
     let mut arena = HistoryArena::new();
     let mut done = Completions::<D>::new();
@@ -419,6 +454,7 @@ pub fn time_beam_search<'a, D: MicroDomain>(
 
     let mut cutoff = done.cutoff(opts);
     while let Some((bucket, slots)) = beam.buckets.pop_first() {
+        cutoff = cutoff.min(shared_limit());
         if bucket.saturating_mul(beam.bucket_ticks) > cutoff {
             // Every remaining label is past the window.
             stats.pruned_window += beam.slab.iter().filter(|l| l.is_some()).count();
@@ -470,8 +506,11 @@ pub fn time_beam_search<'a, D: MicroDomain>(
                 let key = D::key(&child, &cstate);
                 if D::is_complete(&child, &cstate, layout, cfg) {
                     stats.completed += 1;
+                    if let Some(shared) = shared {
+                        shared.publish(child.tick);
+                    }
                     done.insert(key, child, cstate, cnode);
-                    cutoff = done.cutoff(opts);
+                    cutoff = done.cutoff(opts).min(shared_limit());
                     continue;
                 }
                 let score = child.tick.saturating_add(D::heuristic(&child, &cstate, layout, cfg));
@@ -599,6 +638,15 @@ pub struct BomDemand {
 pub struct BillOfMaterials<'p> {
     recipe_for: FxHashMap<&'p str, &'p Recipe>,
     raw: FxHashSet<String>,
+    /// Every item in one topological order (None if the recipes have a cycle), for [`Self::expand_raw`].
+    compiled: Option<CompiledBom<'p>>,
+}
+
+/// Items with every consumer before its ingredients, and each expanded item's yield and ingredient indices.
+struct CompiledBom<'p> {
+    items: Vec<&'p str>,
+    index: FxHashMap<&'p str, usize>,
+    recipes: Vec<Option<(f64, Vec<(usize, f64)>)>>,
 }
 
 impl<'p> BillOfMaterials<'p> {
@@ -620,13 +668,59 @@ impl<'p> BillOfMaterials<'p> {
                 recipe_for.entry(item.as_str()).or_insert(r);
             }
         }
-        Self { recipe_for, raw: FxHashSet::default() }
+        let mut bom = Self { recipe_for, raw: FxHashSet::default(), compiled: None };
+        bom.compile();
+        bom
     }
 
     /// Treat `item` as a leaf even if it has a hand recipe.
     pub fn treat_as_raw(mut self, item: &str) -> Self {
         self.raw.insert(item.to_owned());
+        self.compile();
         self
+    }
+
+    fn compile(&mut self) {
+        self.compiled = self.topological_order().map(|items| {
+            let index: FxHashMap<&'p str, usize> = items.iter().enumerate().map(|(i, &item)| (item, i)).collect();
+            let recipes = items
+                .iter()
+                .map(|&item| {
+                    let recipe = self.recipe(item)?;
+                    let per_run = recipe.products.iter().filter(|(p, _)| p == item).map(|(_, n)| *n).sum::<f64>();
+                    Some((per_run, recipe.ingredients.iter().map(|(ing, amount)| (index[ing.as_str()], *amount)).collect()))
+                })
+                .collect();
+            CompiledBom { items, index, recipes }
+        });
+    }
+
+    /// Every item a hand recipe makes or uses, each consumer before its ingredients; None on a recipe cycle.
+    fn topological_order(&self) -> Option<Vec<&'p str>> {
+        fn visit<'p>(bom: &BillOfMaterials<'p>, item: &'p str, state: &mut FxHashMap<&'p str, bool>, order: &mut Vec<&'p str>) -> Option<()> {
+            match state.get(item) {
+                Some(true) => return Some(()),
+                Some(false) => return None,
+                None => {}
+            }
+            state.insert(item, false);
+            if let Some(recipe) = bom.recipe(item) {
+                for (ingredient, _) in &recipe.ingredients {
+                    visit(bom, ingredient.as_str(), state, order)?;
+                }
+            }
+            state.insert(item, true);
+            order.push(item);
+            Some(())
+        }
+        let mut names: Vec<&'p str> = self.recipe_for.keys().copied().collect();
+        names.sort_unstable();
+        let (mut state, mut order) = (FxHashMap::default(), Vec::new());
+        for item in names {
+            visit(self, item, &mut state, &mut order)?;
+        }
+        order.reverse();
+        Some(order)
     }
 
     /// The hand recipe used for `item`, if it is expanded.
@@ -672,6 +766,62 @@ impl<'p> BillOfMaterials<'p> {
             }
         }
         Ok(out)
+    }
+
+    /// The raw demand of [`Self::expand`] for each of `raw_items`, and whether any raw demand remains at all, without
+    /// building the full [`BomDemand`].
+    pub fn expand_raw<const N: usize>(
+        &self,
+        targets: &[(&str, i64)],
+        stock: impl Fn(&str) -> i64,
+        raw_items: [&str; N],
+    ) -> Result<([i64; N], bool)> {
+        let mut out = [0; N];
+        let mut any = false;
+        let mut add_raw = |item: &str, need: i64| {
+            any = true;
+            if let Some(k) = raw_items.iter().position(|&r| r == item) {
+                out[k] += need;
+            }
+        };
+        let Some(c) = &self.compiled else {
+            let d = self.expand(targets, stock)?;
+            for (item, &need) in &d.raw {
+                add_raw(item, need);
+            }
+            return Ok((out, any));
+        };
+        let mut gross = vec![0i64; c.items.len()];
+        for &(item, n) in targets {
+            match c.index.get(item) {
+                Some(&i) => gross[i] += n.max(0),
+                None => {
+                    // An item no hand recipe mentions is raw.
+                    let need = n.max(0) - stock(item).max(0);
+                    if need > 0 {
+                        add_raw(item, need);
+                    }
+                }
+            }
+        }
+        for (i, &item) in c.items.iter().enumerate() {
+            if gross[i] <= 0 {
+                continue;
+            }
+            let need = gross[i] - stock(item).max(0);
+            if need <= 0 {
+                continue;
+            }
+            let Some((per_run, ingredients)) = &c.recipes[i] else {
+                add_raw(item, need);
+                continue;
+            };
+            let runs = (need as f64 / per_run).ceil();
+            for &(j, amount) in ingredients {
+                gross[j] += (amount * runs).ceil() as i64;
+            }
+        }
+        Ok((out, any))
     }
 
     /// [`Self::expand`] with stock = `sim` inventory + pending crafts.
@@ -1242,6 +1392,39 @@ mod tests {
     fn bill_of_materials_rejects_cycles() {
         let p = synthetic_prototypes(vec![recipe("a", 1.0, &[("b", 1.0)], &[("a", 1.0)]), recipe("b", 1.0, &[("a", 1.0)], &[("b", 1.0)])]);
         assert!(BillOfMaterials::new(&p).expand(&[("a", 1)], |_| 0).is_err());
+        assert!(BillOfMaterials::new(&p).expand_raw(&[("a", 1)], |_| 0, []).is_err());
+    }
+
+    #[test]
+    fn expand_raw_matches_expand() {
+        let p = bom_prototypes();
+        let stocks: [fn(&str) -> i64; 3] = [
+            |_| 0,
+            |item| match item {
+                "copper-cable" => 2,
+                "iron-gear-wheel" => 2,
+                "stone-furnace" => 1,
+                _ => 0,
+            },
+            |item| if item == "iron-plate" { 7 } else { 1 },
+        ];
+        let targets: [&[(&str, i64)]; 4] = [
+            &[("inserter", 2), ("burner-inserter", 1)],
+            &[("electronic-circuit", 1), ("burner-inserter", 3), ("stone-furnace", 2)],
+            &[("stone-furnace", 1), ("stone", 3)],
+            &[("inserter", 1)],
+        ];
+        for bom in [BillOfMaterials::new(&p), BillOfMaterials::new(&p).treat_as_raw("iron-gear-wheel")] {
+            for targets in targets {
+                for stock in stocks {
+                    let d = bom.expand(targets, stock).unwrap();
+                    let (raw, any) = bom.expand_raw(targets, stock, ["iron-plate", "copper-plate", "iron-gear-wheel"]).unwrap();
+                    let want = |item: &str| d.raw.get(item).copied().unwrap_or(0);
+                    assert_eq!(raw, [want("iron-plate"), want("copper-plate"), want("iron-gear-wheel")], "{targets:?}");
+                    assert_eq!(any, !d.raw.is_empty(), "{targets:?}");
+                }
+            }
+        }
     }
 
     #[test]

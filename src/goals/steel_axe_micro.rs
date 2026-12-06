@@ -5,8 +5,8 @@
 //! action may walk, mine, or take a 1-tick dispatch, but items it builds or puts must be held or queued to land by
 //! reach entry, and waiting goes through an explicit [`SteelAxeMicroAction::WaitNextEvent`].
 //!
-//! [`optimize_steel_axe_micro`] is the hybrid full-run planner: it runs [`time_beam_search`] on Split 1 for every
-//! Steel Axe% macro candidate, continues the diverse frontier completions with the macro-task search
+//! [`optimize_steel_axe_micro`] is the hybrid full-run planner: it runs [`crate::micro::time_beam_search`] on Split 1
+//! for every Steel Axe% macro candidate, continues the diverse frontier completions with the macro-task search
 //! ([`crate::search::beam_search_from`] over [`SteelAxe`]) from `power_built = true`, and exact-replays the top
 //! finalists, recomputing event-relative waits on the exact sim.
 
@@ -26,7 +26,9 @@ use crate::goals::steel_axe::{
     self, Progress, RED_CRAFT_TICKS, RED_LAB_TICKS, ScheduleConfig, SteelAxe, SteelAxeLayout, Task, VERIFY_STALL_TICKS,
     VERIFY_TICKS,
 };
-use crate::micro::{BillOfMaterials, MicroDomain, MicroSearchStats, SeedState, TimeBeamOptions, time_beam_search};
+use crate::micro::{
+    BillOfMaterials, MicroDomain, MicroSearchStats, SeedState, SharedCutoff, TimeBeamOptions, time_beam_search_shared,
+};
 use crate::search::{self, ScheduleDomain, SearchOptions};
 use crate::sim::{
     ARRIVAL_MARGIN, CoalLoopState, LOW_FUEL_TICKS, MINE_ORE_TICKS, Metal, SMELT_TICKS_DRILL, SimError, SimEventKind,
@@ -40,6 +42,7 @@ pub static SPEC: GoalSpec = GoalSpec {
     name: "steel-axe-micro",
     goal: "research steel-axe",
     default_max_ticks: VERIFY_TICKS,
+    default_headless_workers: 4,
     target_ticks: 12 * 3600,
     run_seed,
 };
@@ -53,6 +56,9 @@ const SEARCH_READY_SLACK: i64 = 30;
 const IRON_MINE_CAP: i64 = 200;
 const COAL_MINE_CAP: i64 = 60;
 const STONE_MINE_CAP: i64 = 160;
+/// A macro candidate stops searching Split 1 this many ticks past the earliest Split-1 completion of any candidate:
+/// the finishing tick tracks the Split-1 tick closely, so such laggards (or dead ends) never win.
+const SPLIT1_CANDIDATE_SLACK: i64 = 6000;
 /// Plate thresholds further out than this are not wait events.
 const PLATE_EVENT_HORIZON: i64 = 12_000;
 
@@ -281,13 +287,13 @@ fn craft_runs_needed(sim: &SimState<'_>, layout: &SteelAxeLayout) -> [i64; CRAFT
 /// Raw `raw_item` short of crafting `runs` runs of `craft` from held inventory alone.
 fn raw_deficit(sim: &SimState<'_>, layout: &MicroLayout<'_>, craft: usize, runs: i64, raw_item: &str) -> i64 {
     let n = runs * recipe_yield(sim, craft);
-    layout.bom.expand(&[(CRAFTS[craft], n)], |i| sim.inv.get(i)).map_or(0, |d| d.raw.get(raw_item).copied().unwrap_or(0))
+    layout.bom.expand_raw(&[(CRAFTS[craft], n)], |i| sim.inv.get(i), [raw_item]).map_or(0, |(raw, _)| raw[0])
 }
 
 /// Most runs (<= `max`) of `craft` held inventory covers.
 fn max_affordable(sim: &SimState<'_>, layout: &MicroLayout<'_>, craft: usize, max: i64) -> i64 {
     let y = recipe_yield(sim, craft);
-    let ok = |k: i64| layout.bom.expand(&[(CRAFTS[craft], k * y)], |i| sim.inv.get(i)).is_ok_and(|d| d.raw.is_empty());
+    let ok = |k: i64| layout.bom.expand_raw(&[(CRAFTS[craft], k * y)], |i| sim.inv.get(i), []).is_ok_and(|(_, any)| !any);
     if max <= 0 || !ok(1) {
         return 0;
     }
@@ -340,9 +346,14 @@ fn stand_for(sim: &SimState<'_>, layout: &SteelAxeLayout, craft: usize) -> Optio
     }
 }
 
+/// Whether `sim` is a search sim (fast routing, no steps) rather than an exact replay.
+fn searching(sim: &SimState<'_>) -> bool {
+    sim.fast_routing && !sim.record_steps
+}
+
 /// Fail unless every `(item, count)` is held, or queued to land by the time a step aimed at `target` fires.
 fn ready_by_reach(sim: &SimState<'_>, needs: &[(&str, i64)], target: Point) -> SimResult<()> {
-    let slack = if sim.fast_routing && !sim.record_steps { SEARCH_READY_SLACK } else { 0 };
+    let slack = if searching(sim) { SEARCH_READY_SLACK } else { 0 };
     let deadline =
         if sim.walk_end > sim.tick { sim.reach_tick(target).min(sim.walk_end - ARRIVAL_MARGIN) - slack } else { sim.tick };
     for &(item, need) in needs {
@@ -400,9 +411,8 @@ fn coal_needed(sim: &SimState<'_>, layout: &SteelAxeLayout) -> i64 {
 /// the next Split-1 craft affordable, and arrival-ready craft leads.
 fn events(sim: &SimState<'_>, layout: &MicroLayout<'_>) -> Vec<(i64, WaitTarget)> {
     let mut out: Vec<(i64, WaitTarget)> = sim
-        .next_events()
+        .next_events_except_plates()
         .into_iter()
-        .filter(|e| !matches!(e.kind, SimEventKind::PlateReady { .. }))
         .map(|e| (e.tick, WaitTarget::Event(e.kind)))
         .collect();
     let runs = craft_runs_needed(sim, layout);
@@ -453,7 +463,7 @@ fn craft_lead_tick(sim: &SimState<'_>, layout: &SteelAxeLayout, craft: usize) ->
 /// The tick `target` happens on the current sim, if still ahead.
 fn target_tick(sim: &SimState<'_>, layout: &MicroLayout<'_>, target: WaitTarget) -> Option<i64> {
     let t = match target {
-        WaitTarget::Event(kind) => sim.next_events().into_iter().filter(|e| e.kind == kind).map(|e| e.tick).min(),
+        WaitTarget::Event(kind) => sim.next_events_except_plates().into_iter().filter(|e| e.kind == kind).map(|e| e.tick).min(),
         WaitTarget::Plates { metal, stored } => plates_tick(sim, metal, stored),
         WaitTarget::CraftLead { craft } => craft_lead_tick(sim, layout, craft as usize),
     };
@@ -556,19 +566,20 @@ fn execute<'a>(
             sim.feed_furnace_ore_checked(metal, idx, count, &note!(sim, "Feed {count} {} to furnace {}", metal.ore(), idx + 1))?;
         }
         A::ServiceSmelters { metal, refuel } => {
+            // Search prunes visits with nothing to do; an exact replay, whose timing differs slightly, just moves on.
             let (plates, fuelled) = sim.service_smelters_now(metal, refuel, 0)?;
-            if plates == 0 && fuelled == 0 {
+            if plates == 0 && fuelled == 0 && searching(sim) {
                 sim_bail!("nothing to service at the {} smelters", metal_label(metal));
             }
         }
         A::HarvestCoalLoop => {
-            if sim.harvest_coal_loop_now(0)? == 0 {
+            if sim.harvest_coal_loop_now(0)? == 0 && searching(sim) {
                 sim_bail!("no coal ready in the coal loop");
             }
         }
         A::HarvestStoneDrills { refuel } => {
             let coal = sim.inv.get("coal");
-            if sim.harvest_stone_drills_now(refuel)? == 0 && sim.inv.get("coal") == coal {
+            if sim.harvest_stone_drills_now(refuel)? == 0 && sim.inv.get("coal") == coal && searching(sim) {
                 sim_bail!("nothing to do at the stone drills");
             }
         }
@@ -659,7 +670,14 @@ fn execute<'a>(
             next.last_craft = craft;
         }
         A::WaitNextEvent(target) => {
-            if let Some(t) = target_tick(sim, layout, target) {
+            let mut t = target_tick(sim, layout, target);
+            if !searching(sim) && matches!(target, WaitTarget::Event(kind) if kind.is_loss()) {
+                // Search only waits for the earliest event. A loss deadline that exact timing has already dealt with
+                // (say, a burner refuelled one visit earlier) moves far out; stop at whatever now comes first instead.
+                let first = events(sim, layout).into_iter().map(|e| e.0).filter(|&e| e > sim.tick).min();
+                t = t.into_iter().chain(first).min();
+            }
+            if let Some(t) = t {
                 sim.wait_until(t, &note!(sim, "Wait for {target:?}"));
             }
         }
@@ -875,9 +893,8 @@ pub fn h_global(sim: &SimState<'_>, st: &MicroProgress, layout: &MicroLayout<'_>
             ("small-electric-pole", pb.poles.len() as i64),
             ("lab", n_labs(l)),
         ];
-        if let Ok(d) = layout.bom.expand(&targets, have) {
-            power_iron = d.raw.get("iron-plate").copied().unwrap_or(0);
-            power_copper = d.raw.get("copper-plate").copied().unwrap_or(0);
+        if let Ok(([iron, copper], _)) = layout.bom.expand_raw(&targets, have, ["iron-plate", "copper-plate"]) {
+            (power_iron, power_copper) = (iron, copper);
         }
     }
     let held = |metal: Metal| sim.inv.get(metal.plate()) + stored_total(sim, metal);
@@ -1016,10 +1033,13 @@ impl<'p> MicroDomain for SteelAxeSplit1<'p> {
     }
 }
 
-/// A fresh Split-1 sim at spawn: coal loops saturate so repeated visits never bank idle time.
+/// A fresh Split-1 sim at spawn: coal loops saturate so repeated visits never bank idle time, and smelters are bounded
+/// by the runner's worst case (`SimConfig::runner_bounds`), since micro search lets drills run dry and hand-feeds
+/// furnaces whose fuel clocks are conservative.
 pub fn init_sim<'a>(layout: &'a MicroLayout<'_>, prototypes: &'a Prototypes, record_steps: bool, fast_routing: bool) -> SimState<'a> {
     let mut sim = SimState::new(&layout.steel.route_cache, prototypes, record_steps, fast_routing);
     sim.enable_coal_saturation();
+    sim.cfg.runner_bounds = true;
     sim
 }
 
@@ -1126,16 +1146,18 @@ pub fn replay_schedule_sim<'a>(sched: &'a MicroSchedule<'_>, prototypes: &'a Pro
     Ok(sim)
 }
 
-/// Split-1 micro search + macro continuation for one config: up to `opts.frontier` schedules, fastest first.
+/// Split-1 micro search + macro continuation for one config: up to `opts.frontier` schedules, fastest first. `shared`
+/// bounds the Split-1 search by the other candidates' completions.
 pub fn search_config_micro<'p>(
     steel: &SteelAxe<'_>,
     prototypes: &'p Prototypes,
     cfg: &ScheduleConfig,
     opts: &HybridOptions,
+    shared: Option<&SharedCutoff>,
 ) -> Result<(Vec<MicroSchedule<'p>>, MicroSearchStats)> {
     let layout = Arc::new(MicroLayout::new(Arc::new(steel.build_layout(cfg)?), prototypes));
     let seed = SeedState::new(init_sim(&layout, prototypes, false, true), MicroProgress::default());
-    let res = time_beam_search::<SteelAxeSplit1<'p>>(vec![seed], &layout, cfg, &opts.split1);
+    let res = time_beam_search_shared::<SteelAxeSplit1<'p>>(vec![seed], &layout, cfg, &opts.split1, shared);
     let stats = res.stats;
     let cont_opts = SearchOptions::new(opts.continuation_beam);
     let mut out = Vec::new();
@@ -1158,12 +1180,13 @@ pub fn optimize_steel_axe_micro<'p>(seed_map: &SeedMap, prototypes: &'p Prototyp
     let steel = SteelAxe::new(seed_map, prototypes);
     let candidates = steel.candidates();
     let n = candidates.len();
+    let shared = SharedCutoff::new(SPLIT1_CANDIDATE_SLACK);
     let searched: Vec<Vec<MicroSchedule<'p>>> = candidates
         .par_iter()
         .enumerate()
         .map(|(i, cfg)| {
             let started = std::time::Instant::now();
-            match search_config_micro(&steel, prototypes, cfg, opts) {
+            match search_config_micro(&steel, prototypes, cfg, opts, Some(&shared)) {
                 Ok((schedules, stats)) => {
                     if opts.verbose {
                         let split1: Vec<i64> = schedules.iter().map(|s| s.split1_ticks).collect();
@@ -1274,6 +1297,7 @@ pub fn run_seed(seed: u64, config: &BenchConfig) -> SeedRun {
 mod tests {
     use super::*;
     use crate::goals::steel_axe::{build_layout, generate_macro_candidates};
+    use crate::micro::time_beam_search;
     use crate::sites::extract_sites;
     use crate::types::Severity;
     use crate::validator::validate_plan;
@@ -1353,7 +1377,7 @@ mod tests {
     fn split1_search_completions_replay_exactly_and_hand_off() {
         let Some((p, map, sites)) = corpus(346705522) else { return };
         let (cfg, layout) = first_layout(p, &map, &sites);
-        let mut opts = HybridOptions::new(4).split1;
+        let mut opts = HybridOptions::new(5).split1;
         opts.max_completions = 2;
         let seed = SeedState::new(init_sim(&layout, p, false, true), MicroProgress::default());
         let res = time_beam_search::<SteelAxeSplit1>(vec![seed], &layout, &cfg, &opts);
@@ -1372,6 +1396,22 @@ mod tests {
                 .iter()
                 .all(|t| !matches!(t, Task::BuildPowerAndLabs | Task::LootWrecks { .. })));
         }
+    }
+
+    #[test]
+    fn crafting_through_an_intermediate_about_to_land_is_ambiguous() {
+        let Some((p, map, sites)) = corpus(346705522) else { return };
+        let (_, layout) = first_layout(p, &map, &sites);
+        let mut sim = init_sim(&layout, p, false, true);
+        sim.inv.set("stone-furnace", 0);
+        sim.inv.add("stone", 10);
+        sim.inv.add("iron-plate", 20);
+        sim.craft_now("stone-furnace", 1, "").unwrap();
+        // Queued straight after, the furnace has surely not landed, so the drill crafts its own.
+        sim.clone_with(Some(false)).craft_now("burner-mining-drill", 1, "").unwrap();
+        // Just before the sim lands it, the runner may already hold the furnace and the drill would use it instead.
+        sim.wait(20, "");
+        assert!(sim.craft_now("burner-mining-drill", 1, "").is_err());
     }
 
     #[test]

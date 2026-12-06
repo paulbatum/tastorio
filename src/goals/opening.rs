@@ -325,12 +325,22 @@ fn walk_to_rock(sim: &mut SimState<'_>, sites: &Sites, rock: Point, comment: &st
 
 pub fn chop_tree(sim: &mut SimState<'_>, layout: &BaseLayout, used_trees: &[usize], search_off_grid: bool) -> SimResult<usize> {
     let trees = &layout.sites.trees;
-    let mut cands: Vec<(f64, usize)> =
-        trees.iter().enumerate().filter(|(i, _)| !used_trees.contains(i)).map(|(i, &t)| (dist(t, sim.pos), i)).collect();
-    cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut cands: Vec<(f64, usize)> = trees
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| !used_trees.contains(&i) && layout.tree_wood.get(i).is_some_and(|&w| w > 0))
+        .map(|(i, &t)| (dist(t, sim.pos), i))
+        .collect();
+    let order = |a: &(f64, usize), b: &(f64, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+    let limit = if search_off_grid { cands.len() } else { 30.min(cands.len()) };
+    if limit < cands.len() {
+        // Only the nearest `limit` trees are tried: select them before sorting.
+        cands.select_nth_unstable_by(limit, order);
+        cands.truncate(limit);
+    }
+    cands.sort_by(order);
     let mut chosen = None;
-    let limit = if search_off_grid { cands.len() } else { 30 };
-    for &(_, i) in cands.iter().filter(|&&(_, i)| layout.tree_wood.get(i).is_some_and(|&w| w > 0)).take(limit) {
+    for &(_, i) in &cands {
         let tree = trees[i];
         let in_spawn_reach = |p| layout.spawn_reach.is_empty() || layout.spawn_reach.contains(&Tile::containing(p));
         let stand = if !search_off_grid {

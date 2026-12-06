@@ -59,7 +59,7 @@ We upgrade the search engine with five changes:
    - **Bounded Pareto set per key (cap 3–4 labels):** retain non-dominated trade-offs across `(tick, spendable/buffered stock, fuel runway, near-term craft queue)`. Treat eviction beyond the cap as lossy beam pruning; only claim true dominance when one state can reproduce the other's continuation.
 3. **Multi-seed input & slack-window frontier collection:** Accept a slice of starting `(SimState, State, history)` entries and keep collecting distinct-key completions until `sim.tick > best_done + slack` (e.g. `slack = 1200t`, capped at beam width). Only apply a hard `best_done` cutoff at the final goal.
 4. **Incumbent seeding:** Seed the search with the existing macro schedule expressed in micro actions (or compare directly against it), guaranteeing no regressions and immediately catching vocabulary gaps.
-5. **Exact-routing consistency:** Anchor all static micro-action targets (stands, rocks, wrecks, hand-mining tiles) to `PoiRouter` POIs so search walk times match exact replay. Keep multiple finalist schedules per config, recompute event-relative waits during exact replay, and fail loudly if a replay precondition breaks rather than silently diverging.
+5. **Exact-routing consistency:** Anchor all static micro-action targets (stands, rocks, wrecks, hand-mining tiles) to `PoiRouter` POIs so search walk times match exact replay. Keep multiple finalist schedules per config, recompute event-relative waits during exact replay, and fail loudly if a replay precondition breaks rather than silently diverging. In exact replay a service visit with nothing left to do is a no-op (search alone prunes it), and a wait for a loss deadline that exact timing has already dealt with stops at the first event instead.
 
 ---
 

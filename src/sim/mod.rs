@@ -27,6 +27,10 @@ pub struct SimConfig {
     pub slot_limit: Option<i64>,
     pub split_smelter_fuel: bool,
     pub coal_saturation: bool,
+    /// Bound smelters by the runner's worst case: refuelling a drill that may have run dry restarts its first-plate
+    /// latency ([`Smelter::restart_drill_if_dry`]), and taking every plate keeps only hand-fed ore that is surely
+    /// still unsmelted ([`Smelter::drain`]).
+    pub runner_bounds: bool,
     pub non_blocking_items: &'static [&'static str],
 }
 
@@ -37,6 +41,7 @@ impl SimConfig {
         slot_limit: Some(70),
         split_smelter_fuel: true,
         coal_saturation: true,
+        runner_bounds: false,
         non_blocking_items: &["rail"],
     };
 }
@@ -58,6 +63,8 @@ pub const LAB_DONE_MARGIN: i64 = 60;
 /// The runner fires build/put/take as soon as the target centre is within ~10.8-11.5 tiles (reach 10 plus the
 /// entity's half-size); model reach entry slightly late so the sim never credits a take too early.
 pub const REACH_ENTRY_MARGIN: f64 = 0.7;
+/// Ticks an exact replay may run behind a fast-routing search sim (estimated walks between non-POI points).
+pub const FAST_ROUTING_LAG: i64 = 90;
 pub const ARRIVAL_MARGIN: i64 = 2; // items must be ready this many ticks before arrival to skip an explicit `wait`
 
 /// Burn ticks per item of `fuel`.
@@ -222,6 +229,13 @@ pub struct Smelter {
     drill_attach: i64,
     /// Energy put into the drill, bounding the ore it can have mined.
     drill_energy_kj: i64,
+    /// Hand-fed ore not yet smelted even if the furnace had smelted it as fast as possible since it went in (always
+    /// fuelled, no drill ore ahead of it), counted down from `hand_hi_since`. A lower bound on the real hand-fed ore
+    /// left, which may be well below `extra_ore` when the fuel clock is conservative.
+    hand_hi_left: i64,
+    hand_hi_since: i64,
+    /// Earliest tick the real drill can have burnt all its fuel (it burns at most its full power).
+    drill_dry_lo: i64,
 }
 
 /// Ore the furnace input holds (one stack); hand-fed `put`s must stay within it.
@@ -236,7 +250,10 @@ pub const LOW_FUEL_TICKS: i64 = 2500;
 /// Ticks from attaching a fuelled drill until drill-fed plates start counting (first ore + smelt).
 pub const DRILL_FIRST_PLATE_TICKS: i64 = 192 + SAFETY;
 const DRILL_ORE_TICKS_REAL: i64 = 240;
+/// Real ticks per plate of a stone furnace smelting from a stocked input.
+const SMELT_TICKS_REAL: i64 = 192;
 const DRILL_ORE_KJ: i64 = 600;
+const DRILL_POWER_KW: i64 = 150;
 const UNKNOWN_ENERGY_KJ: i64 = i64::MAX / 4;
 
 /// Burn ticks per item of `fuel` in a furnace working alone.
@@ -282,6 +299,10 @@ impl Smelter {
             hand_ore_put: 0,
             drill_attach: last_tick,
             drill_energy_kj: UNKNOWN_ENERGY_KJ,
+            hand_hi_left: 0,
+            hand_hi_since: last_tick,
+            // Fuel clocks count FUEL_TICKS_COAL per coal (FUEL_TICKS_WOOD per wood); the drill burns at most 1600 (800).
+            drill_dry_lo: last_tick + (fuel_until - last_tick).max(0) * 1600 / FUEL_TICKS_COAL,
         };
         sm.refresh_buffer();
         sm
@@ -295,6 +316,7 @@ impl Smelter {
         sm.drill_start = i64::MAX;
         sm.drill_energy_kj = 0;
         sm.drill_fuel_until = now;
+        sm.drill_dry_lo = now;
         sm.furnace_fuel_until = now;
         if fuel_amount > 0 {
             sm.refuel_furnace(now, fuel_amount, fuel_item);
@@ -380,9 +402,22 @@ impl Smelter {
         self.refuel_drill(now, amount, fuel_item);
     }
 
+    /// Before refuelling at `now`: a drill that may have run dry (by `now + margin`) restarts like a new one, since
+    /// the furnace has drained the ore it delivered and the next drill-fed plate needs a fresh mining cycle and smelt.
+    pub fn restart_drill_if_dry(&mut self, now: i64, margin: i64) {
+        self.advance(now);
+        if self.has_drill && now + margin > self.drill_dry_lo && self.drill_start < now + DRILL_FIRST_PLATE_TICKS {
+            self.drill_start = now + DRILL_FIRST_PLATE_TICKS;
+            if self.extra_ore == 0 {
+                self.acc = 0;
+            }
+        }
+    }
+
     pub fn refuel_drill(&mut self, now: i64, amount: i64, fuel_item: &str) {
         self.advance(now);
         self.drill_fuel_until = self.drill_fuel_until.max(now) + amount * fuel_ticks(fuel_item);
+        self.drill_dry_lo = self.drill_dry_lo.max(now) + amount * fuel_kj(fuel_item) * 60 / DRILL_POWER_KW;
         if !self.furnace_tracked {
             self.furnace_fuel_until = self.drill_fuel_until;
         }
@@ -410,6 +445,7 @@ impl Smelter {
         self.drill_attach = now;
         self.drill_start = now + DRILL_FIRST_PLATE_TICKS;
         self.drill_fuel_until = now;
+        self.drill_dry_lo = now;
         self.drill_energy_kj = 0;
         if amount > 0 {
             self.refuel_drill(now, amount, fuel_item);
@@ -420,8 +456,30 @@ impl Smelter {
 
     pub fn put_ore(&mut self, now: i64, count: i64) {
         self.advance(now);
+        self.settle_hand_hi(now);
+        if self.hand_hi_left == 0 {
+            // The runner may put the ore a little earlier than the sim's tick.
+            self.hand_hi_since = now - SAFETY;
+        }
+        self.hand_hi_left += count;
         self.extra_ore += count;
         self.hand_ore_put += count;
+        self.refresh_buffer();
+    }
+
+    fn settle_hand_hi(&mut self, now: i64) {
+        let done = ((now - self.hand_hi_since) / SMELT_TICKS_REAL).clamp(0, self.hand_hi_left);
+        self.hand_hi_left -= done;
+        self.hand_hi_since += done * SMELT_TICKS_REAL;
+    }
+
+    /// The runner took every plate at `now` (a `take` with no amount). Keep only hand-fed ore that is surely still
+    /// unsmelted: the real furnace may already have turned the rest into the plates just taken.
+    pub fn drain(&mut self, now: i64) {
+        self.advance(now);
+        self.stored = 0;
+        self.settle_hand_hi(now);
+        self.extra_ore = self.extra_ore.min(self.hand_hi_left);
         self.refresh_buffer();
     }
 
@@ -612,6 +670,10 @@ impl StoneDrillState {
 pub type Route = (Arc<[Point]>, i64);
 type RouteKey = (i64, i64, i64, i64);
 
+fn route_key(start: Point, end: Point) -> RouteKey {
+    (round2(start.x), round2(start.y), round2(end.x), round2(end.y))
+}
+
 #[derive(Default)]
 struct RouteCaches {
     statics: FxHashMap<RouteKey, Option<Route>>,
@@ -660,6 +722,25 @@ impl RouteCache {
         poi.route(a, b).cloned()
     }
 
+    /// The memoised route from `start` to `end` clear of every planned building (`sites_after`), valid whatever has
+    /// been built; None if either end is blocked there or no such route exists.
+    pub fn static_route(&self, start: Point, end: Point) -> Option<Route> {
+        let after = self.sites_after.as_ref()?;
+        if !after.clear(start) || !after.clear(end) {
+            return None;
+        }
+        let key = route_key(start, end);
+        if let Some(found) = self.caches.lock().unwrap().statics.get(&key) {
+            return found.clone();
+        }
+        let found = after.route(start, end).ok().map(|w| {
+            let ticks = self.ticks(start, &w);
+            (Arc::from(w), ticks)
+        });
+        self.caches.lock().unwrap().statics.insert(key, found.clone());
+        found
+    }
+
     /// Obstacle-aware grid distance (tiles) between `start` and `end` when either is a POI, else None.
     pub fn poi_distance(&self, start: Point, end: Point) -> Option<f64> {
         let poi = self.poi.as_deref()?;
@@ -687,30 +768,10 @@ impl RouteCache {
         if dist(start, end) <= 0.1 {
             return Ok((Arc::from(Vec::new()), 0));
         }
-        if let Some(found) = self.poi_route(start, end) {
+        if let Some(found) = self.poi_route(start, end).or_else(|| self.static_route(start, end)) {
             return Ok(found);
         }
-        let key = (round2(start.x), round2(start.y), round2(end.x), round2(end.y));
-        if let Some(after) = &self.sites_after
-            && after.clear(start)
-            && after.clear(end)
-        {
-            let cached = self.caches.lock().unwrap().statics.get(&key).cloned();
-            let found = match cached {
-                Some(found) => found,
-                None => {
-                    let found = after.route(start, end).ok().map(|w| {
-                        let ticks = self.ticks(start, &w);
-                        (Arc::from(w), ticks)
-                    });
-                    self.caches.lock().unwrap().statics.insert(key, found.clone());
-                    found
-                }
-            };
-            if let Some(found) = found {
-                return Ok(found);
-            }
-        }
+        let key = route_key(start, end);
         let dkey = (key, built.clone());
         if let Some(found) = self.caches.lock().unwrap().dynamic.get(&dkey) {
             return Ok(found.clone());
@@ -1100,8 +1161,13 @@ impl<'a> SimState<'a> {
         }
         let (before, last): (i64, (Point, Point, i64));
         let fast = self.fast_routing && !self.record_steps;
-        // Search walks between layout POIs take the exact precomputed route; other fast walks are estimated.
-        let exact = if fast { self.route_cache.poi_route(self.pos, target).map(|r| r.0) } else { None };
+        // Search walks take the exact route when it does not depend on what has been built (between layout POIs, or
+        // clear of every planned building); other fast walks are estimated.
+        let exact = if fast {
+            self.route_cache.poi_route(self.pos, target).or_else(|| self.route_cache.static_route(self.pos, target)).map(|r| r.0)
+        } else {
+            None
+        };
         if fast && exact.is_none() {
             let euclid = walk_ticks(self.pos, target, self.speed);
             let ticks = match self.route_cache.poi_distance(self.pos, target) {
@@ -1379,6 +1445,15 @@ impl<'a> SimState<'a> {
             if have >= need {
                 self.inv.add(ing, -need);
                 continue;
+            }
+            // Queued batches land at `craft_end + SAFETY` in the sim but at `craft_end` in game, and the runner may
+            // queue this craft up to SAFETY ticks later relative to them: the intermediate crafted here would be taken
+            // from inventory instead if a queued batch of it has landed by then.
+            if unlock == UnlockCheck::Now
+                && let Some(&(ready, _, _)) =
+                    self.pending.iter().find(|e| e.1 == ing && e.0 > self.tick && e.0 - SAFETY <= self.tick + SAFETY)
+            {
+                sim_bail!("{ing} queued to land at {ready} makes crafting {count}x {recipe} ambiguous");
             }
             self.inv.set(ing, 0);
             let short = need - have;
@@ -1806,18 +1881,18 @@ impl<'a> SimState<'a> {
         if avail >= min_take {
             let comment = note!(self, "Take {item} (~{avail}+)");
             self.take_all(slot.furnace, item, avail, "output", &comment)?;
-            let tick = self.tick;
-            let sm = &mut self.smelters_mut(metal)[i];
-            let stored = sm.stored;
-            sm.take_plates(tick, stored);
+            self.drain_smelter(metal, i);
             total = avail;
         }
         if need_fuel {
             self.put(slot.drill, "coal", drill_coal, "fuel", "Refuel drill")?;
             self.put(slot.furnace, "coal", furnace_coal, "fuel", "Refuel furnace")?;
-            let tick = self.tick;
+            let (tick, restart, margin) = (self.tick, self.cfg.runner_bounds, self.restart_margin());
             let sm = &mut self.smelters_mut(metal)[i];
             if drill_coal > 0 {
+                if restart {
+                    sm.restart_drill_if_dry(tick, margin);
+                }
                 sm.refuel(tick, drill_coal, "coal");
             }
             if furnace_tracked && furnace_coal > 0 {
@@ -2184,6 +2259,24 @@ impl<'a> SimState<'a> {
         Ok((plates, refuelled))
     }
 
+    /// How far past the drill's earliest real dry tick a refuel must be to pay the restart latency. Search sims
+    /// estimate some walks short of the exact route, so they treat a wider window as possibly dry.
+    fn restart_margin(&self) -> i64 {
+        if self.fast_routing && !self.record_steps { SAFETY + FAST_ROUTING_LAG } else { SAFETY }
+    }
+
+    /// Account for the runner taking every plate from smelter `i` now.
+    fn drain_smelter(&mut self, metal: Metal, i: usize) {
+        let (tick, bounded) = (self.tick, self.cfg.runner_bounds);
+        let sm = &mut self.smelters_mut(metal)[i];
+        if bounded {
+            sm.drain(tick);
+        } else {
+            let stored = sm.stored;
+            sm.take_plates(tick, stored);
+        }
+    }
+
     /// Coal (drill, furnace) a service visit would put into smelter `i` now.
     fn service_refuel_plan(&self, metal: Metal, i: usize, refuel_coal: i64, reserve_coal: i64) -> (i64, i64) {
         if refuel_coal <= 0 {
@@ -2230,19 +2323,20 @@ impl<'a> SimState<'a> {
         let mut taken = 0;
         if avail >= 1 {
             self.take_all(slot.furnace, item, avail, "output", &note!(self, "Take {item} (~{avail}+)"))?;
-            let tick = self.tick;
-            // The runner takes everything, possibly a plate the conservative model has not credited yet, so restart
-            // the plate cycle after a drain rather than credit lagging progress moments later.
-            let sm = &mut self.smelters_mut(metal)[i];
-            sm.take_plates(tick, avail);
-            sm.acc = 0;
+            self.drain_smelter(metal, i);
+            // The runner may also take a plate the conservative model has not credited yet, so restart the plate cycle
+            // rather than credit lagging progress moments later.
+            self.smelters_mut(metal)[i].acc = 0;
             taken = avail;
         }
         self.put(slot.drill, "coal", drill_coal, "fuel", "Refuel drill")?;
         self.put(slot.furnace, "coal", furnace_coal, "fuel", "Refuel furnace")?;
-        let tick = self.tick;
+        let (tick, restart, margin) = (self.tick, self.cfg.runner_bounds, self.restart_margin());
         let sm = &mut self.smelters_mut(metal)[i];
         if drill_coal > 0 {
+            if restart {
+                sm.restart_drill_if_dry(tick, margin);
+            }
             sm.refuel_drill(tick, drill_coal, "coal");
         }
         if furnace_coal > 0 {
@@ -2293,6 +2387,10 @@ impl<'a> SimState<'a> {
 
     /// Future smelter events: next plate, output cap, and low-fuel / out-of-fuel deadlines per burner.
     pub fn next_smelter_events(&self) -> Vec<SimEvent> {
+        self.smelter_events(true)
+    }
+
+    fn smelter_events(&self, plates: bool) -> Vec<SimEvent> {
         let tick = self.tick;
         let mut events = Vec::new();
         for metal in [Metal::Iron, Metal::Copper] {
@@ -2302,7 +2400,9 @@ impl<'a> SimState<'a> {
                         events.push(SimEvent { tick: at, kind });
                     }
                 };
-                push(sm.next_plate_event(tick), SimEventKind::PlateReady { metal, idx });
+                if plates {
+                    push(sm.next_plate_event(tick), SimEventKind::PlateReady { metal, idx });
+                }
                 push(sm.output_cap_event(tick), SimEventKind::OutputCap { metal, idx });
                 let mut clocks = Vec::new();
                 if sm.has_drill {
@@ -2395,7 +2495,16 @@ impl<'a> SimState<'a> {
 
     /// Every future event above, earliest first.
     pub fn next_events(&self) -> Vec<SimEvent> {
-        let mut events = self.next_smelter_events();
+        self.events_from(true)
+    }
+
+    /// [`Self::next_events`] without single-plate [`SimEventKind::PlateReady`] events (the costliest to forecast).
+    pub fn next_events_except_plates(&self) -> Vec<SimEvent> {
+        self.events_from(false)
+    }
+
+    fn events_from(&self, plates: bool) -> Vec<SimEvent> {
+        let mut events = self.smelter_events(plates);
         events.extend(self.next_coal_events());
         events.extend(self.next_craft_event());
         events.extend(self.next_boiler_event());
@@ -2578,6 +2687,39 @@ mod tests {
     }
 
     #[test]
+    fn drain_keeps_only_hand_ore_that_is_surely_unsmelted() {
+        // The conservative fuel clock says this furnace ran dry before the ore went in, but a real furnace burns only
+        // while working and may have smelted it: taking every plate drops ore that could already be plates.
+        let mut sm = Smelter::furnace_only(slot(), "iron-plate", 0, 1, "coal");
+        sm.put_ore(5000, 2);
+        assert_eq!((sm.available(5600), sm.extra_ore), (0, 2));
+        sm.drain(5600);
+        assert_eq!(sm.extra_ore, 0);
+        // Ore put moments ago cannot have been smelted yet.
+        sm.put_ore(6000, 2);
+        sm.drain(6100);
+        assert_eq!(sm.extra_ore, 2);
+    }
+
+    #[test]
+    fn refuelling_a_dry_drill_restarts_its_first_plate_latency() {
+        let mut sm = smelter(SMELT_TICKS_DRILL * 2);
+        assert_eq!(sm.available(5000), 2);
+        let mut steady = sm.clone();
+        steady.refuel(5000, 1, "coal");
+        assert_eq!(steady.available(5000 + SMELT_TICKS_DRILL), 3);
+        // The furnace drained while the drill was dry: the next plate needs a fresh mining cycle first.
+        sm.restart_drill_if_dry(5000, SAFETY);
+        sm.refuel(5000, 1, "coal");
+        assert_eq!(sm.available(5000 + SMELT_TICKS_DRILL), 2);
+        assert_eq!(sm.available(5000 + DRILL_FIRST_PLATE_TICKS + SMELT_TICKS_DRILL), 3);
+        // Before the real drill can have burnt its fuel (it outlasts the conservative clock), nothing restarts.
+        let mut early = smelter(2000);
+        early.restart_drill_if_dry(2050, SAFETY);
+        assert_eq!(early.drill_start, i64::MIN);
+    }
+
+    #[test]
     fn smelter_fuel_limits_production_and_refuel_extends() {
         let mut sm = smelter(SMELT_TICKS_DRILL * 2);
         assert_eq!(sm.available(SMELT_TICKS_DRILL * 10), 2);
@@ -2689,7 +2831,7 @@ mod tests {
         let s = f.state(false);
         assert_eq!(s.cfg, SimConfig {
             trickle_all: false, strict_crafting: false, slot_limit: None,
-            split_smelter_fuel: false, coal_saturation: false, non_blocking_items: &[],
+            split_smelter_fuel: false, coal_saturation: false, runner_bounds: false, non_blocking_items: &[],
         });
         assert!(s.factory.is_none());
     }

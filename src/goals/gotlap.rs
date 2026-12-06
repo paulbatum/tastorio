@@ -26,6 +26,7 @@ pub static SPEC: GoalSpec = GoalSpec {
     name: "gotlap",
     goal: "place locomotive",
     default_max_ticks: VERIFY_TICKS,
+    default_headless_workers: 2,
     target_ticks: 144000,
     run_seed,
 };

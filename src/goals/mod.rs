@@ -19,6 +19,8 @@ pub struct GoalSpec {
     pub goal: &'static str,
     /// Headless tick cap when `--max-ticks` is omitted.
     pub default_max_ticks: i64,
+    /// Parallel headless workers when `--workers` is omitted.
+    pub default_headless_workers: usize,
     /// Passes finishing under this many ticks count toward `BenchSummary.under_target`.
     pub target_ticks: i64,
     /// Solve, validate, and (unless `config.skip_headless`) verify one corpus seed.

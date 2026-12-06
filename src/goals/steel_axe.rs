@@ -44,6 +44,7 @@ pub static SPEC: GoalSpec = GoalSpec {
     name: "steel-axe",
     goal: "research steel-axe",
     default_max_ticks: VERIFY_TICKS,
+    default_headless_workers: 4,
     target_ticks: 12 * 3600,
     run_seed,
 };
