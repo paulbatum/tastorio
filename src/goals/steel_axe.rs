@@ -1,11 +1,11 @@
-//! Steel Axe%: the schedule domain, the TAS plan compiler, and the per-seed benchmark runner.
+//! Steel Axe%: the shared macro configuration and layout, the macro-task schedule domain, and the goal's `SPEC`.
 //!
 //! [`SteelAxe`] implements [`ScheduleDomain`]. Level 1 generates a small candidate set of macro configurations
-//! (iron/copper/lab/steel-furnace counts, rocks-only vs stone drills) from the seed's sites; Level 2 beam-searches
-//! atomic macro-tasks on the fast cloneable [`SimState`]. Walks between the layout's static points of interest
-//! (stands, rock approaches, wreck loot points) use exact routes precomputed by the layout's `PoiRouter`, so search
-//! times them exactly; only dynamic targets (trees, stepping off footprints) are estimated. [`build_steel_axe_plan`]
-//! runs [`optimize_steel_axe_schedule`] and replays the winning schedule into a `Plan`.
+//! (iron/copper/lab/steel-furnace counts, rocks-only vs stone drills) from the seed's sites, and [`build_layout`]
+//! places each one. The goal itself is planned by the Macro+Micro planner in [`super::steel_axe_micro`], which
+//! searches micro actions over these candidates and layouts. The Level-2 macro-task beam search
+//! ([`optimize_steel_axe_schedule`]) remains as a [`ScheduleDomain`] reference: walks between the layout's static
+//! points of interest use exact routes precomputed by the layout's `PoiRouter`, so search times them exactly.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -15,7 +15,6 @@ use anyhow::{Result, anyhow, bail};
 use rustc_hash::FxHashSet;
 use serde_json::Value;
 
-use crate::bench::{self, BenchConfig, SeedRun};
 use crate::blocks::{find_coal_loop, find_furnace_row, find_power_lab_block, occupied};
 use crate::goals::GoalSpec;
 use crate::search::{self, ScheduleDomain, SearchOptions, SearchResult};
@@ -23,7 +22,7 @@ use crate::sim::{Metal, RouteCache, SimResult, SimState, note, sim_bail};
 use crate::sites::{dist, extract_sites, footprint};
 use crate::types::{
     CoalLoop, FurnaceRow, Plan, Point, PowerLabBlock, Prototypes, SeedMap,
-    SeedResult, Sites, Tile,
+    Sites, Tile,
 };
 use super::opening::{OpeningProgress, OpeningTask, execute_open, ensure_stone_for, ensure_coal_for};
 pub use super::opening::{Ore, approach, loot_point, safe_stand, reachable, find_handmine_ore, HUGE_ROCK_TICKS, BIG_ROCK_TICKS, TREE_TICKS, HANDMINE_MIN_ORE};
@@ -39,14 +38,14 @@ pub const VERIFY_TICKS: i64 = 70000;
 /// Stall limit for headless verification runs.
 pub const VERIFY_STALL_TICKS: i64 = 1200;
 
-/// The Steel Axe% benchmark goal.
+/// The Steel Axe% benchmark goal, planned by the Macro+Micro planner.
 pub static SPEC: GoalSpec = GoalSpec {
     name: "steel-axe",
     goal: "research steel-axe",
     default_max_ticks: VERIFY_TICKS,
     default_headless_workers: 4,
     target_ticks: 12 * 3600,
-    run_seed,
+    run_seed: super::steel_axe_micro::run_seed,
 };
 
 /// Macro buildout configuration evaluated by the Level-2 schedule search.
@@ -859,50 +858,6 @@ pub fn replay_schedule(result: &ScheduleSearchResult, prototypes: &Prototypes, m
 /// Replay `result.tasks` with exact routing (no steps) to get the true simulated ticks.
 pub fn exact_replay_ticks(result: &ScheduleSearchResult, prototypes: &Prototypes) -> Option<i64> {
     search::exact_replay_ticks(result, prototypes)
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// Plans and the benchmark runner
-// ---------------------------------------------------------------------------------------------------------------
-
-/// Search the fastest Steel Axe% schedule for `seed_map` and replay it into a plan.
-pub fn build_steel_axe_plan(
-    seed_map: &SeedMap,
-    prototypes: &Prototypes,
-    beam_width: usize,
-    map_gen_settings: Option<Value>,
-    verbose: bool,
-) -> Result<(ScheduleSearchResult, Plan)> {
-    let search = optimize_steel_axe_schedule(seed_map, prototypes, beam_width, verbose)?;
-    let plan = replay_schedule(&search, prototypes, map_gen_settings)?;
-    Ok((search, plan))
-}
-
-/// Solve, validate, and (unless `config.skip_headless`) verify one corpus seed for the benchmark.
-pub fn run_seed(seed: u64, config: &BenchConfig) -> SeedRun {
-    let mut result = SeedResult::new(seed, "FAIL:inspect");
-    let mut stage = "inspect";
-    let outcome = (|| -> Result<Plan> {
-        let settings = bench::load_map_settings()?;
-        let seed_map = bench::cached_seed_map(seed, Some(&settings))?;
-
-        stage = "optimize";
-        let prototypes = Prototypes::shared()?;
-        let search = optimize_steel_axe_schedule(&seed_map, prototypes, config.beam_width, false)?;
-        result.est_ticks = Some(search.est_ticks);
-        stage = "replay";
-        let plan = replay_schedule(&search, prototypes, Some(settings))?;
-        result.steps = Some(plan.steps.len());
-
-        bench::check_plan(&plan, &seed_map, prototypes, config, VERIFY_STALL_TICKS, &mut result, &mut stage)?;
-        Ok(plan)
-    })();
-    if let Err(e) = &outcome {
-        result.status = format!("FAIL:{stage}");
-        result.reason = "RuntimeError".into();
-        result.detail = format!("{e:#}");
-    }
-    SeedRun { result, plan: outcome.ok() }
 }
 
 #[cfg(test)]

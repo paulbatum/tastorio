@@ -1687,8 +1687,8 @@ mod tests {
     /// aligned with the exported plan, and a report from an empty trace.
     #[test]
     fn replay_micro_predictions_on_corpus_seed() {
-        use crate::goals::steel_axe::SteelAxe;
-        use crate::goals::steel_axe_micro::{HybridOptions, SPEC, replay_schedule_sim, search_config_micro};
+        use crate::goals::steel_axe::{SPEC, SteelAxe};
+        use crate::goals::steel_axe_micro::{HybridOptions, replay_schedule_sim, search_config_micro};
         let seed = 346705522;
         let path = crate::bench::corpus_dir().join(format!("seed-{seed}.json"));
         let (Ok(p), true) = (Prototypes::shared(), path.exists()) else { return };

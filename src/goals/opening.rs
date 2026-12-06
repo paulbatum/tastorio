@@ -152,6 +152,14 @@ pub fn loot_point(sites: &Sites, wreck: &Wreck, toward: Point, prototypes: &Prot
     approach(sites, wreck.position)
 }
 
+/// [`loot_point`] on `sites`, moved to one clear on `sites_after` when a planned building covers it.
+pub fn loot_point_after(sites: &Sites, sites_after: &Sites, wreck: &Wreck, toward: Point, prototypes: &Prototypes) -> SimResult<Point> {
+    match loot_point(sites, wreck, toward, prototypes) {
+        Ok(lp) if sites_after.clear(lp) => Ok(lp),
+        _ => loot_point(sites_after, wreck, toward, prototypes),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Layout extraction
 // ---------------------------------------------------------------------------------------------------------------

@@ -242,17 +242,46 @@ fn solve_command(args: SolveArgs, goal: &GoalSpec, verbose: bool) -> Result<Exit
     if goal.name == gotlap::SPEC.name {
         let (search, plan) = gotlap::build_gotlap_plan(&seed_map, prototypes, args.beam_width, settings, verbose)?;
         let ticks = goal.default_max_ticks.min(search.est_ticks + search.est_ticks / 10 + 3600);
-        finish_solve(&args, "GOTLAP", search, plan, prototypes, &seed_map, ticks, gotlap::VERIFY_STALL_TICKS)
+        let summary = search_summary("GOTLAP", &search, &plan);
+        finish_solve(&args, &summary, plan, prototypes, &seed_map, ticks, gotlap::VERIFY_STALL_TICKS)
     } else {
-        let (search, plan) = steel_axe::build_steel_axe_plan(&seed_map, prototypes, args.beam_width, settings, verbose)?;
-        finish_solve(&args, "Steel Axe%", search, plan, prototypes, &seed_map, goal.default_max_ticks, steel_axe::VERIFY_STALL_TICKS)
+        let opts = steel_axe_micro::HybridOptions { verbose, ..steel_axe_micro::HybridOptions::new(args.beam_width) };
+        let (sched, profile) = steel_axe_micro::optimize_steel_axe_micro_profiled(&seed_map, prototypes, &opts)?;
+        let plan = steel_axe_micro::schedule_plan(&sched, prototypes, settings)?;
+        let summary = format!(
+            "Solved Steel Axe%: {} ({} steps, {} micro actions, est {} ticks = {:.1}s, {}/{} macro candidates feasible, {} + {} states expanded)",
+            sched.config,
+            plan.steps.len(),
+            sched.micro.len(),
+            sched.est_ticks,
+            sched.est_ticks as f64 / 60.0,
+            profile.feasible,
+            profile.configs,
+            profile.split_expanded[0],
+            profile.split_expanded[1]
+        );
+        finish_solve(&args, &summary, plan, prototypes, &seed_map, goal.default_max_ticks, steel_axe::VERIFY_STALL_TICKS)
     }
 }
 
-fn finish_solve<D: ScheduleDomain>(
+/// The summary line and task sequence of a macro-task schedule search.
+fn search_summary<D: ScheduleDomain>(name: &str, search: &SearchResult<D>, plan: &Plan) -> String {
+    let tasks: Vec<String> = search.tasks.iter().map(ToString::to_string).collect();
+    format!(
+        "Solved {name}: {} ({} steps, est {} ticks = {:.1}s, {} macro candidates, {} states expanded)\nTasks: {}",
+        search.config,
+        plan.steps.len(),
+        search.est_ticks,
+        search.est_ticks as f64 / 60.0,
+        search.candidates_evaluated,
+        search.states_expanded,
+        tasks.join(" -> ")
+    )
+}
+
+fn finish_solve(
     args: &SolveArgs,
-    name: &str,
-    search: SearchResult<D>,
+    summary: &str,
     plan: Plan,
     prototypes: &Prototypes,
     seed_map: &SeedMap,
@@ -263,17 +292,7 @@ fn finish_solve<D: ScheduleDomain>(
         eprintln!("plan failed validation");
         return Ok(ExitCode::FAILURE);
     }
-    println!(
-        "Solved {name}: {} ({} steps, est {} ticks = {:.1}s, {} macro candidates, {} states expanded)",
-        search.config,
-        plan.steps.len(),
-        search.est_ticks,
-        search.est_ticks as f64 / 60.0,
-        search.candidates_evaluated,
-        search.states_expanded
-    );
-    let tasks: Vec<String> = search.tasks.iter().map(ToString::to_string).collect();
-    println!("Tasks: {}", tasks.join(" -> "));
+    println!("{summary}");
     if let Some(out) = &args.out {
         plan.save(out)?;
         println!("{}", out.display());
@@ -303,12 +322,9 @@ fn trace_diff_command(args: TraceArgs) -> Result<ExitCode> {
     if args.goal.name == gotlap::SPEC.name {
         let result = gotlap::optimize_gotlap_schedule(&seed_map, prototypes, args.beam_width, true)?;
         compare_trace(&args, result, prototypes, settings, gotlap::VERIFY_STALL_TICKS)
-    } else if args.goal.name == steel_axe_micro::SPEC.name {
+    } else {
         let opts = steel_axe_micro::HybridOptions { verbose: true, ..steel_axe_micro::HybridOptions::new(args.beam_width) };
         let result = steel_axe_micro::optimize_steel_axe_micro(&seed_map, prototypes, &opts)?;
-        compare_trace(&args, result, prototypes, settings, steel_axe::VERIFY_STALL_TICKS)
-    } else {
-        let result = steel_axe::optimize_steel_axe_schedule(&seed_map, prototypes, args.beam_width, true)?;
         compare_trace(&args, result, prototypes, settings, steel_axe::VERIFY_STALL_TICKS)
     }
 }

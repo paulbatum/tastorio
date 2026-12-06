@@ -22,10 +22,9 @@ use serde_json::Value;
 
 use crate::bench::{self, BenchConfig, SeedRun};
 use crate::blocks::drill_output;
-use crate::goals::GoalSpec;
-use crate::goals::opening::{chop_tree, loot_wrecks, mine_big_rock, mine_huge_rock};
+use crate::goals::opening::{chop_tree, loot_point, loot_point_after, mine_big_rock, mine_huge_rock};
 use crate::goals::steel_axe::{
-    RED_CRAFT_TICKS, RED_LAB_TICKS, ScheduleConfig, SteelAxe, SteelAxeLayout, VERIFY_STALL_TICKS, VERIFY_TICKS,
+    RED_CRAFT_TICKS, RED_LAB_TICKS, SPEC, ScheduleConfig, SteelAxe, SteelAxeLayout, VERIFY_STALL_TICKS,
 };
 use crate::micro::{
     BillOfMaterials, MicroDomain, MicroSearchStats, SeedState, SharedCutoff, TimeBeamOptions, time_beam_search_shared,
@@ -37,16 +36,6 @@ use crate::sim::{
 };
 use crate::sites::{dist, walk_ticks};
 use crate::types::{DrillFurnaceSlot, EntityPlacement, Plan, Point, Prototypes, SeedMap, SeedResult};
-
-/// The Steel Axe% benchmark goal planned by the hybrid micro/macro planner.
-pub static SPEC: GoalSpec = GoalSpec {
-    name: "steel-axe-micro",
-    goal: "research steel-axe",
-    default_max_ticks: VERIFY_TICKS,
-    default_headless_workers: 4,
-    target_ticks: 12 * 3600,
-    run_seed,
-};
 
 /// Comment of the pause step closing a replayed schedule.
 pub const COMPLETE_PAUSE: &str = "Steel Axe% complete!";
@@ -719,7 +708,15 @@ fn execute<'a>(
             if st.wrecks & (1 << idx) != 0 {
                 sim_bail!("wreck {idx} already looted");
             }
-            loot_wrecks(sim, &l.sites, std::slice::from_ref(w), l.iron_slots[0].stand)?;
+            // Loot from the opening's point unless something built since covers it.
+            let toward = l.iron_slots[0].stand;
+            let lp = match loot_point(&l.sites, w, toward, sim.p) {
+                Ok(lp) if sim.clear(lp) => lp,
+                _ => loot_point_after(&l.sites, &l.sites_after, w, toward, sim.p)?,
+            };
+            sim.walk_to(lp, &note!(sim, "Walk to {}", w.name))?;
+            let plates = w.items["iron-plate"];
+            sim.take(w.position, "iron-plate", plates, "chest", &note!(sim, "Loot {plates} iron plates"));
             next.wrecks |= 1 << idx;
         }
         A::MineHugeRock { idx } => {
@@ -739,7 +736,11 @@ fn execute<'a>(
             next.big_mined |= 1 << idx;
         }
         A::ChopTree => {
-            let tree = chop_tree(sim, &l.base, &st.used_trees, false)?;
+            // Prefer trees inside the factory's walk grid; a remote grove is the only wood on some seeds.
+            let tree = match chop_tree(sim, &l.base, &st.used_trees, false) {
+                Ok(tree) => tree,
+                Err(_) => chop_tree(sim, &l.base, &st.used_trees, true)?,
+            };
             next.used_trees.push(tree);
         }
         A::MineOre { ore, count } => {
@@ -1588,7 +1589,7 @@ impl HybridOptions {
         split1.max_labels_per_key = 4;
         split1.completion_slack = 1200;
         split1.max_completions = 4;
-        split1.max_tick = 40_000;
+        split1.max_tick = 60_000;
         split1.max_expansions = 400_000;
         let mut split2 = TimeBeamOptions::new(beam_width.max(4) * 2);
         split2.bucket_ticks = 300;
@@ -2062,7 +2063,7 @@ mod tests {
     #[ignore = "solves all 10 default-corpus seeds; about a minute in release"]
     fn default_corpus_validates_offline() {
         let Ok(settings) = bench::load_map_settings() else { return };
-        let config = BenchConfig { goal: &SPEC, beam_width: 20, max_ticks: VERIFY_TICKS, skip_headless: true };
+        let config = BenchConfig { goal: &SPEC, beam_width: 20, max_ticks: SPEC.default_max_ticks, skip_headless: true };
         let mut failures = Vec::new();
         for seed in bench::DEFAULT_SEEDS {
             if bench::cached_seed_map(seed, Some(&settings)).is_err() {
@@ -2126,4 +2127,5 @@ mod tests {
         assert!(!actions.iter().any(|a| matches!(a, SteelAxeMicroAction::Craft { craft: 3..=7, .. })));
     }
 }
+
 
