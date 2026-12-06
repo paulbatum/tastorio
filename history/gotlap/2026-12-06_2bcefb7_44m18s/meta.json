@@ -1,0 +1,16 @@
+{
+  "goal": "gotlap",
+  "git_sha": "2bcefb7",
+  "dirty": false,
+  "date": "2026-12-06",
+  "factorio_version": "2.1.25",
+  "passed": 2,
+  "total": 2,
+  "median_ticks": 159526.5,
+  "min_ticks": 159518,
+  "max_ticks": 159535,
+  "prev_median_ticks": null,
+  "delta_ticks": null,
+  "reason": "first full pass",
+  "note": "Initial GOTLAP Stage 6 baseline"
+}

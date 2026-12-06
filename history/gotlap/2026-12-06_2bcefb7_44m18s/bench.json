@@ -1,0 +1,47 @@
+{
+  "goal": "gotlap",
+  "beam_width": 20,
+  "max_ticks": 216000,
+  "target_ticks": 144000,
+  "skip_headless": false,
+  "summary": {
+    "total": 2,
+    "passed": 2,
+    "validated_only": 0,
+    "median_ticks": 159526.5,
+    "min_ticks": 159518,
+    "max_ticks": 159535,
+    "under_target": 0,
+    "failures": {}
+  },
+  "results": [
+    {
+      "seed": 346705522,
+      "status": "PASS",
+      "reason": "",
+      "detail": "",
+      "est_ticks": 159216,
+      "real_ticks": 159518,
+      "steps": 4670,
+      "validation_warnings": 0,
+      "validation_errors": 0,
+      "headless_warnings": 0,
+      "headless_errors": 0,
+      "wall_seconds": 176.567
+    },
+    {
+      "seed": 3210708451,
+      "status": "PASS",
+      "reason": "",
+      "detail": "",
+      "est_ticks": 159152,
+      "real_ticks": 159535,
+      "steps": 4614,
+      "validation_warnings": 0,
+      "validation_errors": 0,
+      "headless_warnings": 0,
+      "headless_errors": 0,
+      "wall_seconds": 176.139
+    }
+  ]
+}
