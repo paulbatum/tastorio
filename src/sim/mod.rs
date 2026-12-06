@@ -17,6 +17,32 @@ use crate::sites::{PoiRouter, WalkMap, dist, walk_path, walk_ticks};
 use crate::trace_diff::StepRecorder;
 use crate::types::{CoalLoop, DrillFurnaceSlot, EntityPlacement, Plan, Point, Prototypes, Sites, Step, StepKind, Tile};
 
+mod factory;
+pub use factory::*;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SimConfig {
+    pub trickle_all: bool,
+    pub strict_crafting: bool,
+    pub slot_limit: Option<i64>,
+    pub split_smelter_fuel: bool,
+    pub coal_saturation: bool,
+    pub non_blocking_items: &'static [&'static str],
+}
+
+impl SimConfig {
+    pub const GOTLAP: Self = Self {
+        trickle_all: true,
+        strict_crafting: true,
+        slot_limit: Some(70),
+        split_smelter_fuel: true,
+        coal_saturation: true,
+        non_blocking_items: &["rail"],
+    };
+}
+
+pub const PENDING_GUARD: i64 = 300;
+
 pub const SAFETY: i64 = 24; // tick buffer for plate/craft readiness
 /// Conservative burn ticks per fuel item (real drill: 1600t, furnace: 2667t).
 pub const FUEL_TICKS_COAL: i64 = 1520;
@@ -102,6 +128,41 @@ pub fn reach_entry_distance(path: &[Point], target: Point, radius: f64) -> Optio
 // Machines
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Cumulative fuel inserts minus the minimum burn implied by observed production.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FuelBounds {
+    pub put: i64,
+    pub per_unit_milli: i64,
+}
+
+impl FuelBounds {
+    pub fn content_hi(&self, produced_lo: i64) -> i64 {
+        (self.put - produced_lo * self.per_unit_milli / 1000).max(0)
+    }
+
+    fn room(&self, produced_lo: i64) -> i64 {
+        (45 - self.content_hi(produced_lo)).max(0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FuelBounds2 {
+    pub drill: FuelBounds,
+    pub furnace: FuelBounds,
+}
+
+impl FuelBounds2 {
+    pub fn new(put: i64) -> Self {
+        Self { drill: FuelBounds { put, per_unit_milli: 150 }, furnace: FuelBounds { put, per_unit_milli: 72 } }
+    }
+
+    fn top_up(&self, sm: &Smelter, requested: i64) -> (i64, i64) {
+        let drill = requested.min(self.drill.room(sm.drill_produced));
+        let furnace = ((3 * requested + 4) / 5).min(self.furnace.room(sm.produced_total));
+        (drill, furnace)
+    }
+}
+
 /// A burner drill feeding a stone furnace, optionally topped up with hand-mined ore.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Smelter {
@@ -116,11 +177,15 @@ pub struct Smelter {
     /// Hand-fed ore not yet smelted.
     pub extra_ore: i64,
     pub produced_total: i64,
+    /// Plates made without hand-fed ore establish a lower bound on drill work.
+    drill_produced: i64,
+    /// Enables backfilling the fuel bounds even when no plan steps were recorded.
+    drill_fuel_put: i64,
 }
 
 impl Smelter {
     pub fn new(slot: DrillFurnaceSlot, item: &'static str, last_tick: i64, fuel_until: i64) -> Self {
-        Self { slot, item, last_tick, fuel_until, stored: 0, acc: 0, extra_ore: 0, produced_total: 0 }
+        Self { slot, item, last_tick, fuel_until, stored: 0, acc: 0, extra_ore: 0, produced_total: 0, drill_produced: 0, drill_fuel_put: 0 }
     }
 
     pub fn advance(&mut self, now: i64) {
@@ -145,6 +210,7 @@ impl Smelter {
                 self.acc = total.rem_euclid(SMELT_TICKS_DRILL);
                 t = end;
                 made = total.div_euclid(SMELT_TICKS_DRILL).min(OUTPUT_CAP - self.stored);
+                self.drill_produced += made;
             }
             self.stored += made;
             self.produced_total += made;
@@ -174,6 +240,7 @@ impl Smelter {
     pub fn refuel(&mut self, now: i64, amount: i64, fuel_item: &str) {
         self.advance(now);
         self.fuel_until = self.fuel_until.max(now) + amount * fuel_ticks(fuel_item);
+        self.drill_fuel_put += amount;
     }
 
     pub fn put_ore(&mut self, now: i64, count: i64) {
@@ -199,6 +266,11 @@ impl CoalLoopState<'_> {
     pub fn total_available(&self, now: i64) -> i64 {
         (0..self.coal_loop.drills.len()).map(|i| self.available(i, now)).sum()
     }
+}
+
+/// Stock re-accrues only from the preceding take (time spent at the cap is lost).
+fn saturated_stock((stock, tick): (i64, i64), now: i64) -> i64 {
+    (stock + (now - tick).max(0) / 300).min(46)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -405,6 +477,13 @@ impl<'a> Inventory<'a> {
         }
     }
 
+    pub fn slots(&self, p: &Prototypes) -> i64 {
+        self.0.iter().filter(|(_, count)| *count > 0).map(|&(item, count)| {
+            let stack = p.items.get(item).map_or(1, |i| i.stack_size.max(1));
+            1 + (count - 1) / stack
+        }).sum()
+    }
+
     /// Positive counts, sorted by item.
     pub fn positive(&self) -> Vec<(&'a str, i64)> {
         let mut v: Vec<_> = self.0.iter().copied().filter(|e| e.1 > 0).collect();
@@ -416,6 +495,8 @@ impl<'a> Inventory<'a> {
 /// Stateful TAS compiler tracking simulated tick, inventory, crafts, and machine production.
 #[derive(Debug, Clone)]
 pub struct SimState<'a> {
+    pub cfg: SimConfig,
+    pub factory: Option<Box<Factory<'a>>>,
     pub sites: &'a Sites,
     pub p: &'a Prototypes,
     pub route_cache: &'a RouteCache,
@@ -464,6 +545,8 @@ impl<'a> SimState<'a> {
             inv.add(item, n);
         }
         Self {
+            cfg: SimConfig::default(),
+            factory: None,
             sites,
             p: prototypes,
             route_cache,
@@ -510,6 +593,8 @@ impl<'a> SimState<'a> {
 
     fn clone_shallow(&self) -> Self {
         Self {
+            cfg: self.cfg,
+            factory: self.factory.clone(),
             sites: self.sites,
             p: self.p,
             route_cache: self.route_cache,
@@ -608,6 +693,9 @@ impl<'a> SimState<'a> {
     // --- Character -------------------------------------------------------------------------------------------
 
     pub fn sync_crafts(&mut self) {
+        if self.factory.as_ref().is_some_and(|f| f.research.is_some()) {
+            self.advance_research(self.tick);
+        }
         if let Some(t) = self.tracer.as_deref_mut() {
             t.close_open(self.tick);
         }
@@ -624,6 +712,12 @@ impl<'a> SimState<'a> {
             } else {
                 i += 1;
             }
+        }
+    }
+
+    pub fn wait_until(&mut self, tick: i64, comment: &str) {
+        if tick > self.tick {
+            self.wait(tick - self.tick, comment);
         }
     }
 
@@ -760,9 +854,31 @@ impl<'a> SimState<'a> {
             return Ok(());
         }
         self.sync_crafts();
-        let dur_ticks = self.consume_for_craft(recipe, count)?;
+        if self.cfg.strict_crafting {
+            self.check_handcraft(recipe)?;
+            self.wait_for_pending_ingredients(recipe);
+        }
+        let mut leftovers = Vec::new();
+        let original_inv = (self.cfg.strict_crafting || self.cfg.slot_limit.is_some()).then(|| self.inv.clone());
+        let dur_ticks = match self.consume_for_craft(recipe, count, &mut leftovers) {
+            Ok(ticks) => ticks,
+            Err(err) => {
+                if let Some(inv) = original_inv { self.inv = inv; }
+                return Err(err);
+            }
+        };
         let p = self.p;
         let r = &p.recipes[recipe];
+        let (prod_item, prod_amt) = (r.products[0].0.as_str(), r.products[0].1 as i64);
+        if self.cfg.slot_limit.is_some() {
+            leftovers.push((prod_item, prod_amt * count));
+            let room = self.check_inventory_additions(&leftovers);
+            leftovers.pop();
+            if let Err(err) = room {
+                self.inv = original_inv.unwrap();
+                return Err(err);
+            }
+        }
         if self.record_steps {
             let mut s = Self::step(StepKind::Craft, comment);
             s.recipe = Some(r.name.clone());
@@ -772,9 +888,8 @@ impl<'a> SimState<'a> {
         self.tick += 1;
         let start = self.craft_end.max(self.tick);
         self.craft_end = start + dur_ticks;
-        let (prod_item, prod_amt) = (r.products[0].0.as_str(), r.products[0].1 as i64);
-        if count > 1 && recipe == "automation-science-pack" {
-            // Factorio crafts all intermediate gears first, then finishes 1 pack every `unit_ticks`.
+        if count > 1 && (self.cfg.trickle_all || recipe == "automation-science-pack") {
+            // The queue crafts all intermediates before the final products.
             let unit_ticks = (r.energy * 60.0).ceil() as i64 + 1;
             let sub_ticks = dur_ticks - unit_ticks * count;
             for i in 1..=count {
@@ -783,11 +898,51 @@ impl<'a> SimState<'a> {
         } else {
             self.pending.push((self.craft_end + SAFETY, prod_item, prod_amt * count));
         }
+        self.pending.extend(leftovers.into_iter().map(|(item, n)| (self.craft_end + SAFETY, item, n)));
         Ok(())
     }
 
+    fn check_handcraft(&self, recipe: &str) -> SimResult<()> {
+        if !self.p.handcraftable(recipe) {
+            sim_bail!("{recipe} is not hand-craftable");
+        }
+        if self.unlock_tick(recipe).is_none_or(|t| t > self.tick) {
+            sim_bail!("{recipe} is locked at tick {}", self.tick);
+        }
+        Ok(())
+    }
+
+    fn wait_for_pending_ingredients(&mut self, recipe: &str) {
+        if self.pending.is_empty() {
+            return;
+        }
+        fn collect<'a>(p: &'a Prototypes, recipe: &str, items: &mut FxHashSet<&'a str>) {
+            if let Some(r) = p.recipes.get(recipe) {
+                for (ingredient, _) in &r.ingredients {
+                    if items.insert(ingredient) && p.handcraftable(ingredient) {
+                        collect(p, ingredient, items);
+                    }
+                }
+            }
+        }
+
+        // Branches share immutable recipe trees and copy the cache only on first use of a recipe.
+        let cache = &mut self.factory.get_or_insert_with(Box::default).ingredients;
+        if !cache.contains_key(recipe) {
+            let mut items = FxHashSet::default();
+            collect(self.p, recipe, &mut items);
+            Arc::make_mut(cache).insert(self.p.recipes[recipe].name.as_str(), Arc::new(items));
+        }
+        let ingredients = cache[recipe].clone();
+        while let Some((ready, item, _)) = self.pending.iter().copied().find(|&(t, item, _)| {
+            t > self.tick && t - self.tick <= PENDING_GUARD && ingredients.contains(item)
+        }) {
+            self.wait_until(ready, &note!(self, "Wait for queued {item} before crafting {recipe}"));
+        }
+    }
+
     /// Deduct ingredients (hand-crafting intermediates as Factorio does) and return total crafting ticks.
-    fn consume_for_craft(&mut self, recipe: &str, count: i64) -> SimResult<i64> {
+    fn consume_for_craft(&mut self, recipe: &str, count: i64, leftovers: &mut Vec<(&'a str, i64)>) -> SimResult<i64> {
         let p = self.p;
         let Some(r) = p.recipes.get(recipe) else { sim_bail!("unknown recipe {recipe}") };
         let mut total_ticks = ((r.energy * 60.0).ceil() as i64 + 1) * count; // +1 tick per craft in 2.1's queue
@@ -805,10 +960,17 @@ impl<'a> SimState<'a> {
             };
             let sub_prod = sub.products[0].1 as i64;
             let sub_times = (short + sub_prod - 1) / sub_prod;
-            total_ticks += self.consume_for_craft(ing, sub_times)?;
+            if self.cfg.strict_crafting {
+                self.check_handcraft(ing)?;
+            }
+            total_ticks += self.consume_for_craft(ing, sub_times, leftovers)?;
             let leftover = sub_times * sub_prod - short;
             if leftover > 0 {
-                self.inv.add(ing, leftover);
+                if self.cfg.strict_crafting {
+                    leftovers.push((ing, leftover));
+                } else {
+                    self.inv.add(ing, leftover);
+                }
             }
         }
         Ok(total_ticks)
@@ -875,10 +1037,12 @@ impl<'a> SimState<'a> {
         }
         self.inv.add(item, -1);
         self.tick += 1;
-        let mut all: Vec<Tile> = self.built.iter().copied().chain(tiles).collect();
-        all.sort();
-        all.dedup();
-        self.built = Arc::from(all);
+        if !self.cfg.non_blocking_items.contains(&item) {
+            let mut all: Vec<Tile> = self.built.iter().copied().chain(tiles).collect();
+            all.sort();
+            all.dedup();
+            self.built = Arc::from(all);
+        }
         self.sync_crafts();
         Ok(())
     }
@@ -915,10 +1079,58 @@ impl<'a> SimState<'a> {
         Ok(())
     }
 
-    pub fn take(&mut self, pos: Point, item: &str, amount: i64, inventory: &str, comment: &str) {
-        if amount <= 0 {
-            return;
+
+    fn inventory_with_pending(&self) -> Inventory<'a> {
+        let mut inv = self.inv.clone();
+        for &(_, item, count) in &self.pending {
+            inv.add(item, count);
         }
+        inv
+    }
+
+    pub fn slots_with_pending(&self) -> i64 {
+        self.inventory_with_pending().slots(self.p)
+    }
+
+    fn check_inventory_additions(&self, additions: &[(&str, i64)]) -> SimResult<()> {
+        if let Some(limit) = self.cfg.slot_limit {
+            let mut inv = self.inventory_with_pending();
+            for &(item, count) in additions {
+                inv.add(self.intern(item), count);
+            }
+            let slots = inv.slots(self.p);
+            if slots > limit {
+                sim_bail!("inventory would use {slots} slots (limit {limit})");
+            }
+        }
+        Ok(())
+    }
+
+    // Legacy opening tasks call take/mine as infallible actions. Preserve a failure until
+    // the search checks the task, even if a later put in that same task frees a slot.
+    fn remember_inventory_result(&mut self, result: SimResult<()>) {
+        if let Err(error) = result {
+            self.factory.get_or_insert_with(Box::default).inventory_error.get_or_insert(error);
+        }
+    }
+
+    pub(crate) fn check_task_inventory(&self) -> SimResult<()> {
+        match self.factory.as_ref().and_then(|f| f.inventory_error.as_ref()) {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    pub fn take(&mut self, pos: Point, item: &str, amount: i64, inventory: &str, comment: &str) {
+        let result = self.try_take(pos, item, amount, inventory, comment);
+        self.remember_inventory_result(result);
+    }
+
+    pub fn try_take(&mut self, pos: Point, item: &str, amount: i64, inventory: &str, comment: &str) -> SimResult<()> {
+        if amount <= 0 {
+            return Ok(());
+        }
+        self.check_inventory_additions(&[(item, amount)])?;
         self.reach_at(pos, 0);
         if self.record_steps {
             let mut s = Self::step_at(StepKind::Take, pos, comment);
@@ -931,10 +1143,12 @@ impl<'a> SimState<'a> {
         self.inv.add(item, amount);
         self.tick += 1;
         self.sync_crafts();
+        Ok(())
     }
 
     /// Take every `item` (no amount) so the real inventory is always >= the simulated `conservative_amt`.
-    pub fn take_all(&mut self, pos: Point, item: &str, conservative_amt: i64, inventory: &str, comment: &str) {
+    pub fn take_all(&mut self, pos: Point, item: &str, conservative_amt: i64, inventory: &str, comment: &str) -> SimResult<()> {
+        self.check_inventory_additions(&[(item, conservative_amt)])?;
         self.reach_at(pos, 0);
         if self.record_steps {
             let mut s = Self::step_at(StepKind::Take, pos, comment);
@@ -946,9 +1160,16 @@ impl<'a> SimState<'a> {
         self.inv.add(item, conservative_amt);
         self.tick += 1;
         self.sync_crafts();
+        Ok(())
     }
 
     pub fn mine_entity(&mut self, pos: Point, ticks: i64, yields: &[(&str, i64)], comment: &str) {
+        let result = self.try_mine_entity(pos, ticks, yields, comment);
+        self.remember_inventory_result(result);
+    }
+
+    pub fn try_mine_entity(&mut self, pos: Point, ticks: i64, yields: &[(&str, i64)], comment: &str) -> SimResult<()> {
+        self.check_inventory_additions(yields)?;
         self.arrive();
         if self.record_steps {
             let mut s = Self::step_at(StepKind::Mine, pos, comment);
@@ -961,12 +1182,19 @@ impl<'a> SimState<'a> {
             self.inv.add(item, amt);
         }
         self.sync_crafts();
+        Ok(())
     }
 
     pub fn mine_ore(&mut self, pos: Point, count: i64, ticks_per_ore: i64, item: &str, comment: &str) {
+        let result = self.try_mine_ore(pos, count, ticks_per_ore, item, comment);
+        self.remember_inventory_result(result);
+    }
+
+    pub fn try_mine_ore(&mut self, pos: Point, count: i64, ticks_per_ore: i64, item: &str, comment: &str) -> SimResult<()> {
         if count <= 0 {
-            return;
+            return Ok(());
         }
+        self.check_inventory_additions(&[(item, count)])?;
         self.arrive();
         if self.record_steps {
             let mut s = Self::step_at(StepKind::Mine, pos, comment);
@@ -977,6 +1205,7 @@ impl<'a> SimState<'a> {
         let item = self.intern(item);
         self.inv.add(item, count);
         self.sync_crafts();
+        Ok(())
     }
 
     pub fn set_tech(&mut self, tech: &'static str, comment: &str) {
@@ -1007,6 +1236,17 @@ impl<'a> SimState<'a> {
 
     // --- Machines --------------------------------------------------------------------------------------------
 
+    /// Activate split refuelling, including smelters placed by a shared opening.
+    pub fn enable_fuel_bounds(&mut self) {
+        self.cfg.split_smelter_fuel = true;
+        let factory = self.factory.get_or_insert_with(Box::default);
+        for (bounds, smelters) in factory.smelter_fuel.iter_mut().zip([&self.iron_smelters, &self.copper_smelters]) {
+            for sm in &smelters[bounds.len()..] {
+                bounds.push(FuelBounds2::new(sm.drill_fuel_put));
+            }
+        }
+    }
+
     pub fn place_smelter(
         &mut self,
         slot: &DrillFurnaceSlot,
@@ -1015,6 +1255,9 @@ impl<'a> SimState<'a> {
         label: &str,
         fuel_item: &str,
     ) -> SimResult<()> {
+        if self.cfg.split_smelter_fuel && !(0..=45).contains(&fuel_amount) {
+            sim_bail!("initial smelter fuel must fit the 45-item limit");
+        }
         self.ensure_stand(slot.stand, slot.drill, &note!(self, "Walk to {label}"))?;
         let drill = EntityPlacement { item: "burner-mining-drill".into(), position: slot.drill, direction: Some(slot.direction) };
         self.build(&drill, &note!(self, "Place {label} drill"))?;
@@ -1023,8 +1266,12 @@ impl<'a> SimState<'a> {
         self.put(slot.drill, fuel_item, fuel_amount, "fuel", &note!(self, "Fuel {label} drill"))?;
         self.put(slot.furnace, fuel_item, fuel_amount, "fuel", &note!(self, "Fuel {label} furnace"))?;
         // First ore takes 240 ticks + 192 ticks to smelt: count plates from tick + 192 + SAFETY.
-        let sm = Smelter::new(slot.clone(), metal.plate(), self.tick + 192 + SAFETY, self.tick + fuel_amount * fuel_ticks(fuel_item));
+        let mut sm = Smelter::new(slot.clone(), metal.plate(), self.tick + 192 + SAFETY, self.tick + fuel_amount * fuel_ticks(fuel_item));
+        sm.drill_fuel_put = fuel_amount;
         self.smelters_mut(metal).push(sm);
+        if self.cfg.split_smelter_fuel {
+            self.enable_fuel_bounds();
+        }
         Ok(())
     }
 
@@ -1051,6 +1298,9 @@ impl<'a> SimState<'a> {
     ) -> SimResult<i64> {
         let item = metal.plate();
         let mut total = 0;
+        if self.cfg.split_smelter_fuel {
+            self.enable_fuel_bounds();
+        }
         for i in 0..self.smelters(metal).len() {
             if let Some(stop) = stop_at
                 && self.inv.get(item) >= stop
@@ -1061,8 +1311,16 @@ impl<'a> SimState<'a> {
             let tick = self.tick;
             let avail = self.smelters_mut(metal)[i].available(tick);
             let fuel_until = self.smelters(metal)[i].fuel_until;
-            let need_fuel =
-                refuel_coal > 0 && fuel_until - self.tick < 2500 && self.inv.get("coal") - reserve_coal >= 2 * refuel_coal;
+            let (drill_coal, furnace_coal, threshold) = if self.cfg.split_smelter_fuel {
+                let bounds = self.factory.as_ref().unwrap().smelter_fuel[metal as usize][i];
+                let (d, f) = bounds.top_up(&self.smelters(metal)[i], refuel_coal.max(0));
+                (d, f, 4000)
+            } else {
+                (refuel_coal, refuel_coal, 2500)
+            };
+            let need_fuel = drill_coal + furnace_coal > 0
+                && fuel_until - self.tick < threshold
+                && self.inv.get("coal") - reserve_coal >= drill_coal + furnace_coal;
             let min_take = if refuel_coal > 0 { 3 } else { 1 };
             if avail < min_take && !need_fuel {
                 continue;
@@ -1077,7 +1335,7 @@ impl<'a> SimState<'a> {
             }
             if avail >= min_take {
                 let comment = note!(self, "Take {item} (~{avail}+)");
-                self.take_all(slot.furnace, item, avail, "output", &comment);
+                self.take_all(slot.furnace, item, avail, "output", &comment)?;
                 let tick = self.tick;
                 let sm = &mut self.smelters_mut(metal)[i];
                 let stored = sm.stored;
@@ -1085,10 +1343,17 @@ impl<'a> SimState<'a> {
                 total += avail;
             }
             if need_fuel {
-                self.put(slot.drill, "coal", refuel_coal, "fuel", "Refuel drill")?;
-                self.put(slot.furnace, "coal", refuel_coal, "fuel", "Refuel furnace")?;
+                self.put(slot.drill, "coal", drill_coal, "fuel", "Refuel drill")?;
+                self.put(slot.furnace, "coal", furnace_coal, "fuel", "Refuel furnace")?;
                 let tick = self.tick;
-                self.smelters_mut(metal)[i].refuel(tick, refuel_coal, "coal");
+                if drill_coal > 0 {
+                    self.smelters_mut(metal)[i].refuel(tick, drill_coal, "coal");
+                }
+                if self.cfg.split_smelter_fuel {
+                    let bounds = &mut self.factory.as_mut().unwrap().smelter_fuel[metal as usize][i];
+                    bounds.drill.put += drill_coal;
+                    bounds.furnace.put += furnace_coal;
+                }
             }
             if let Some(stop) = stop_at
                 && self.inv.get(item) >= stop
@@ -1100,21 +1365,54 @@ impl<'a> SimState<'a> {
         Ok(total)
     }
 
-    pub fn harvest_coal_loop(&mut self) -> SimResult<i64> {
-        let Some(cs) = &self.coal_state else { return Ok(0) };
-        if cs.total_available(self.tick) <= 0 {
-            return Ok(0);
+    fn extra_loop_count(&self) -> usize {
+        self.factory.as_ref().map_or(0, |factory| factory.extra_coal_loops.len())
+    }
+
+    fn coal_loop_state(&self, l: usize) -> Option<&CoalLoopState<'a>> {
+        if l == 0 { self.coal_state.as_ref() } else { self.factory.as_ref()?.extra_coal_loops.get(l - 1) }
+    }
+
+    fn loop_stock(&self, l: usize, i: usize) -> i64 {
+        if self.cfg.coal_saturation {
+            saturated_stock(self.factory.as_ref().unwrap().loop_sat[l][i], self.tick)
+        } else {
+            self.coal_loop_state(l).unwrap().available(i, self.tick)
         }
-        let coal_loop = cs.coal_loop;
-        self.walk_to(coal_loop.stand, "Walk to coal loop")?;
+    }
+
+    pub fn harvest_coal_loop(&mut self) -> SimResult<i64> {
         let mut gained = 0;
-        for (i, d) in coal_loop.drills.iter().enumerate() {
-            self.reach_at(d.position, 0);
-            let avail = self.coal_state.as_ref().unwrap().available(i, self.tick);
-            if avail > 0 {
+        for l in 0..=self.extra_loop_count() {
+            let Some(cs) = self.coal_loop_state(l) else { continue };
+            let coal_loop = cs.coal_loop;
+            if self.cfg.coal_saturation && self.factory.as_ref().and_then(|f| f.loop_sat.get(l)).is_none_or(Vec::is_empty) {
+                let stock = cs.taken.iter().map(|&taken| (0, if taken == 0 { cs.start_tick + 300 } else { self.tick })).collect();
+                let sat = &mut self.factory.get_or_insert_with(Box::default).loop_sat;
+                if sat.len() <= l {
+                    sat.resize_with(l + 1, Vec::new);
+                }
+                sat[l] = stock;
+            }
+            let total: i64 = (0..coal_loop.drills.len()).map(|i| self.loop_stock(l, i)).sum();
+            if total < if l == 0 { 1 } else { 8 } {
+                continue;
+            }
+            self.walk_to(coal_loop.stand, "Walk to coal loop")?;
+            for (i, d) in coal_loop.drills.iter().enumerate() {
+                self.reach_at(d.position, 0);
+                let avail = self.loop_stock(l, i);
+                if avail == 0 {
+                    continue;
+                }
                 let comment = note!(self, "Take {avail} coal from coal loop");
-                self.take(d.position, "coal", avail, "fuel", &comment);
-                self.coal_state.as_mut().unwrap().taken[i] += avail;
+                let take_tick = self.tick;
+                self.try_take(d.position, "coal", avail, "fuel", &comment)?;
+                if self.cfg.coal_saturation {
+                    self.factory.as_mut().unwrap().loop_sat[l][i] = (0, take_tick);
+                }
+                let cs = if l == 0 { self.coal_state.as_mut().unwrap() } else { &mut self.factory.as_mut().unwrap().extra_coal_loops[l - 1] };
+                cs.taken[i] += avail;
                 gained += avail;
             }
         }
@@ -1136,7 +1434,7 @@ impl<'a> SimState<'a> {
             let avail = self.stone_drills[i].available(self.tick);
             if avail > 0 {
                 let comment = note!(self, "Take {avail} stone");
-                self.take(chest, "stone", avail, "chest", &comment);
+                self.try_take(chest, "stone", avail, "chest", &comment)?;
                 self.stone_drills[i].taken += avail;
                 gained += avail;
             }
@@ -1161,7 +1459,7 @@ impl<'a> SimState<'a> {
             if self.inv.get("coal") >= need {
                 return Ok(());
             }
-            if self.coal_state.is_none() {
+            if self.coal_state.is_none() && self.extra_loop_count() == 0 {
                 sim_bail!("need {need} coal before coal loop is built (have {})", self.inv.get("coal"));
             }
             self.wait(320, "Wait for coal loop");
@@ -1194,8 +1492,10 @@ impl<'a> SimState<'a> {
             if self.inv.get(item) >= target_inv {
                 return Ok(());
             }
-            if refuel_coal > 0 && self.coal_state.is_some() {
-                let low = self.smelters(metal).iter().filter(|sm| sm.fuel_until - self.tick < 2500).count() as i64;
+            let has_coal_loop = self.coal_state.is_some() || self.extra_loop_count() > 0;
+            if refuel_coal > 0 && has_coal_loop {
+                let threshold = if self.cfg.split_smelter_fuel { 4000 } else { 2500 };
+                let low = self.smelters(metal).iter().filter(|sm| sm.fuel_until - self.tick < threshold).count() as i64;
                 if low > 0 && self.inv.get("coal") < 2 * refuel_coal * low {
                     self.ensure_coal(60.min(2 * refuel_coal * low))?;
                 }
@@ -1209,7 +1509,7 @@ impl<'a> SimState<'a> {
             let tick = self.tick;
             let active: Vec<&Smelter> = self.smelters(metal).iter().filter(|sm| sm.fuel_until > tick + 400).collect();
             if active.is_empty() {
-                if self.coal_state.is_some() {
+                if has_coal_loop {
                     self.ensure_coal(8.max(2 * 4.max(refuel_coal)))?;
                     self.harvest_smelters(metal, 4.max(refuel_coal), None, 0)?;
                     continue;
@@ -1342,6 +1642,80 @@ mod tests {
     }
 
     #[test]
+    fn fuel_bounds_cap_puts() {
+        let mut sm = smelter(100_000);
+        let b = FuelBounds2::new(45);
+        assert_eq!(b.top_up(&sm, 8), (0, 0));
+        sm.put_ore(0, 30);
+        sm.advance(30 * SMELT_TICKS_ORE);
+        assert_eq!(b.top_up(&sm, 8), (0, 2), "hand-fed plates only establish furnace burn");
+        sm.advance(30 * SMELT_TICKS_ORE + 20 * SMELT_TICKS_DRILL);
+        assert_eq!(b.top_up(&sm, 8), (3, 3));
+        assert_eq!(FuelBounds2::new(1).top_up(&sm, 8), (8, 5));
+    }
+
+    #[test]
+    fn split_fuel_backfills_opening_and_preserves_reserve() {
+        let Some(f) = fixture() else { return };
+        for record in [false, true] {
+            let mut s = f.state(record);
+            s.place_smelter(&f.sites().iron_slots[0], Metal::Iron, 2, "iron", "coal").unwrap();
+            s.enable_fuel_bounds();
+            let fuel_until = s.iron_smelters[0].fuel_until;
+            s.inv.set("coal", 17);
+            s.harvest_smelters(Metal::Iron, 8, None, 5).unwrap();
+            assert_eq!(s.iron_smelters[0].fuel_until, fuel_until);
+            s.harvest_smelters(Metal::Iron, 8, None, 4).unwrap();
+            let b = s.factory.as_ref().unwrap().smelter_fuel[0][0];
+            assert_eq!((b.drill.put, b.furnace.put), (10, 7));
+            assert_eq!(s.iron_smelters[0].fuel_until, fuel_until + 8 * FUEL_TICKS_COAL);
+            assert_eq!(s.inv.get("coal"), 4);
+        }
+    }
+
+    fn test_loop(position: Point) -> CoalLoop {
+        let drill = EntityPlacement { item: "burner-mining-drill".into(), position, direction: None };
+        CoalLoop { stand: pt(0.0, 0.0), drills: vec![drill], distance: 0.0 }
+    }
+
+    #[test]
+    fn coal_loop_saturation_after_take() {
+        let Some(f) = fixture() else { return };
+        let coal_loop = test_loop(pt(1.0, 1.0));
+        let mut s = f.state(true);
+        s.cfg.coal_saturation = true;
+        s.coal_state = Some(CoalLoopState { coal_loop: &coal_loop, start_tick: 0, taken: vec![0] });
+        s.tick = 599;
+        assert_eq!(s.harvest_coal_loop().unwrap(), 0);
+        s.tick = 80_000;
+        assert_eq!(s.harvest_coal_loop().unwrap(), 46);
+        assert_eq!(s.harvest_coal_loop().unwrap(), 0);
+        s.tick = 80_300;
+        assert_eq!(s.harvest_coal_loop().unwrap(), 1);
+    }
+
+    #[test]
+    fn extra_coal_loops_harvested() {
+        let Some(f) = fixture() else { return };
+        let primary = test_loop(pt(1.0, 1.0));
+        let extra = test_loop(pt(2.0, 1.0));
+        let mut s = f.state(true);
+        s.cfg.coal_saturation = true;
+        s.tick = 2700;
+        s.coal_state = Some(CoalLoopState { coal_loop: &primary, start_tick: s.tick, taken: vec![0] });
+        s.factory.get_or_insert_with(Box::default).extra_coal_loops.push(CoalLoopState {
+            coal_loop: &extra, start_tick: 0, taken: vec![0],
+        });
+        assert_eq!(s.harvest_coal_loop().unwrap(), 8);
+        s.coal_state = None;
+        s.tick = 4800;
+        assert_eq!(s.harvest_coal_loop().unwrap(), 0, "extra loop below the eight-coal threshold");
+        let before = s.inv.get("coal");
+        s.ensure_coal(before + 8).unwrap();
+        assert_eq!(s.inv.get("coal"), before + 8);
+    }
+
+    #[test]
     fn smelter_drill_rate_and_partial_progress() {
         let mut sm = smelter(100_000);
         assert_eq!(sm.available(SMELT_TICKS_DRILL * 3 - 1), 2);
@@ -1412,12 +1786,12 @@ mod tests {
         assert!((reach_entry_distance(&corner, pt(30.0, 10.0), 10.0).unwrap() - expect).abs() < 1e-9);
     }
 
-    struct Fixture {
+    pub(super) struct Fixture {
         p: &'static Prototypes,
         cache: RouteCache,
     }
 
-    fn fixture() -> Option<Fixture> {
+    pub(super) fn fixture() -> Option<Fixture> {
         let p = Prototypes::shared().ok()?;
         let sites = Arc::new(extract_sites(&mini_map(), p));
         Some(Fixture { p, cache: RouteCache::new(sites, None, p.character.running_speed) })
@@ -1428,7 +1802,7 @@ mod tests {
             &self.cache.sites
         }
 
-        fn state(&self, record_steps: bool) -> SimState<'_> {
+        pub(super) fn state(&self, record_steps: bool) -> SimState<'_> {
             let mut s = SimState::new(&self.cache, self.p, record_steps, false);
             s.inv.add("coal", 40);
             s.inv.add("iron-plate", 30);
@@ -1485,6 +1859,132 @@ mod tests {
     }
 
     #[test]
+    fn default_config_is_steel_axe_model() {
+        let Some(f) = fixture() else { return };
+        let s = f.state(false);
+        assert_eq!(s.cfg, SimConfig {
+            trickle_all: false, strict_crafting: false, slot_limit: None,
+            split_smelter_fuel: false, coal_saturation: false, non_blocking_items: &[],
+        });
+        assert!(s.factory.is_none());
+    }
+
+    #[test]
+    fn trickle_all_inserter_timings() {
+        let Some(f) = fixture() else { return };
+        let mut s = f.state(false);
+        s.cfg = SimConfig::GOTLAP;
+        s.set_tech_done("electronics", 0);
+        s.inv.add("copper-plate", 10);
+        s.craft("inserter", 2, "").unwrap();
+        // 3 cable, 2 circuit and 2 gear crafts before the final 2 inserters.
+        let first = 1 + 8 * 31 + SAFETY;
+        assert_eq!(s.pending, [(first, "inserter", 1), (first + 31, "inserter", 1)]);
+        s.wait_until(first, "");
+        assert_eq!(s.inv.get("inserter"), 1);
+        s.craft("transport-belt", 2, "").unwrap();
+        assert_eq!(s.pending.iter().filter(|(_, item, n)| *item == "transport-belt" && *n == 2).count(), 2);
+    }
+
+    #[test]
+    fn strict_rejects_engine_unit_and_locked_rail() {
+        let Some(f) = fixture() else { return };
+        let mut s = f.state(true);
+        s.cfg = SimConfig::GOTLAP;
+        assert!(s.craft("engine-unit", 1, "").unwrap_err().0.contains("not hand-craftable"));
+        assert!(s.craft("rail", 1, "").unwrap_err().0.contains("locked"));
+        s.inv.set("iron-plate", 0);
+        s.inv.add("iron-ore", 20);
+        assert!(s.craft("iron-gear-wheel", 1, "").unwrap_err().0.contains("iron-plate is not hand-craftable"));
+        s.inv.set("iron-plate", 100);
+        s.set_tech_done("electronics", 5);
+        assert!(s.craft("inserter", 1, "").is_err());
+        s.wait_until(5, "");
+        s.inv.add("copper-plate", 2);
+        s.craft("inserter", 1, "").unwrap();
+    }
+
+    #[test]
+    fn pending_guard_waits_for_near_ready_gears() {
+        let Some(f) = fixture() else { return };
+        let mut s = f.state(true);
+        s.cfg = SimConfig::GOTLAP;
+        s.set_tech_done("electronics", 0);
+        s.craft("iron-gear-wheel", 4, "").unwrap();
+        s.wait(100, "");
+        s.inv.add("electronic-circuit", 1);
+        let before = s.steps.len();
+        s.craft("inserter", 1, "").unwrap();
+        let steps = &s.steps[before..];
+        assert!(steps[..steps.len()-1].iter().all(|step| step.kind == StepKind::Wait &&
+            step.comment.as_deref() == Some("Wait for queued iron-gear-wheel before crafting inserter")));
+        assert!(steps.len() > 1);
+        assert_eq!(steps.last().unwrap().kind, StepKind::Craft);
+        assert_eq!(s.inv.get("iron-gear-wheel"), 3);
+        assert_eq!(s.inv.get("iron-plate"), 21);
+        s.pending.push((s.tick + PENDING_GUARD + 1, "iron-gear-wheel", 20));
+        let before = s.steps.len();
+        s.craft("transport-belt", 1, "").unwrap();
+        assert_eq!(s.steps.len(), before + 1);
+    }
+
+    #[test]
+    fn deferred_leftover_cable_lands_late() {
+        let Some(f) = fixture() else { return };
+        let mut s = f.state(false);
+        s.cfg = SimConfig::GOTLAP;
+        s.set_tech_done("electronics", 0);
+        s.inv.add("copper-plate", 2);
+        s.craft("electronic-circuit", 1, "").unwrap();
+        let end = s.craft_end + SAFETY;
+        s.wait_until(end - 1, "");
+        assert_eq!(s.inv.get("copper-cable"), 0);
+        s.wait(1, "");
+        assert_eq!((s.inv.get("copper-cable"), s.inv.get("electronic-circuit")), (1, 1));
+    }
+
+    #[test]
+    fn rails_do_not_block_walks() {
+        let Some(f) = fixture() else { return };
+        let mut s = f.state(true);
+        s.cfg = SimConfig::GOTLAP;
+        let pos = s.pos;
+        s.inv.add("rail", 1);
+        s.build(&EntityPlacement { position: pos, item: "rail".into(), direction: None }, "").unwrap();
+        assert!(s.built.is_empty() && s.clear(pos));
+        assert_ne!(s.pos, pos);
+        s.inv.add("locomotive", 1);
+        s.build(&EntityPlacement { position: pos, item: "locomotive".into(), direction: None }, "").unwrap();
+        assert!(!s.clear(pos));
+    }
+
+    #[test]
+    fn slot_limit_bails() {
+        let Some(f) = fixture() else { return };
+        let mut s = f.state(true);
+        s.cfg.slot_limit = Some(2);
+        s.inv = Inventory::default();
+        s.inv.add("iron-plate", 100);
+        s.pending.push((100, "iron-plate", 1));
+        assert_eq!(s.slots_with_pending(), 2);
+        for result in [
+            s.try_take(s.pos, "copper-plate", 1, "output", ""),
+            s.take_all(s.pos, "stone", 2, "chest", ""),
+            s.try_mine_entity(s.pos, 60, &[("stone", 12), ("coal", 2)], ""),
+            s.try_mine_ore(s.pos, 1, 120, "iron-ore", ""),
+        ] {
+            assert!(result.unwrap_err().0.contains("slots"));
+        }
+        s.cfg.slot_limit = Some(1);
+        assert!(s.craft("iron-gear-wheel", 1, "").is_err());
+        assert_eq!(s.inv.get("iron-plate"), 100);
+        assert!(s.steps.is_empty());
+        // A legacy opening task also fails if its inventory would overflow.
+        s.mine_ore(s.pos, 1, 120, "iron-ore", "");
+        assert!(s.check_task_inventory().is_err());
+    }
+
+    #[test]
     fn record_steps_off_matches_recorded_run() {
         let Some(f) = fixture() else { return };
         let (mut on, mut off) = (f.state(true), f.state(false));
@@ -1509,11 +2009,26 @@ mod tests {
         assert_eq!(mine.amount, Some(5));
         let take = on.steps.iter().find(|s| s.kind == StepKind::Take).unwrap();
         assert_eq!(take.amount, None);
+        for s in [&mut on, &mut off] {
+            s.cfg = SimConfig::GOTLAP;
+            s.factory = Some(Box::default());
+            s.inv.add("stone-furnace", 1);
+            let placement = EntityPlacement { item: "stone-furnace".into(), position: pt(6.5, 6.5), direction: None };
+            let steel = s.place_crafter(&placement, "steel", false).unwrap();
+            s.fuel_crafter(steel, 2, "").unwrap();
+        }
+        assert_eq!(on.factory.as_ref().unwrap().crafters, off.factory.as_ref().unwrap().crafters);
+        assert_eq!((on.tick, on.inv), (off.tick, off.inv));
+        assert!(off.steps.is_empty());
     }
 
     #[test]
     fn clone_is_independent() {
         let Some(f) = fixture() else { return };
+        let extra_loop = CoalLoop {
+            drills: vec![EntityPlacement { item: "burner-mining-drill".into(), position: pt(8., 8.), direction: None }],
+            stand: pt(8., 6.), distance: 0.,
+        };
         let mut s = f.state(true);
         f.script(&mut s);
         fn snapshot<'a>(s: &SimState<'a>) -> (i64, Point, Inventory<'a>, usize, i64, Vec<i64>, Arc<[Tile]>, usize) {
@@ -1531,6 +2046,38 @@ mod tests {
             .unwrap();
         assert_eq!(before, snapshot(&s));
         assert_ne!(c.iron_smelters[0], s.iron_smelters[0]);
+
+        s.cfg = SimConfig::GOTLAP;
+        s.enable_fuel_bounds();
+        s.factory.as_mut().unwrap().loop_sat.push(vec![(12, s.tick)]);
+        s.inv.add("stone-furnace", 1);
+        let furnace = EntityPlacement { item: "stone-furnace".into(), position: pt(5.5, 7.5), direction: None };
+        let idx = s.place_crafter(&furnace, "steel", false).unwrap();
+        let factory = s.factory.as_mut().unwrap();
+        factory.extra_coal_loops.push(CoalLoopState { coal_loop: &extra_loop, start_tick: s.tick, taken: vec![4] });
+        factory.research = Some(ResearchModel { labs: vec![pt(4., 5.)], stock: vec![[LAB_DUR, 0]], ..Default::default() });
+        factory.power = Some(PowerState {
+            capacity_kw: 1800., load_kw: 60., chest: pt(1., 3.), boiler: pt(3., 3.),
+            coal_in: 2, chest_put: 2, committed_kj: 0., drain_horizon: s.tick + 100,
+        });
+        let mut child = s.clone_with(Some(false));
+        assert_eq!(child.cfg, s.cfg);
+        child.cfg = SimConfig::default();
+        child.fuel_crafter(idx, 1, "").unwrap();
+        let f = child.factory.as_mut().unwrap();
+        f.loop_sat[0][0].0 = 0;
+        f.smelter_fuel[0][0].drill.put += 7;
+        f.extra_coal_loops[0].taken[0] += 1;
+        f.research.as_mut().unwrap().stock[0][0] = 0;
+        f.power.as_mut().unwrap().commit_power(123.).unwrap();
+        let original = s.factory.as_ref().unwrap();
+        assert_eq!(original.loop_sat[0][0].0, 12);
+        assert_ne!(original.smelter_fuel, f.smelter_fuel);
+        assert_ne!(original.crafters, f.crafters);
+        assert_ne!(original.extra_coal_loops, f.extra_coal_loops);
+        assert_eq!(original.research.as_ref().unwrap().stock[0][0], LAB_DUR);
+        assert_eq!(original.power.as_ref().unwrap().committed_kj, 0.);
+        assert_eq!(s.cfg, SimConfig::GOTLAP);
     }
 
     #[test]

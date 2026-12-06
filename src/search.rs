@@ -43,6 +43,9 @@ pub trait ScheduleDomain: Sync {
 
     /// Routes the sim walks on for `layout`.
     fn route_cache(layout: &Self::Layout) -> &RouteCache;
+    /// Configure a fresh search or replay state before the first task.
+    fn init_sim<'a>(_sim: &mut SimState<'a>, _layout: &'a Self::Layout, _cfg: &Self::Config) {}
+
     /// The feasible, non-dominated next tasks from `(sim, state)`.
     fn legal_next_tasks(sim: &mut SimState<'_>, state: &Self::State, layout: &Self::Layout, cfg: &Self::Config) -> Vec<Self::Task>;
     /// Execute `task` on `sim` in place and return the updated state.
@@ -131,7 +134,8 @@ pub fn beam_search<D: ScheduleDomain>(
     cfg: &D::Config,
     opts: &SearchOptions,
 ) -> Option<(Vec<D::Task>, i64, usize)> {
-    let init = SimState::new(D::route_cache(layout), prototypes, false, true);
+    let mut init = SimState::new(D::route_cache(layout), prototypes, false, true);
+    D::init_sim(&mut init, layout, cfg);
     let mut beam: Vec<BeamEntry<'_, D>> = vec![(0, init, D::State::default(), Vec::new())];
     let mut best_done: Option<(i64, Vec<D::Task>)> = None;
     let mut states_expanded = 0;
@@ -151,6 +155,9 @@ pub fn beam_search<D: ScheduleDomain>(
                 states_expanded += 1;
                 let mut child = sim.clone_with(Some(false));
                 let Ok(cstate) = D::execute_task(&mut child, &state, task, layout, cfg) else { continue };
+                if child.check_task_inventory().is_err() {
+                    continue;
+                }
                 let mut ctasks = tasks.clone();
                 ctasks.push(task);
                 if D::is_done(&cstate) {
@@ -206,9 +213,11 @@ pub fn replay<'a, D: ScheduleDomain>(
 ) -> SimResult<(SimState<'a>, D::State)> {
     let layout = &*result.layout;
     let mut sim = SimState::new(D::route_cache(layout), prototypes, record_steps, false);
+    D::init_sim(&mut sim, layout, &result.config);
     let mut state = D::State::default();
     for &task in &result.tasks {
         state = D::execute_task(&mut sim, &state, task, layout, &result.config)?;
+        sim.check_task_inventory()?;
     }
     if !D::is_done(&state) {
         sim_bail!("replayed schedule did not finish");
@@ -273,4 +282,63 @@ pub fn optimize<D: ScheduleDomain>(domain: &D, prototypes: &Prototypes, opts: &S
     }
     let best = best.ok_or_else(|| anyhow!("No finalist survived exact replay"))?;
     Ok(SearchResult { candidates_evaluated: evaluated, states_expanded: total_expanded, ..best })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::SimConfig;
+    use crate::types::Sites;
+
+    struct ConfiguredDomain;
+
+    impl ScheduleDomain for ConfiguredDomain {
+        type Config = i64;
+        type Layout = RouteCache;
+        type Task = u8;
+        type State = bool;
+        type Key = bool;
+
+        fn name(&self) -> &str { "configured test domain" }
+        fn candidates(&self) -> Vec<i64> { vec![5] }
+        fn build_layout(&self, _: &i64) -> Result<RouteCache> {
+            Ok(RouteCache::new(Arc::new(Sites::default()), None, 1.))
+        }
+        fn config_label(&self, cfg: &i64) -> String { cfg.to_string() }
+        fn route_cache(layout: &RouteCache) -> &RouteCache { layout }
+        fn init_sim<'a>(sim: &mut SimState<'a>, _: &'a RouteCache, cfg: &i64) {
+            sim.cfg = SimConfig { slot_limit: Some(*cfg), ..Default::default() };
+        }
+        fn legal_next_tasks(sim: &mut SimState<'_>, _: &bool, _: &RouteCache, cfg: &i64) -> Vec<u8> {
+            assert_eq!(sim.cfg.slot_limit, Some(*cfg));
+            vec![1]
+        }
+        fn execute_task<'a>(sim: &mut SimState<'a>, _: &bool, _: u8, _: &'a RouteCache, cfg: &i64) -> SimResult<bool> {
+            assert_eq!(sim.cfg.slot_limit, Some(*cfg));
+            sim.take(sim.pos, "wood", 1, "chest", "");
+            Ok(true)
+        }
+        fn estimate_remaining_ticks(_: &SimState<'_>, _: &bool, _: &RouteCache, _: &i64) -> i64 { 0 }
+        fn is_done(done: &bool) -> bool { *done }
+        fn key(done: &bool) -> bool { *done }
+    }
+
+    #[test]
+    fn domain_initializes_search_and_replay_before_first_task() {
+        let Ok(p) = Prototypes::shared() else { return };
+        let opts = SearchOptions::new(1);
+        let domain = ConfiguredDomain;
+        let mut winner = search_config(&domain, p, &5, &opts).unwrap();
+        assert_eq!(winner.est_ticks, 1);
+        for record in [true, false] {
+            let (sim, done) = replay(&winner, p, record).unwrap();
+            assert!(done);
+            assert_eq!(sim.steps.len(), usize::from(record));
+            assert_eq!(sim.tick, winner.est_ticks);
+        }
+        // Legacy opening calls without a Result still reject the entire branch on overflow.
+        assert!(search_config(&domain, p, &4, &opts).is_none());
+        winner.config = 4;
+        assert!(replay(&winner, p, true).unwrap_err().0.contains("slots"));
+    }
 }

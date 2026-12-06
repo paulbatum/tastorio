@@ -533,7 +533,7 @@ fn slot_at(
     None
 }
 
-/// Up to `SLOTS_PER_RESOURCE` non-overlapping slots on `name`, nearest spawn first.
+/// Up to `cap` non-overlapping slots on `name`, nearest spawn first.
 fn slots_for(
     name: &str,
     ore: &OreIndex,
@@ -541,7 +541,11 @@ fn slots_for(
     blocked: &FxHashSet<Tile>,
     spawn: Point,
     with_furnace: bool,
+    cap: usize,
 ) -> Vec<SlotFound> {
+    if cap == 0 {
+        return Vec::new();
+    }
     // Prefer >= 1000 ore so drills don't mine an edge tile dry mid-run; fall back on tiny synthetic maps.
     let min_ore = if tiles.iter().any(|t| ore.amounts.get(t).copied().unwrap_or(0) >= 1000) { 1000 } else { 1 };
     let mut blocked = blocked.clone(); // grows as slots claim tiles
@@ -550,7 +554,7 @@ fn slots_for(
         if let Some((slot, claimed)) = slot_at(drill, name, ore, min_ore, &blocked, spawn, with_furnace) {
             slots.push(slot);
             blocked.extend(claimed);
-            if slots.len() == SLOTS_PER_RESOURCE {
+            if slots.len() == cap {
                 break;
             }
         }
@@ -564,6 +568,11 @@ fn slots_for(
 }
 
 pub fn extract_sites(seed_map: &SeedMap, prototypes: &Prototypes) -> Sites {
+    extract_sites_with(seed_map, prototypes, SLOTS_PER_RESOURCE)
+}
+
+/// Limit each resource independently, before sorting the accepted slots by distance.
+pub fn extract_sites_with(seed_map: &SeedMap, prototypes: &Prototypes, slots_per_resource: usize) -> Sites {
     let spawn = seed_map.spawn;
     let (terrain_build, terrain_walk) = terrain(seed_map, prototypes);
     let (zone, mut crash_walk) = crash_site_tiles(prototypes);
@@ -599,7 +608,7 @@ pub fn extract_sites(seed_map: &SeedMap, prototypes: &Prototypes) -> Sites {
     let ore = OreIndex { resources: &resources, amounts: &amounts };
     let tiles_of = |name: &str| by_name.iter().find(|(n, _)| *n == name).map_or(&[][..], |(_, t)| &t[..]);
     let furnace_slots = |name: &str| -> Vec<DrillFurnaceSlot> {
-        slots_for(name, &ore, tiles_of(name), &blocked, spawn, true)
+        slots_for(name, &ore, tiles_of(name), &blocked, spawn, true, slots_per_resource)
             .into_iter()
             .filter_map(|s| match s {
                 SlotFound::Furnace(f) => Some(f),
@@ -607,7 +616,7 @@ pub fn extract_sites(seed_map: &SeedMap, prototypes: &Prototypes) -> Sites {
             })
             .collect()
     };
-    let coal_slots: Vec<DrillSlot> = slots_for("coal", &ore, tiles_of("coal"), &blocked, spawn, false)
+    let coal_slots: Vec<DrillSlot> = slots_for("coal", &ore, tiles_of("coal"), &blocked, spawn, false, slots_per_resource)
         .into_iter()
         .filter_map(|s| match s {
             SlotFound::Drill(d) => Some(d),
@@ -993,7 +1002,7 @@ pub(crate) mod test_support {
     /// Just the fields sites/blocks use: entity boxes, item place results, and the character.
     fn load(raw: Value) -> Prototypes {
         let mut items = rustc_hash::FxHashMap::default();
-        for kind in ["item", "item-with-entity-data", "ammo", "gun", "capsule"] {
+        for kind in ["item", "item-with-entity-data", "ammo", "gun", "capsule", "rail-planner"] {
             for (name, p) in raw.get(kind).and_then(Value::as_object).into_iter().flatten() {
                 items.insert(name.clone(), ItemProto {
                     name: name.clone(),
@@ -1209,6 +1218,24 @@ mod tests {
         let reach = router.connected_walkable_from(pois[1]);
         assert_eq!(reach.len(), 25); // 5x5 interior
         assert!(!router.connected_walkable_from(pois[0]).contains(&Tile::new(20, 0)));
+    }
+
+    #[test]
+    fn extract_sites_with_16_matches_extract_sites() {
+        for seed in [346705522, 785026941] {
+            let Some((p, map, default)) = corpus(seed) else { return };
+            let same = extract_sites_with(&map, p, 16);
+            assert_eq!(same.iron_slots, default.iron_slots);
+            assert_eq!(same.copper_slots, default.copper_slots);
+            assert_eq!(same.stone_slots, default.stone_slots);
+            assert_eq!(same.coal_slots, default.coal_slots);
+            for cap in [0, 1, 24] {
+                let s = extract_sites_with(&map, p, cap);
+                assert_eq!([s.iron_slots.len(), s.copper_slots.len(), s.stone_slots.len(), s.coal_slots.len()], [cap; 4]);
+                assert_eq!(s.blocked, default.blocked);
+                assert_eq!(s.walk_blocked, default.walk_blocked);
+            }
+        }
     }
 
     #[test]
