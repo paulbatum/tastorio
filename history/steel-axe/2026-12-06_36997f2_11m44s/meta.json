@@ -1,0 +1,16 @@
+{
+  "goal": "steel-axe",
+  "git_sha": "36997f2",
+  "dirty": false,
+  "date": "2026-12-06",
+  "factorio_version": "2.1.25",
+  "passed": 10,
+  "total": 10,
+  "median_ticks": 42295.0,
+  "min_ticks": 35761,
+  "max_ticks": 51577,
+  "prev_median_ticks": 47245.0,
+  "delta_ticks": -4950.0,
+  "reason": "median improved by at least 2%",
+  "note": "Macro+Micro 2-split Steel Axe% planner"
+}
