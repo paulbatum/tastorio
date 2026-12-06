@@ -249,7 +249,12 @@ pub fn check_plan(
         result.status = "FAIL:validate".into();
         result.reason = first.code.clone();
         result.detail = first.message.clone();
-    } else if config.skip_headless {
+        return Ok(());
+    }
+    if let Some(warning) = diagnostics.iter().find(|d| d.severity == Severity::Warning) {
+        result.detail = format!("{}: {}", warning.code, warning.message);
+    }
+    if config.skip_headless {
         result.status = "VALIDATED".into();
     } else {
         *stage = "headless";

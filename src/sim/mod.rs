@@ -1446,12 +1446,11 @@ impl<'a> SimState<'a> {
                 self.inv.add(ing, -need);
                 continue;
             }
-            // Queued batches land at `craft_end + SAFETY` in the sim but at `craft_end` in game, and the runner may
-            // queue this craft up to SAFETY ticks later relative to them: the intermediate crafted here would be taken
-            // from inventory instead if a queued batch of it has landed by then.
+            // Whether a queued batch of the intermediate has landed when the runner queues this craft depends on
+            // drift, and the offline validator crafts instantly (so it always takes the queued batch): only craft
+            // through an intermediate when none of it is still queued.
             if unlock == UnlockCheck::Now
-                && let Some(&(ready, _, _)) =
-                    self.pending.iter().find(|e| e.1 == ing && e.0 > self.tick && e.0 - SAFETY <= self.tick + SAFETY)
+                && let Some(&(ready, _, _)) = self.pending.iter().find(|e| e.1 == ing && e.0 > self.tick)
             {
                 sim_bail!("{ing} queued to land at {ready} makes crafting {count}x {recipe} ambiguous");
             }
