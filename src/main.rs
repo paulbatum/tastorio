@@ -1,12 +1,13 @@
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use serde_json::Value;
 
 use tastorio::bench::{self, BenchConfig};
-use tastorio::exporter::{ExportOptions, RunnerKind, export_mod, zip_mod};
+use tastorio::exporter::{ExportOptions, RunnerKind, export_mod, install_mod, zip_mod};
 use tastorio::goals::{self, GoalSpec, gotlap, steel_axe};
 use tastorio::search::{self, ScheduleDomain, SearchResult};
 use tastorio::headless;
@@ -129,6 +130,23 @@ enum Command {
         /// Also pack the mod as <name>_<version>.zip beside it.
         #[arg(long)]
         zip: bool,
+        /// Copy the exported mod into the Factorio mods directory (default: Windows install via WSL) and enable it.
+        #[arg(long, num_args = 0..=1, value_name = "MODS_DIR")]
+        install: Option<Option<PathBuf>>,
+    },
+    /// Print (and optionally copy to the Windows clipboard) a seed's map exchange string.
+    Exchange {
+        #[arg(long)]
+        seed: u64,
+        /// Reuse an existing seed-map JSON instead of the cached corpus / seed inspector.
+        #[arg(long)]
+        seed_map: Option<PathBuf>,
+        /// map-gen-settings JSON file (default: plans/any-percent-map-gen.json when inspecting).
+        #[arg(long)]
+        map_gen_settings: Option<PathBuf>,
+        /// Copy the map exchange string to the Windows clipboard via PowerShell.
+        #[arg(long)]
+        copy: bool,
     },
     /// Dump the starting area of a seed as JSON (runs the seed inspector headless).
     Inspect {
@@ -346,7 +364,7 @@ fn run() -> Result<ExitCode> {
             println!("OK: {} steps", plan.steps.len());
             Ok(ExitCode::SUCCESS)
         }
-        Command::Export { plan, out, runner, zip } => {
+        Command::Export { plan, out, runner, zip, install } => {
             let prototypes = Prototypes::shared()?;
             let plan = Plan::load(&plan)?;
             let options = ExportOptions { runner, ..ExportOptions::default() };
@@ -354,6 +372,28 @@ fn run() -> Result<ExitCode> {
             println!("{}", mod_dir.display());
             if zip {
                 println!("{}", zip_mod(&mod_dir, None)?.display());
+            }
+            if let Some(mods_dir) = install {
+                let installed = install_mod(&mod_dir, mods_dir.as_deref())?;
+                println!("installed {}", installed.display());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Exchange { seed, seed_map, map_gen_settings, copy } => {
+            let settings: Option<Value> = match map_gen_settings {
+                Some(path) => Some(read_json(&path)?),
+                None => bench::load_map_settings().ok(),
+            };
+            let map: SeedMap = match &seed_map {
+                Some(path) => read_json(path)?,
+                None => bench::cached_seed_map(seed, settings.as_ref())?,
+            };
+            let exchange = map.map_exchange_string.as_deref()
+                .ok_or_else(|| anyhow::anyhow!("seed {seed} has no map_exchange_string"))?;
+            println!("{exchange}");
+            if copy {
+                copy_to_windows_clipboard(exchange)?;
+                eprintln!("copied to Windows clipboard");
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -366,6 +406,29 @@ fn run() -> Result<ExitCode> {
         Command::TraceDiff(args) => trace_diff_command(args),
         Command::Resources { command } => resources_command(command),
     }
+}
+
+fn copy_to_windows_clipboard(text: &str) -> Result<()> {
+    const FALLBACK: &str = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+    let spawn = |bin: &str| {
+        ProcessCommand::new(bin)
+            .args(["-NoProfile", "-Command", "$input | Set-Clipboard"])
+            .stdin(Stdio::piped())
+            .spawn()
+    };
+    let mut child = match spawn("powershell.exe") {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            spawn(FALLBACK).with_context(|| format!("spawning {FALLBACK}"))?
+        }
+        Err(e) => return Err(e).context("spawning powershell.exe"),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes())?;
+    }
+    let status = child.wait()?;
+    anyhow::ensure!(status.success(), "powershell.exe Set-Clipboard exited with {status}");
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -393,5 +456,11 @@ mod tests {
             let cmd = Cli::try_parse_from(["tastorio", "trace-diff", "--seed", "42"].into_iter().chain(flags)).unwrap().command;
             assert!(matches!(cmd, Command::TraceDiff(TraceArgs { goal, ticks: None, stall_ticks: None, .. }) if goal.name == name));
         }
+        let cmd = Cli::try_parse_from(["tastorio", "export", "plan.json", "--out", "out", "--install"]).unwrap().command;
+        assert!(matches!(cmd, Command::Export { install: Some(None), .. }));
+        let cmd = Cli::try_parse_from(["tastorio", "export", "plan.json", "--out", "out", "--install", "/tmp/mods"]).unwrap().command;
+        assert!(matches!(cmd, Command::Export { install: Some(Some(p)), .. } if p == PathBuf::from("/tmp/mods")));
+        let cmd = Cli::try_parse_from(["tastorio", "exchange", "--seed", "346705522", "--copy"]).unwrap().command;
+        assert!(matches!(cmd, Command::Exchange { seed: 346705522, copy: true, .. }));
     }
 }
