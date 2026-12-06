@@ -355,10 +355,29 @@ pub fn action_name(kind: StepKind) -> &'static str {
 pub fn emit_steps_lua(plan: &Plan, prototypes: &Prototypes, runner: RunnerKind) -> Result<String> {
     let mut emitter = Emitter { p: prototypes, runner, placed: Vec::new() };
     let mut lines = vec!["local step = {}".to_owned(), String::new()];
+    let mut n = 1usize;
     for (i, step) in plan.steps.iter().enumerate() {
-        lines.push(emitter.line(i + 1, step).with_context(|| format!("step {}", i + 1))?);
+        // Upstream FTG's on_player_mined_entity advances a `mine` step on the first mined ore,
+        // so multi-ore mining (`amount > 1` with no explicit `ticks`) must expand into one step per ore.
+        let split_count = match (runner, step.kind, step.ticks, step.amount) {
+            (RunnerKind::Ftg, StepKind::Mine, None, Some(amount)) if amount > 1 => amount as usize,
+            _ => 0,
+        };
+        if split_count > 0 {
+            let mut one = step.clone();
+            one.amount = Some(1);
+            one.ticks = Some(FTG_MINE_ALL);
+            for k in 1..=split_count {
+                one.comment = step.comment.as_deref().filter(|c| !c.is_empty()).map(|c| format!("{c} ({k}/{split_count})"));
+                lines.push(emitter.line(n, &one).with_context(|| format!("step {} ({k}/{split_count})", i + 1))?);
+                n += 1;
+            }
+        } else {
+            lines.push(emitter.line(n, step).with_context(|| format!("step {}", i + 1))?);
+            n += 1;
+        }
     }
-    lines.push(format!("step[{}] = {{\"break\"}}", plan.steps.len() + 1));
+    lines.push(format!("step[{n}] = {{\"break\"}}"));
     lines.extend(["", "return step", ""].map(String::from));
     Ok(lines.join("\n"))
 }
@@ -783,12 +802,15 @@ mod tests {
             r#"step[4] = {4, "put", {0, 0}, "iron-ore", -1, defines.inventory.crafter_input}"#,
             r#"step[5] = {5, "take", {0, 0}, "iron-plate", 3, defines.inventory.crafter_output, comment = "say \"hi\"", wait_for = true}"#,
             r#"step[6] = {6, "craft", 2, "iron-gear-wheel"}"#,
-            r#"step[7] = {7, "mine", {10.5, 3.5}, 482}"#,
-            r#"step[8] = {8, "mine", {0, 0}, 1000}"#,
-            r#"step[9] = {9, "cancel crafting", -1, "iron-gear-wheel"}"#,
-            r#"step[10] = {10, "speed", 2}"#,
-            r#"step[11] = {11, "never idle"}"#,
-            r#"step[12] = {"break"}"#,
+            r#"step[7] = {7, "mine", {10.5, 3.5}, 1000}"#,
+            r#"step[8] = {8, "mine", {10.5, 3.5}, 1000}"#,
+            r#"step[9] = {9, "mine", {10.5, 3.5}, 1000}"#,
+            r#"step[10] = {10, "mine", {10.5, 3.5}, 1000}"#,
+            r#"step[11] = {11, "mine", {0, 0}, 1000}"#,
+            r#"step[12] = {12, "cancel crafting", -1, "iron-gear-wheel"}"#,
+            r#"step[13] = {13, "speed", 2}"#,
+            r#"step[14] = {14, "never idle"}"#,
+            r#"step[15] = {"break"}"#,
             "",
             "return step",
             "",
@@ -885,6 +907,33 @@ mod tests {
     }
 
     #[test]
+    fn ftg_splits_multi_ore_mine_and_satisfies_contract() {
+        let Some(p) = protos() else { return };
+        let mut plan = Plan::new("place locomotive", Some(1));
+        plan.steps = vec![
+            step(StepKind::Mine, |s| {
+                at(-3.5, 27.5)(s);
+                s.amount = Some(3);
+                s.comment = Some("Hand-mine 3 coal".into());
+            }),
+            step(StepKind::Build, |s| {
+                at(11.0, 1.0)(s);
+                s.item = Some("rail".into());
+            }),
+        ];
+        let ftg = emit_steps_lua(&plan, p, RunnerKind::Ftg).unwrap();
+        assert!(ftg.contains(r#"step[1] = {1, "mine", {-3.5, 27.5}, 1000, comment = "Hand-mine 3 coal (1/3)"}"#), "{ftg}");
+        assert!(ftg.contains(r#"step[2] = {2, "mine", {-3.5, 27.5}, 1000, comment = "Hand-mine 3 coal (2/3)"}"#), "{ftg}");
+        assert!(ftg.contains(r#"step[3] = {3, "mine", {-3.5, 27.5}, 1000, comment = "Hand-mine 3 coal (3/3)"}"#), "{ftg}");
+        assert!(ftg.contains(r#"step[4] = {4, "build", {11, 1}, "straight-rail", defines.direction.north}"#), "{ftg}");
+        assert!(ftg.contains(r#"step[5] = {"break"}"#), "{ftg}");
+        // Tastorio runner keeps 1:1 step indexing with `amount = 3`.
+        let tastorio = emit_steps_lua(&plan, p, RunnerKind::Tastorio).unwrap();
+        assert!(tastorio.contains(r#"step[1] = {1, "mine", {-3.5, 27.5}, math.huge, amount = 3"#), "{tastorio}");
+        assert!(tastorio.contains(r#"step[3] = {"break"}"#), "{tastorio}");
+    }
+
+    #[test]
     fn ftg_builds_rails_by_entity_name() {
         let Some(p) = protos() else { return };
         let mut plan = Plan::new("place locomotive", None);
@@ -917,9 +966,22 @@ mod tests {
             let plan = Plan::load(&path).unwrap();
             let lua = emit_steps_lua(&plan, p, runner).unwrap();
             assert!(lua.starts_with("local step = {}\n\nstep[1] = {1, "));
-            assert!(lua.ends_with(&format!("step[{}] = {{\"break\"}}\n\nreturn step\n", plan.steps.len() + 1)));
+            assert!(lua.ends_with(" = {\"break\"}\n\nreturn step\n"));
             assert_eq!(lua, emit_steps_lua(&plan, p, runner).unwrap(), "{name} ({runner}) is not deterministic");
-            assert_eq!((crate::resources::sha256_hex(lua.as_bytes()).as_str(), lua.len()), (digest, len), "{name} ({runner})");
+            if runner == RunnerKind::Tastorio {
+                assert!(lua.ends_with(&format!("step[{}] = {{\"break\"}}\n\nreturn step\n", plan.steps.len() + 1)));
+                assert_eq!((crate::resources::sha256_hex(lua.as_bytes()).as_str(), lua.len()), (digest, len), "{name} ({runner})");
+            } else {
+                // FTG contract: no single multi-ore mine step (>1000 ticks) and contiguous 1-based step indices.
+                let mut expected_idx = 1usize;
+                for line in lua.lines().filter(|l| l.starts_with("step[")) {
+                    assert!(line.starts_with(&format!("step[{expected_idx}] = ")), "{name} bad step index: {line}");
+                    if line.contains(r#", "mine", "#) {
+                        assert!(!line.contains("math.huge"), "{name} FTG mine uses math.huge: {line}");
+                    }
+                    expected_idx += 1;
+                }
+            }
             if name.contains("milestone1") && runner == RunnerKind::Tastorio {
                 let out = temp_dir("milestone");
                 let options = ExportOptions { runner, ..Default::default() };

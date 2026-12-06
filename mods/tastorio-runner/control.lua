@@ -132,7 +132,8 @@ function handlers.mine(step, state, c)
     state.operations = state.operations + state.amount - entity.amount
     state.amount, mined = entity.amount, true
   end
-  if not entity.valid or state.ticks >= (step[4] or math.huge) or (step.amount and state.operations >= step.amount) then
+  local amount_limit = step.amount or (step[4] == 1000 and 1 or nil)
+  if not entity.valid or state.ticks >= (step[4] or math.huge) or (amount_limit and state.operations >= amount_limit) then
     c.mining_state = {mining = false}
     return "done"
   end
@@ -167,7 +168,7 @@ handlers["cancel crafting"] = function(step, state, c)
 end
 
 function handlers.build(step, state, c)
-  local item, pos = step[4], step[3]
+  local item, pos = step[4] == "straight-rail" and "rail" or step[4], step[3]
   if c.get_item_count(item) < 1 then return nil, "no " .. item .. " to build" end
   local prototype = prototypes.item[item]
   if not prototype then return nil, "unknown item " .. item end
