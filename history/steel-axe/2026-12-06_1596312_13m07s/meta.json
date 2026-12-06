@@ -1,0 +1,16 @@
+{
+  "goal": "steel-axe",
+  "git_sha": "1596312",
+  "dirty": false,
+  "date": "2026-12-06",
+  "factorio_version": "2.1.25",
+  "passed": 10,
+  "total": 10,
+  "median_ticks": 47245.0,
+  "min_ticks": 42937,
+  "max_ticks": 53365,
+  "prev_median_ticks": null,
+  "delta_ticks": null,
+  "reason": "first full pass",
+  "note": "Initial Steel Axe baseline"
+}
