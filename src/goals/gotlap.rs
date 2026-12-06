@@ -7,7 +7,7 @@ use crate::{
     bench::{self, BenchConfig, SeedRun},
     blocks::find_coal_loops,
     headless,
-    search::{self, ScheduleDomain, SearchOptions, SearchResult},
+    search::{self, ScheduleDomain, SearchResult},
     sim::*,
     sites::{extract_sites_with, footprint},
     types::*,
@@ -18,6 +18,7 @@ use serde_json::Value;
 use std::{collections::BTreeSet, fmt, sync::Arc};
 mod layout;
 pub use layout::{FieldMachine, GotlapLayout, Role, TourStop, build_layout};
+pub mod micro;
 mod service;
 
 pub const VERIFY_TICKS: i64 = 216_000;
@@ -124,9 +125,11 @@ impl Horizon {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Task {
     Open(OpeningTask),
+    /// A Split-1 micro action (`micro::GotlapSplit1`).
+    Micro(micro::GotlapMicroAction),
     BuildPower,
     LoadAutomation,
     HandRed { batch: i64 },
@@ -139,6 +142,7 @@ impl fmt::Display for Task {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Open(t) => write!(f, "{t}"),
+            Self::Micro(a) => write!(f, "{a}"),
             Self::HandRed { batch } => write!(f, "HandRed(batch={batch})"),
             Self::Cycle { h } => write!(f, "Cycle(h={h:?})"),
             _ => write!(f, "{self:?}()"),
@@ -148,6 +152,7 @@ impl fmt::Display for Task {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Progress {
     pub open: OpeningProgress,
+    pub micro: micro::MicroProgress,
     pub power: bool,
     pub automation_loaded: bool,
     pub next_build: usize,
@@ -274,15 +279,20 @@ fn execute_task<'a>(
     let mut next = p.clone();
     match task {
         Task::Open(t) => opening::execute_open(sim, &mut next.open, t, &layout.base, &layout.coal_loops[0])?,
+        Task::Micro(a) => next = micro::execute(sim, p, a, layout, cfg, None)?,
         _ => service::execute(sim, &mut next, task, layout, cfg)?,
     }
+    finish_task(sim, &mut next);
+    Ok(next)
+}
+/// Bookkeeping after every task: smelter counts and research progress.
+fn finish_task(sim: &mut SimState, next: &mut Progress) {
     next.open.iron_built = sim.iron_smelters.len();
     next.open.copper_built = sim.copper_smelters.len();
     sim.advance_research(sim.tick);
     if let Some(r) = sim.factory.as_ref().and_then(|f| f.research.as_ref()) {
         [next.red_loaded, next.green_loaded] = r.delivered;
     }
-    Ok(next)
 }
 /// Plate and hand-crafting cost of an expansion, excluding the poles shared by a cell.
 fn build_cost(b: Build, l: &GotlapLayout) -> (i64, i64, i64) {
@@ -670,6 +680,8 @@ impl ScheduleDomain for Gotlap<'_> {
     }
 }
 
+/// Search the fastest GOTLAP schedule: Split 1 on the micro engine for every macro candidate, then the post-power
+/// macro search from each candidate's Split-1 frontier, keeping the fastest exactly replayed finalist.
 pub fn optimize_gotlap_schedule(
     seed_map: &SeedMap,
     prototypes: &Prototypes,
@@ -677,17 +689,7 @@ pub fn optimize_gotlap_schedule(
     verbose: bool,
 ) -> Result<ScheduleSearchResult> {
     let domain = Gotlap::new(seed_map, prototypes);
-    let r = search::optimize(
-        &domain,
-        prototypes,
-        &SearchOptions {
-            max_depth: 150,
-            finalists: 4,
-            log_layouts: true,
-            verbose,
-            ..SearchOptions::new(beam_width)
-        },
-    )?;
+    let r = micro::optimize(&domain, prototypes, &micro::HybridOptions::new(beam_width, verbose))?;
     // The result's config, layout and task types do not borrow, so it can be retyped free of the domain's lifetime.
     Ok(SearchResult {
         config: r.config,

@@ -2,6 +2,12 @@
 
 The objective is to place a locomotive. The domain in `src/goals/gotlap.rs` searches factory sizes and build orders, then schedules expansion and service trips. Wreck loot, mining, and burner smelters fund a steam power block. Labs start on hand-crafted red science. Hand-fed assemblers make red and green science and engine units, while a stone furnace row smelts steel for the engines, rail and locomotive. The character crafts green science ingredients, gears and the final rolling stock. Research runs in the order automation, logistic-science-pack, steel-processing, logistics, engine, logistics-2, railway.
 
+## Search
+
+`optimize_gotlap_schedule` runs `micro::optimize` in `src/goals/gotlap/micro.rs`. For every macro candidate it searches Split 1 on the micro engine (`GotlapSplit1`, see [macro-micro-planner.md](macro-micro-planner.md)): spawn until steam power, cell 0's poles, the starting labs and ten red science packs are in place and the research queue is set. Split 1 runs once per iron-goal variant (`IRON_GOALS`, set by a leading `SetIronGoal` action), and each candidate and variant shares a `SharedCutoff`. The handoff requires held stone and wood for every later expansion and drilled opening smelters. The boiler's fuel chest starts with at least `MIN_CHEST_COAL` coal and post-power service tops it up.
+
+The post-power search (`search::beam_search_from_indexed` over `Gotlap`) then runs from each Split-1 frontier seed on its own, since its outcome barely tracks the Split-1 tick. The macro opening's own schedule for the same config joins the finalists as an incumbent. Micro actions become `Task::Micro` tasks, so `search::replay`, plan export and `trace-diff --goal gotlap` handle the joined schedule like any other. Micro schedules set `runner_bounds` and `pad_estimated_walks` on their first action; exact replay then keeps to the walk times search planned.
+
 ## Simulator guarantees
 
 | Invariant | Implementation |

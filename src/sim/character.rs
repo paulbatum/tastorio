@@ -71,17 +71,8 @@ impl<'a> SimState<'a> {
             None
         };
         if fast && exact.is_none() {
-            let euclid = walk_ticks(self.pos, target, self.speed);
-            let ticks = match self.route_cache.poi_distance(self.pos, target) {
-                // Grid distance already includes detours (in the runner's octile metric).
-                Some(d) => euclid.max((d / self.speed).ceil() as i64),
-                None => {
-                    let factor = if dist(self.pos, target) > 25.0 { 1.15 } else { 1.05 };
-                    (euclid as f64 * factor).ceil() as i64
-                }
-            };
             before = 0;
-            last = (self.pos, target, ticks);
+            last = (self.pos, target, self.estimated_walk_ticks(target));
         } else {
             let waypoints = match exact {
                 Some(w) => w,
@@ -113,6 +104,13 @@ impl<'a> SimState<'a> {
             }
             before = sum;
             last = leg;
+            if !fast && self.cfg.pad_estimated_walks && self.route_cache.poi_route(self.pos, target).is_none() && self.route_cache.static_route(self.pos, target).is_none() {
+                // Search estimated this walk. Arrive no earlier than it planned, so takes find what it credited.
+                let pad = self.estimated_walk_ticks(target) - (before + last.2);
+                if pad > 0 {
+                    self.wait(pad, &note!(self, "Match planned walk timing"));
+                }
+            }
         }
         let start = self.tick.max(self.walk_end) + before;
         let (a, b, ticks) = last;
@@ -122,6 +120,19 @@ impl<'a> SimState<'a> {
         self.pos = target;
         self.sync_crafts();
         Ok(())
+    }
+
+    /// Search's walk estimate from here to `target` when no exact route is precomputed.
+    pub(super) fn estimated_walk_ticks(&self, target: Point) -> i64 {
+        let euclid = walk_ticks(self.pos, target, self.speed);
+        match self.route_cache.poi_distance(self.pos, target) {
+            // Grid distance already includes detours (in the runner's octile metric).
+            Some(d) => euclid.max((d / self.speed).ceil() as i64),
+            None => {
+                let factor = if dist(self.pos, target) > 25.0 { 1.15 } else { 1.05 };
+                (euclid as f64 * factor).ceil() as i64
+            }
+        }
     }
 
     pub fn arrive(&mut self) {

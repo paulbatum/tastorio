@@ -166,4 +166,4 @@ We use **2 lightweight splits** for Steel Axe% (the `steel-processing` completio
 
 Because `micro` is trait-based and supports domain-supplied non-blocking **options** alongside primitive actions:
 - GOTLAP can keep its validated `Factory` / `Crafter` / `ResearchModel` / `PowerState` invariants and non-blocking service cycle as a bounded option while migrating its biggest bottlenecks (Split 1 opening + `BuildPower`, coal-loop servicing, and expansion craft overlap) onto the exact same engine.
-- Once Steel Axe% and GOTLAP Split 1 prove the engine, remaining GOTLAP splits can migrate incrementally without rewriting the search core.
+- GOTLAP Split 1 runs on the engine (`src/goals/gotlap/micro.rs`, summarized in [gotlap.md](gotlap.md)); remaining GOTLAP splits can migrate incrementally without rewriting the search core.

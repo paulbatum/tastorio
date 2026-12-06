@@ -5,9 +5,9 @@ use crate::sim::{COAL_KJ_LO, Factory, LAB_DUR, LAB_PACK_LIMIT, Metal, PowerState
 use crate::sites::dist;
 use crate::types::Tile;
 
-const RED: &str = "automation-science-pack";
+pub(super) const RED: &str = "automation-science-pack";
 const GREEN: &str = "logistic-science-pack";
-const RESEARCH: [&str; 7] = ["automation", GREEN, "steel-processing", "logistics", "engine", "logistics-2", "railway"];
+pub(super) const RESEARCH: [&str; 7] = ["automation", GREEN, "steel-processing", "logistics", "engine", "logistics-2", "railway"];
 
 fn factory<'s, 'a>(sim: &'s SimState<'a>) -> &'s Factory<'a> {
     sim.factory.as_deref().expect("GOTLAP initializes a factory")
@@ -28,7 +28,7 @@ fn held_or_pending(sim: &SimState, item: &str) -> i64 {
     sim.inv.get(item) + sim.pending.iter().filter(|(_, p, _)| *p == item).map(|(_, _, n)| n).sum::<i64>()
 }
 
-fn pole_built(sim: &SimState, pos: crate::types::Point) -> bool {
+pub(super) fn pole_built(sim: &SimState, pos: crate::types::Point) -> bool {
     sim.built.binary_search(&Tile::containing(pos)).is_ok()
 }
 
@@ -37,6 +37,20 @@ fn pole_count(sim: &SimState, l: &GotlapLayout, cells: &[usize]) -> i64 {
 }
 
 fn wire_cell(sim: &mut SimState, l: &GotlapLayout, i: usize) -> SimResult<()> {
+    wire_cell_checked(sim, l, i, &mut |_, _| Ok(()))
+}
+
+/// Wire machine cell `i` to the power network, calling `before_first` once the first unbuilt pole is in reach.
+pub(super) fn wire_cell_checked(
+    sim: &mut SimState,
+    l: &GotlapLayout,
+    i: usize,
+    before_first: &mut dyn FnMut(&SimState, crate::types::Point) -> SimResult<()>,
+) -> SimResult<()> {
+    let mut first = true;
+    let mut check = |sim: &SimState, pos| {
+        if std::mem::take(&mut first) { before_first(sim, pos) } else { Ok(()) }
+    };
     for pole in &l.link_poles[i] {
         if pole_built(sim, pole.position) {
             continue;
@@ -58,11 +72,13 @@ fn wire_cell(sim: &mut SimState, l: &GotlapLayout, i: usize) -> SimResult<()> {
                 .ok_or_else(|| SimError("no reachable stand for power line".into()))?;
             sim.walk_to(stand, "Walk along power line")?;
         }
+        check(sim, pole.position)?;
         sim.build(pole, "Connect steam power to machine field")?;
     }
     sim.walk_to(l.cells[i].stand, "Walk to machine cell")?;
     for pole in &l.cells[i].poles {
         if !pole_built(sim, pole.position) {
+            check(sim, pole.position)?;
             sim.build(pole, "Wire machine cell")?;
         }
     }
@@ -631,7 +647,7 @@ fn cycle(sim: &mut SimState, p: &mut Progress, l: &GotlapLayout, h: i64) -> SimR
 
 pub(super) fn execute<'a>(sim: &mut SimState<'a>, p: &mut Progress, task: Task, l: &'a GotlapLayout, cfg: &GotlapConfig) -> SimResult<()> {
     match task {
-        Task::Open(_) => unreachable!(),
+        Task::Open(_) | Task::Micro(_) => unreachable!(),
         Task::BuildPower => build_power(sim, p, l, cfg),
         Task::LoadAutomation => {
             sim.wait_for_item(RED, 10)?;

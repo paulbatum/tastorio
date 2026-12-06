@@ -126,7 +126,7 @@ where
     }
 }
 
-type BeamEntry<'a, D> = (i64, SimState<'a>, <D as ScheduleDomain>::State, Vec<<D as ScheduleDomain>::Task>);
+type BeamEntry<'a, D> = (i64, SimState<'a>, <D as ScheduleDomain>::State, (usize, Vec<<D as ScheduleDomain>::Task>));
 
 /// Beam search over task sequences for one `cfg`: the fastest finished schedule as (tasks, ticks, states expanded),
 /// or None if none finishes within `opts.max_depth` tasks.
@@ -149,8 +149,19 @@ pub fn beam_search_from<'a, D: ScheduleDomain>(
     cfg: &D::Config,
     opts: &SearchOptions,
 ) -> Option<(Vec<D::Task>, i64, usize)> {
-    let mut beam: Vec<BeamEntry<'a, D>> = starts.into_iter().map(|(sim, state)| (0, sim, state, Vec::new())).collect();
-    let mut best_done: Option<(i64, Vec<D::Task>)> = None;
+    beam_search_from_indexed::<D>(starts, layout, cfg, opts).map(|(_, tasks, ticks, expanded)| (tasks, ticks, expanded))
+}
+
+/// [`beam_search_from`], also returning the index of the start state the fastest schedule grew out of.
+pub fn beam_search_from_indexed<'a, D: ScheduleDomain>(
+    starts: Vec<(SimState<'a>, D::State)>,
+    layout: &'a D::Layout,
+    cfg: &D::Config,
+    opts: &SearchOptions,
+) -> Option<(usize, Vec<D::Task>, i64, usize)> {
+    let mut beam: Vec<BeamEntry<'a, D>> =
+        starts.into_iter().enumerate().map(|(i, (sim, state))| (0, sim, state, (i, Vec::new()))).collect();
+    let mut best_done: Option<(i64, (usize, Vec<D::Task>))> = None;
     let mut states_expanded = 0;
 
     for _ in 0..opts.max_depth {
@@ -172,7 +183,7 @@ pub fn beam_search_from<'a, D: ScheduleDomain>(
                     continue;
                 }
                 let mut ctasks = tasks.clone();
-                ctasks.push(task);
+                ctasks.1.push(task);
                 if D::is_done(&cstate) {
                     if best_done.as_ref().is_none_or(|b| child.tick < b.0) {
                         best_done = Some((child.tick, ctasks));
@@ -201,8 +212,8 @@ pub fn beam_search_from<'a, D: ScheduleDomain>(
         next.truncate(opts.beam_width);
         beam = next;
     }
-    let (ticks, tasks) = best_done?;
-    Some((tasks, ticks, states_expanded))
+    let (ticks, (start, tasks)) = best_done?;
+    Some((start, tasks, ticks, states_expanded))
 }
 
 /// Build the layout for one `cfg` and beam-search it. None if the layout or every schedule is infeasible.
@@ -281,18 +292,27 @@ pub fn optimize<D: ScheduleDomain>(domain: &D, prototypes: &Prototypes, opts: &S
         })
         .collect();
     let evaluated = searched.len();
-    let mut results: Vec<SearchResult<D>> = searched.into_iter().flatten().collect();
+    replay_finalists(domain, searched.into_iter().flatten().collect(), evaluated, prototypes, opts)
+}
+
+/// Exact-replay the fastest searched `results` in batches of `opts.finalists` and keep the fastest survivor
+/// (`est_ticks` = exact ticks). Lower-ranked batches are only tried when no schedule in a batch survives.
+pub fn replay_finalists<D: ScheduleDomain>(
+    domain: &D,
+    mut results: Vec<SearchResult<D>>,
+    evaluated: usize,
+    prototypes: &Prototypes,
+    opts: &SearchOptions,
+) -> Result<SearchResult<D>> {
     let total_expanded: usize = results.iter().map(|r| r.states_expanded).sum();
     if results.is_empty() {
         bail!("No feasible {} schedule found across all macro candidates", domain.name());
     }
-
-    // Only try lower-ranked candidates if no schedule in the current batch survives exact replay.
     results.sort_by_key(|r| r.est_ticks);
     let mut first_error = None;
     let mut ranked = results.into_iter();
     loop {
-        let batch: Vec<_> = ranked.by_ref().take(opts.finalists).collect();
+        let batch: Vec<_> = ranked.by_ref().take(opts.finalists.max(1)).collect();
         if batch.is_empty() {
             break;
         }

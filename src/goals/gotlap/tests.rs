@@ -1,4 +1,5 @@
 use super::*;
+use crate::search::SearchOptions;
 use crate::blocks::occupied;
 use crate::types::{Severity, StepKind};
 use std::sync::OnceLock;

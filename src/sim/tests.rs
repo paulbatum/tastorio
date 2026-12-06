@@ -277,7 +277,7 @@ fn default_config_is_steel_axe_model() {
     let s = f.state(false);
     assert_eq!(s.cfg, SimConfig {
         trickle_all: false, strict_crafting: false, slot_limit: None,
-        split_smelter_fuel: false, coal_saturation: false, runner_bounds: false, non_blocking_items: &[],
+        split_smelter_fuel: false, coal_saturation: false, runner_bounds: false, pad_estimated_walks: false, non_blocking_items: &[],
     });
     assert!(s.factory.is_none());
 }

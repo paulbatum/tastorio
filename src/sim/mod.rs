@@ -31,6 +31,9 @@ pub struct SimConfig {
     /// latency ([`Smelter::restart_drill_if_dry`]), and taking every plate keeps only hand-fed ore that is surely
     /// still unsmelted ([`Smelter::drain`]).
     pub runner_bounds: bool,
+    /// Exact replays wait so that walks search estimated (neither end a route POI nor clear of planned buildings)
+    /// arrive no earlier than search planned: takes then find at least the output search credited.
+    pub pad_estimated_walks: bool,
     pub non_blocking_items: &'static [&'static str],
 }
 
@@ -42,6 +45,7 @@ impl SimConfig {
         split_smelter_fuel: true,
         coal_saturation: true,
         runner_bounds: false,
+        pad_estimated_walks: false,
         non_blocking_items: &["rail"],
     };
 }
