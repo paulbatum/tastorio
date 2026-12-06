@@ -185,6 +185,7 @@ function handlers.build(step, state, c)
     local built = c.surface.create_entity{name = entity.name, position = pos, direction = step[5], force = c.force,
       player = c.is_player() and c or nil, raise_built = true}
     if not built then return nil, "failed to build " .. entity.name end
+    if built.name == config.GOAL_ENTITY then storage.goal_built = true end
   end
   c.remove_item{name = item, count = 1}
   return "done"
@@ -197,7 +198,13 @@ function handlers.put(step, state, c)
   local count = step[5] < 1 and math.min(have, room) or step[5]
   if count < 1 or have < count then return nil, "not enough " .. item .. " to put" end
   if room < count then return nil, "no room for " .. item .. " in " .. entity.name end
-  c.remove_item{name = item, count = inventory.insert{name = item, count = count}}
+  -- get_insertable_count over-reports (all free crafter slots; iron plates before steel-processing), so a put the game
+  -- accepts only in part is reported rather than silently short.
+  local inserted = inventory.insert{name = item, count = count}
+  if inserted > 0 then c.remove_item{name = item, count = inserted} end
+  if inserted < count then
+    report("warning", storage.current, string.format("short insert: %d of %d %s into %s", inserted, count, item, entity.name))
+  end
   return "done"
 end
 
@@ -518,6 +525,10 @@ script.on_event(defines.events.on_tick, function()
   walk_direction(c)
   run_steps(c)
   if storage.finished then return end
+  if storage.goal_built then
+    emit{event = "built", name = config.GOAL_ENTITY}
+    return finish("goal")
+  end
 
   local direction = walk_direction(c)
   c.walking_state = {walking = direction ~= nil, direction = direction or defines.direction.north}

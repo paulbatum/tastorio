@@ -25,6 +25,8 @@ pub const FTG_MINE_ALL: i64 = 1000;
 pub const WSL_USERS_DIR: &str = "/mnt/c/Users";
 const LUA_MODIFIERS: [&str; 5] = ["cancel", "no_order", "wait_for", "walk_towards", "all"];
 const DEFAULT_SLOT: &str = "defines.inventory.chest";
+/// The entity name FTG's `build` step takes for the `rail` item.
+const FTG_RAIL: &str = "straight-rail";
 
 /// Which runner mod executes the exported steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -229,7 +231,12 @@ impl Emitter<'_> {
                     }
                 }
                 let direction = Lua::Raw(format!("defines.direction.{}", or_str(&step.direction, "north")));
-                (vec![at, opt_str(step.item.as_deref()), direction], vec![])
+                // FTG's build handler takes rails by entity name and maps `straight-rail` back to the `rail` item.
+                let item = match (self.runner, step.item.as_deref()) {
+                    (RunnerKind::Ftg, Some("rail")) => Some(FTG_RAIL),
+                    (_, item) => item,
+                };
+                (vec![at, opt_str(item), direction], vec![])
             }
             Put => {
                 let (name, item) = self.item(step)?;
@@ -363,11 +370,20 @@ pub fn goal_tech(plan: &Plan, prototypes: &Prototypes) -> Option<String> {
     prototypes.technologies.contains_key(name).then(|| name.to_owned())
 }
 
+/// The entity named by a `place <entity>` goal ("place locomotive"), if any.
+pub fn goal_entity(plan: &Plan, prototypes: &Prototypes) -> Option<String> {
+    let name = plan.goal.trim().strip_prefix("place ")?.trim();
+    prototypes.entities.contains_key(name).then(|| name.to_owned())
+}
+
 /// The FTG goal matching the plan's goal; FTG's goals.lua errors on any other, so the rest run as Any%.
 pub fn ftg_goal(plan: &Plan) -> &'static str {
     let goal = plan.goal.trim().to_lowercase();
     if matches!(goal.as_str(), "steel axe" | "steel-axe" | "research steel-axe") {
         return "Steel Axe";
+    }
+    if goal == "place locomotive" {
+        return "Getting On Track Like A Pro";
     }
     FTG_GOALS.into_iter().find(|g| g.to_lowercase() == goal).unwrap_or("Any%")
 }
@@ -466,12 +482,16 @@ pub fn export_mod(plan: &Plan, out_dir: impl AsRef<Path>, prototypes: &Prototype
         }
         RunnerKind::Tastorio => {
             copy_file(&source.join("control.lua"), &mod_dir.join("control.lua"))?;
-            let settings = [
+            let mut settings = vec![
                 ("GOAL", Lua::Str(plan.goal.clone())),
                 ("GOAL_TECH", opt_str(goal_tech(plan, prototypes).as_deref())),
-                ("STALL_TICKS", Lua::Int(options.stall_ticks)),
-                ("CREATE_CRASH_SITE", Lua::Bool(options.crash_site)),
             ];
+            // Only `place <entity>` goals write GOAL_ENTITY, so research goals export unchanged.
+            if let Some(entity) = goal_entity(plan, prototypes) {
+                settings.push(("GOAL_ENTITY", Lua::Str(entity)));
+            }
+            settings.push(("STALL_TICKS", Lua::Int(options.stall_ticks)));
+            settings.push(("CREATE_CRASH_SITE", Lua::Bool(options.crash_site)));
             let body: String = settings.iter().map(|(key, value)| format!("  {key} = {value},\n")).collect();
             format!("return {{\n{body}}}\n")
         }
@@ -811,6 +831,43 @@ mod tests {
         assert!(std::fs::read_to_string(multi.join("steps.lua")).unwrap().contains("active = by_seed[seed] or by_seed[1]"));
         assert!(export_multi_seed_mod(&[plan.clone(), plan], &out, p, &ExportOptions::default()).is_err());
         remove_dir_if_present(&out);
+    }
+
+    #[test]
+    fn place_goal_exports_goal_entity() {
+        let Some(p) = protos() else { return };
+        let plan = Plan::new("place locomotive", Some(1));
+        assert_eq!(goal_entity(&plan, p).as_deref(), Some("locomotive"));
+        assert_eq!(goal_tech(&plan, p), None);
+        assert_eq!(goal_entity(&Plan::new("research steel-axe", Some(1)), p), None);
+        assert_eq!(goal_entity(&Plan::new("place flux-capacitor", Some(1)), p), None);
+        let out = temp_dir("place");
+        let options = ExportOptions { runner: RunnerKind::Tastorio, ..Default::default() };
+        let mod_dir = export_mod(&plan, &out, p, &options).unwrap();
+        let variables = std::fs::read_to_string(mod_dir.join("variables.lua")).unwrap();
+        assert!(variables.contains("  GOAL_TECH = nil,\n  GOAL_ENTITY = \"locomotive\",\n  STALL_TICKS = 600,\n"), "{variables}");
+        remove_dir_if_present(&out);
+    }
+
+    #[test]
+    fn ftg_goal_maps_place_locomotive() {
+        assert_eq!(ftg_goal(&Plan::new("place locomotive", None)), "Getting On Track Like A Pro");
+        assert_eq!(ftg_goal(&Plan::new("research steel-axe", None)), "Steel Axe");
+        assert_eq!(ftg_goal(&Plan::new("place stone-furnace", None)), "Any%");
+    }
+
+    #[test]
+    fn ftg_builds_rails_by_entity_name() {
+        let Some(p) = protos() else { return };
+        let mut plan = Plan::new("place locomotive", None);
+        plan.steps = vec![step(StepKind::Build, |s| {
+            at(11.0, 1.0)(s);
+            s.item = Some("rail".into());
+        })];
+        let ftg = emit_steps_lua(&plan, p, RunnerKind::Ftg).unwrap();
+        assert!(ftg.contains(r#"step[1] = {1, "build", {11, 1}, "straight-rail", defines.direction.north}"#), "{ftg}");
+        let tastorio = emit_steps_lua(&plan, p, RunnerKind::Tastorio).unwrap();
+        assert!(tastorio.contains(r#"step[1] = {1, "build", {11, 1}, "rail", defines.direction.north}"#), "{tastorio}");
     }
 
     /// sha256 and length of `steps.lua` for the checked-in plans (golden values; any change to the emitted Lua must be

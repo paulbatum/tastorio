@@ -1,0 +1,9 @@
+{
+  "name": "gotlap-tail-start",
+  "version": "0.1.0",
+  "title": "GOTLAP Tail Start",
+  "author": "tastorio",
+  "factorio_version": "2.1",
+  "description": "Test-only start for plans/gotlap-tail.json: a supply chest, the trigger techs, and instant lab research.",
+  "dependencies": ["base"]
+}

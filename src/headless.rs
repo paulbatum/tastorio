@@ -610,6 +610,28 @@ mod tests {
 {"event":"complete","tick":50,"reason":"goal","position":{"x":1.5,"y":-2.0},"inventory":{"iron-plate":7,"wood":1}}
 "#;
 
+    /// `plans/gotlap-tail.json` with its test-only start mod reaches `place locomotive` with a clean trace.
+    #[test]
+    #[ignore = "runs headless Factorio (a few seconds)"]
+    fn gotlap_tail_reaches_goal() {
+        let prototypes = Prototypes::shared().unwrap();
+        let root = repo_root();
+        let plan = Plan::load(root.join("plans/gotlap-tail.json")).unwrap();
+        let work = TempDir::new("tastorio-tail-").unwrap();
+        let options = ExportOptions { runner: RunnerKind::Tastorio, ..ExportOptions::default() };
+        let runner = export_mod(&plan, work.path().join("mod-src"), prototypes, &options).unwrap();
+        let install = Install::locate().unwrap();
+        let save = create_save(&install, work.path(), "plan", plan.seed, plan.map_gen_settings.as_ref(), &[]).unwrap();
+        let mods = [runner, root.join("mods/gotlap-tail-start")];
+        let run = run_benchmark(&install, work.path(), &save, 1200, &mods).unwrap();
+        assert_eq!(run.returncode, 0, "{}", run.tail(15));
+        let result = parse_trace_text(&fs::read_to_string(run.script_output_dir.join("trace.jsonl")).unwrap()).unwrap();
+        assert_eq!(result.reason.as_deref(), Some("goal"));
+        assert_eq!((result.warnings.len(), result.errors.len()), (0, 0), "{:?} {:?}", result.warnings, result.errors);
+        assert_eq!(result.steps_executed, plan.steps.len());
+        assert!(result.events.iter().any(|e| e["event"] == "built" && e["name"] == "locomotive"));
+    }
+
     #[test]
     fn trace_complete_run() {
         let run = parse_trace_text(TRACE).unwrap();

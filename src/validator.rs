@@ -21,6 +21,10 @@ const CRAFT_DEPTH: usize = 8;
 
 const CRAFTERS: [&str; 3] = ["assembling-machine", "furnace", "rocket-silo"];
 const CHESTS: [&str; 5] = ["container", "logistic-container", "linked-container", "infinity-container", "temporary-container"];
+/// Rail entity types. Rolling stock sits on them (separate collision layers).
+const RAILS: [&str; 6] =
+    ["straight-rail", "half-diagonal-rail", "curved-rail-a", "curved-rail-b", "legacy-straight-rail", "legacy-curved-rail"];
+const ROLLING_STOCK: [&str; 4] = ["locomotive", "cargo-wagon", "fluid-wagon", "artillery-wagon"];
 
 // ---------------------------------------------------------------------------------------------------------------
 // Geometry
@@ -33,6 +37,18 @@ pub fn quarter_turns(direction: Option<&str>) -> u8 {
         "south" => 2,
         "west" => 3,
         _ => 0,
+    }
+}
+
+/// Clockwise quarter turns from north for an orthogonal direction name (`None` is north); `None` for diagonals and
+/// unknown names.
+fn orthogonal_turns(direction: Option<&str>) -> Option<u8> {
+    match direction.unwrap_or("north") {
+        "north" => Some(0),
+        "east" => Some(1),
+        "south" => Some(2),
+        "west" => Some(3),
+        _ => None,
     }
 }
 
@@ -203,6 +219,32 @@ fn has_inventory(entity: &EntityProto, role: &str) -> bool {
     }
 }
 
+/// Whether two entity types may share tiles: rolling stock on rails.
+fn may_overlap(a: &str, b: &str) -> bool {
+    (RAILS.contains(&a) && ROLLING_STOCK.contains(&b)) || (ROLLING_STOCK.contains(&a) && RAILS.contains(&b))
+}
+
+/// Burner fuel slots (`energy_source` or `burner` `fuel_inventory_size`).
+fn fuel_slots(p: &Prototypes, entity: &EntityProto) -> Option<i64> {
+    let raw = p.raw_entity(&entity.name)?;
+    ["energy_source", "burner"]
+        .iter()
+        .find_map(|key| raw.get(*key).and_then(|source| source.get("fuel_inventory_size")).and_then(Value::as_i64))
+}
+
+/// The most of `item` one `put` can place in `entity`'s `role` inventory, when known: one stack per crafter or lab
+/// input (the game allows a few more, which plans never rely on), a stack per fuel slot, and a stack per chest slot.
+fn put_cap(p: &Prototypes, entity: &EntityProto, role: &str, item: &str) -> Option<i64> {
+    let stack = p.items.get(item)?.stack_size;
+    let kind = entity.kind.as_str();
+    match role {
+        "fuel" => fuel_slots(p, entity).map(|slots| slots * stack),
+        "input" if matches!(kind, "assembling-machine" | "furnace" | "lab") => Some(stack),
+        "input" | "chest" if CHESTS.contains(&kind) => entity.inventory_size.map(|slots| slots * stack),
+        _ => None,
+    }
+}
+
 fn places_tile(p: &Prototypes, item: &str) -> bool {
     p.items.get(item).is_some_and(|proto| {
         p.raw
@@ -224,6 +266,10 @@ struct Placed<'a> {
     collision: Box2D,
     selection: Box2D,
     entity: Option<&'a EntityProto>,
+    /// Quarter turns of an orthogonal placement (`None` for diagonals).
+    turns: Option<u8>,
+    /// The recipe a `recipe` step set (assembling machines).
+    recipe: Option<String>,
 }
 
 fn place<'a>(entity: &'a EntityProto, position: Point, direction: Option<&str>) -> Placed<'a> {
@@ -233,6 +279,8 @@ fn place<'a>(entity: &'a EntityProto, position: Point, direction: Option<&str>) 
         collision: at(rotate(entity.collision_box, direction), position),
         selection: at(rotate(entity.selection_box, direction), position),
         entity: Some(entity),
+        turns: orthogonal_turns(direction),
+        recipe: None,
     }
 }
 
@@ -309,6 +357,8 @@ impl<'a> Run<'a> {
                     collision: bx,
                     selection: bx,
                     entity: p.entities.get(&row.name),
+                    turns: None,
+                    recipe: None,
                 });
             }
             for row in &map.crash_site {
@@ -331,8 +381,15 @@ impl<'a> Run<'a> {
         self.inventory.get(item).copied().unwrap_or(0.0)
     }
 
+    /// The entity a step at `position` acts on: a placed entity at exactly that position (the exporter's rule),
+    /// else the first placed entity, then obstacle, whose selection box contains it.
     fn target(&self, position: Point) -> Option<(Group, usize)> {
-        if let Some(k) = self.placed.iter().position(|pl| contains(pl.selection, position)) {
+        if let Some(k) = self
+            .placed
+            .iter()
+            .position(|pl| pl.position == position)
+            .or_else(|| self.placed.iter().position(|pl| contains(pl.selection, position)))
+        {
             return Some((Group::Placed, k));
         }
         self.obstacles.iter().position(|pl| contains(pl.selection, position)).map(|k| (Group::Obstacles, k))
@@ -550,7 +607,7 @@ impl<'a> Run<'a> {
         self.reach(i, step, new.collision, self.p.character.build_distance, &entity.name, Severity::Error);
         let mut found = Vec::new();
         for other in &self.placed {
-            if overlaps(new.collision, other.collision) {
+            if overlaps(new.collision, other.collision) && !other.entity.is_some_and(|o| may_overlap(&entity.kind, &o.kind)) {
                 found.push((
                     "overlap",
                     format!("{} overlaps {} at {}", entity.name, other.name, py_point(other.position)),
@@ -567,6 +624,16 @@ impl<'a> Run<'a> {
         }
         for (code, message) in found {
             self.report(i, Severity::Error, code, message);
+        }
+        if entity.kind == "straight-rail"
+            && new.turns.is_some()
+            && [new.position.x, new.position.y].iter().any(|v| v.rem_euclid(2.0) != 1.0)
+        {
+            let message = format!("straight-rail at {} is off the rail grid; centres are odd integers", py_point(new.position));
+            self.report(i, Severity::Error, "rail-grid", message);
+        }
+        if ROLLING_STOCK.contains(&entity.kind.as_str()) {
+            self.check_on_rails(i, entity, new.position, new.turns);
         }
         if entity.kind != "offshore-pump" {
             let c = new.collision;
@@ -590,6 +657,42 @@ impl<'a> Run<'a> {
             self.mined.extend(covered);
         }
         self.placed.push(new);
+    }
+
+    /// Rolling stock needs orthogonal straight rails on its axis under both bogies (centre +- joint_distance / 2).
+    fn check_on_rails(&mut self, i: usize, entity: &EntityProto, at: Point, turns: Option<u8>) {
+        let Some(joint) = self.p.raw_entity(&entity.name).and_then(|e| e.get("joint_distance")).and_then(Value::as_f64) else {
+            return;
+        };
+        let half = joint / 2.0;
+        let vertical = turns.is_none_or(|t| t % 2 == 0);
+        let along = |p: Point| if vertical { (p.x, p.y) } else { (p.y, p.x) };
+        let (axis, centre) = along(at);
+        let mut spans: Vec<(f64, f64)> = self
+            .placed
+            .iter()
+            .filter(|pl| pl.entity.is_some_and(|e| e.kind == "straight-rail") && pl.turns.is_some_and(|t| (t % 2 == 0) == vertical))
+            .filter_map(|pl| {
+                let (a, c) = along(pl.position);
+                ((a - axis).abs() < 1e-6).then_some((c - 1.0, c + 1.0))
+            })
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut covered = centre - half;
+        for (lo, hi) in spans {
+            if lo <= covered + 1e-6 && hi > covered {
+                covered = hi;
+            }
+        }
+        if turns.is_none() || covered + 1e-6 < centre + half {
+            let message = format!(
+                "{} at {} needs straight rails along its axis under both bogies ({} tiles)",
+                entity.name,
+                py_point(at),
+                py_g(joint)
+            );
+            self.report(i, Severity::Error, "no-rails", message);
+        }
     }
 
     fn step_mine(&mut self, i: usize, step: &Step) {
@@ -629,13 +732,14 @@ impl<'a> Run<'a> {
         self.uncertain = true;
     }
 
-    fn act_on_entity(&mut self, i: usize, step: &Step) {
+    /// Reach and inventory-role checks for a step acting on an entity; the placed entity it targets, if tracked.
+    fn act_on_entity(&mut self, i: usize, step: &Step) -> Option<usize> {
         let position = step_position(step);
         let limit = self.p.character.reach_distance;
         let Some((group, k)) = self.target(position) else {
             let point = Box2D { left_top: position, right_bottom: position };
             self.reach(i, step, point, limit, "untracked target", Severity::Warning);
-            return;
+            return None;
         };
         let placed = match group {
             Group::Placed => &self.placed[k],
@@ -649,14 +753,43 @@ impl<'a> Run<'a> {
         {
             self.report(i, Severity::Error, "no-inventory", format!("{name} has no {role} inventory"));
         }
+        (group == Group::Placed).then_some(k)
     }
 
     fn step_put(&mut self, i: usize, step: &Step) {
-        self.act_on_entity(i, step);
         let item = step.item.as_deref().unwrap_or_default();
+        if let Some(k) = self.act_on_entity(i, step) {
+            self.check_put(i, step, k, item);
+        }
         self.use_item(i, item, amount_or_one(step), false, 0);
         if step.amount.is_none() {
             self.inventory.insert(item.to_string(), 0.0);
+        }
+    }
+
+    /// A put needs a recipe in an assembling machine and must fit the target inventory.
+    fn check_put(&mut self, i: usize, step: &Step, k: usize, item: &str) {
+        let Placed { name, position, entity, recipe, .. } = &self.placed[k];
+        let (name, position, no_recipe) = (name.clone(), *position, recipe.is_none());
+        let Some(entity) = *entity else { return };
+        let fuel = self.p.items.get(item).is_some_and(|it| !it.fuel_categories.is_empty());
+        let role = match step.inventory.as_deref().filter(|r| !r.is_empty()) {
+            Some(role) => Some(role),
+            None => [fuel.then_some("fuel"), Some("input"), Some("chest")]
+                .into_iter()
+                .flatten()
+                .find(|role| has_inventory(entity, role)),
+        };
+        let Some(role) = role else { return };
+        if role == "input" && entity.kind == "assembling-machine" && no_recipe {
+            let message = format!("{name} at {} has no recipe, so it takes no {item}", py_point(position));
+            self.report(i, Severity::Error, "no-recipe", message);
+        }
+        if let (Some(amount), Some(cap)) = (step.amount, put_cap(self.p, entity, role, item))
+            && amount > cap
+        {
+            let message = format!("put {amount} {item} exceeds the {cap} that fit in {name}'s {role} inventory");
+            self.report(i, Severity::Error, "over-cap", message);
         }
     }
 
@@ -669,8 +802,17 @@ impl<'a> Run<'a> {
     }
 
     fn step_recipe(&mut self, i: usize, step: &Step) {
-        self.act_on_entity(i, step);
-        self.check_unlocked(i, step.recipe.as_deref().unwrap_or_default());
+        let recipe = step.recipe.as_deref().unwrap_or_default();
+        if let Some(k) = self.act_on_entity(i, step) {
+            let placed = &mut self.placed[k];
+            if placed.entity.is_some_and(|e| e.kind == "assembling-machine") {
+                placed.recipe = (recipe != "none").then(|| recipe.to_string());
+            } else {
+                let message = format!("{} is not an assembling machine, so it takes no recipe", placed.name);
+                self.report(i, Severity::Error, "not-a-crafter", message);
+            }
+        }
+        self.check_unlocked(i, recipe);
     }
 
     fn step_drop(&mut self, i: usize, step: &Step) {
@@ -1264,8 +1406,169 @@ mod tests {
         assert_eq!(codes(&validate(vec![drop], None, None)), ["out-of-reach"]);
     }
 
+    /// `protos()` plus rails, a locomotive, a lab and a chest, with the raw fields the rail and fuel checks read.
+    fn rail_protos() -> Prototypes {
+        let mut p = protos();
+        for (name, place) in [("rail", "straight-rail"), ("locomotive", "locomotive"), ("lab", "lab")] {
+            p.items.insert(name.into(), item(name, Some(place)));
+        }
+        p.items.insert("automation-science-pack".into(), item("automation-science-pack", None));
+        p.items.get_mut("coal").unwrap().fuel_categories = vec!["chemical".into()];
+        let mut chest = entity("wooden-chest", "container", 0.5, 0.5, &[("wooden-chest", 1.0)]);
+        chest.inventory_size = Some(16);
+        let mut locomotive = entity("locomotive", "locomotive", 0.7, 2.7, &[]);
+        locomotive.fuel_categories = vec!["chemical".into()];
+        for e in [entity("straight-rail", "straight-rail", 1.1, 1.1, &[]), locomotive, entity("lab", "lab", 1.5, 1.5, &[]), chest] {
+            p.entities.insert(e.name.clone(), e);
+        }
+        let burner = |slots: i64| json!({"energy_source": {"type": "burner", "fuel_inventory_size": slots}});
+        p.raw = json!({
+            "item": {"concrete": {"place_as_tile": {"result": "concrete"}}, "iron-plate": {}},
+            "locomotive": {"locomotive": {"joint_distance": 4, "energy_source": {"type": "burner", "fuel_inventory_size": 3}}},
+            "boiler": {"boiler": burner(1)},
+            "furnace": {"stone-furnace": burner(1)},
+        });
+        p
+    }
+
+    fn validate_rails(steps: Vec<Step>, inventory: &[(&str, f64)]) -> Vec<Diagnostic> {
+        let plan = Plan { goal: "place locomotive".into(), seed: None, map_gen_settings: None, steps };
+        let inv: BTreeMap<String, f64> = inventory.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        validate_plan_with_inventory(&plan, &rail_protos(), None, Some(&inv))
+    }
+
+    fn facing(direction: &str, step: Step) -> Step {
+        Step { direction: Some(direction.into()), ..step }
+    }
+
+    fn put(x: f64, y: f64, item: &str, amount: i64, role: &str) -> Step {
+        Step { item: Some(item.into()), amount: Some(amount), inventory: Some(role.into()), ..at_xy(StepKind::Put, x, y) }
+    }
+
+    const RAILS_AND_LOCO: &[(&str, f64)] = &[("rail", 10.0), ("locomotive", 2.0), ("coal", 500.0)];
+
+    #[test]
+    fn rolling_stock_sits_on_rails() {
+        let steps = vec![build(5.0, 1.0, "rail"), build(5.0, 3.0, "rail"), build(5.0, 2.0, "locomotive")];
+        assert_eq!(validate_rails(steps, RAILS_AND_LOCO), vec![]);
+        let horizontal = vec![
+            facing("east", build(1.0, 5.0, "rail")),
+            facing("east", build(3.0, 5.0, "rail")),
+            facing("east", build(2.0, 5.0, "locomotive")),
+        ];
+        assert_eq!(validate_rails(horizontal, RAILS_AND_LOCO), vec![]);
+        // Rolling stock still collides with everything else.
+        let inv = &[("rail", 2.0), ("locomotive", 1.0), ("stone-furnace", 1.0)];
+        let steps = vec![build(5.0, 1.0, "rail"), build(5.0, 3.0, "rail"), build(5.0, 5.0, "stone-furnace"), build(5.0, 2.0, "locomotive")];
+        assert_eq!(codes(&validate_rails(steps, inv)), ["overlap"]);
+    }
+
+    #[test]
+    fn rolling_stock_needs_rails_under_both_bogies() {
+        let d = validate_rails(vec![build(5.0, 1.0, "rail"), build(5.0, 2.0, "locomotive")], RAILS_AND_LOCO);
+        assert_eq!(codes(&d), ["no-rails"]);
+        assert_eq!(d[0].message, "locomotive at (5.0, 2.0) needs straight rails along its axis under both bogies (4 tiles)");
+        // Two rails cover [0, 4]: a centre at 1 needs [-1, 3].
+        let rails = || vec![build(5.0, 1.0, "rail"), build(5.0, 3.0, "rail")];
+        let mut off_joint = rails();
+        off_joint.push(build(5.0, 1.0, "locomotive"));
+        assert_eq!(codes(&validate_rails(off_joint, RAILS_AND_LOCO)), ["no-rails"]);
+        let mut off_axis = rails();
+        off_axis.push(build(6.0, 2.0, "locomotive"));
+        assert_eq!(codes(&validate_rails(off_axis, RAILS_AND_LOCO)), ["no-rails"]);
+        let mut across = rails();
+        across.push(facing("east", build(5.0, 2.0, "locomotive")));
+        assert_eq!(codes(&validate_rails(across, RAILS_AND_LOCO)), ["no-rails"]);
+    }
+
+    #[test]
+    fn rails_snap_to_odd_centres() {
+        let d = validate_rails(vec![build(2.0, 2.0, "rail")], RAILS_AND_LOCO);
+        assert_eq!(codes(&d), ["rail-grid"]);
+        assert_eq!(d[0].message, "straight-rail at (2.0, 2.0) is off the rail grid; centres are odd integers");
+        assert_eq!(codes(&validate_rails(vec![build(1.0, 2.0, "rail")], RAILS_AND_LOCO)), ["rail-grid"]);
+        assert_eq!(validate_rails(vec![build(-3.0, 1.0, "rail")], RAILS_AND_LOCO), vec![]);
+    }
+
+    #[test]
+    fn target_prefers_exact_position() {
+        // (5, 2) lies inside the first rail's selection box; the locomotive centred there is the target.
+        let steps = vec![
+            build(5.0, 1.0, "rail"),
+            build(5.0, 3.0, "rail"),
+            build(5.0, 2.0, "locomotive"),
+            put(5.0, 2.0, "coal", 5, "fuel"),
+        ];
+        assert_eq!(validate_rails(steps, RAILS_AND_LOCO), vec![]);
+    }
+
+    #[test]
+    fn assembler_put_needs_recipe() {
+        let inv = &[("assembling-machine-1", 1.0), ("stone-furnace", 1.0), ("iron-plate", 100.0)];
+        let recipe = |x, y, name: &str| Step { recipe: Some(name.into()), ..at_xy(StepKind::Recipe, x, y) };
+        let d = validate_rails(vec![build(1.5, 1.5, "assembling-machine-1"), put(1.5, 1.5, "iron-plate", 10, "input")], inv);
+        assert_eq!(codes(&d), ["no-recipe"]);
+        assert_eq!(d[0].message, "assembling-machine-1 at (1.5, 1.5) has no recipe, so it takes no iron-plate");
+        let steps = vec![
+            build(1.5, 1.5, "assembling-machine-1"),
+            recipe(1.5, 1.5, "iron-gear-wheel"),
+            put(1.5, 1.5, "iron-plate", 10, "input"),
+        ];
+        assert_eq!(validate_rails(steps, inv), vec![]);
+        let d = validate_rails(vec![build(5.0, 5.0, "stone-furnace"), recipe(5.0, 5.0, "iron-gear-wheel")], inv);
+        assert_eq!(codes(&d), ["not-a-crafter"]);
+    }
+
+    #[test]
+    fn puts_fit_the_target_inventory() {
+        let inv = &[
+            ("rail", 2.0),
+            ("locomotive", 1.0),
+            ("boiler", 1.0),
+            ("wooden-chest", 1.0),
+            ("lab", 1.0),
+            ("coal", 2000.0),
+            ("automation-science-pack", 100.0),
+        ];
+        let base = || {
+            vec![
+                build(5.0, 1.0, "rail"),
+                build(5.0, 3.0, "rail"),
+                build(5.0, 2.0, "locomotive"),
+                build(0.5, 6.0, "boiler"),
+                build(-2.5, 0.5, "wooden-chest"),
+                build(-1.5, -4.5, "lab"),
+            ]
+        };
+        let with = |extra: Step| {
+            let mut steps = base();
+            steps.push(extra);
+            codes(&validate_rails(steps, inv)).into_iter().map(str::to_owned).collect::<Vec<_>>()
+        };
+        // Synthetic stacks are 50: fuel slots x stack, chest slots x stack, one stack per lab input.
+        assert!(with(put(5.0, 2.0, "coal", 150, "fuel")).is_empty());
+        assert_eq!(with(put(5.0, 2.0, "coal", 151, "fuel")), ["over-cap"]);
+        assert!(with(put(0.5, 6.0, "coal", 50, "fuel")).is_empty());
+        assert_eq!(with(put(0.5, 6.0, "coal", 51, "fuel")), ["over-cap"]);
+        assert_eq!(with(Step { inventory: None, ..put(0.5, 6.0, "coal", 51, "fuel") }), ["over-cap"]);
+        assert!(with(put(-2.5, 0.5, "coal", 800, "chest")).is_empty());
+        assert_eq!(with(put(-2.5, 0.5, "coal", 801, "chest")), ["over-cap"]);
+        assert_eq!(with(put(-1.5, -4.5, "automation-science-pack", 51, "input")), ["over-cap"]);
+        let d = validate_rails([base(), vec![put(0.5, 6.0, "coal", 51, "fuel")]].concat(), inv);
+        assert_eq!(d[0].message, "put 51 coal exceeds the 50 that fit in boiler's fuel inventory");
+    }
+
     fn fixture(path: &str) -> Option<String> {
         std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).ok()
+    }
+
+    #[test]
+    fn gotlap_tail_plan_validates_cleanly() {
+        let Ok(p) = Prototypes::shared() else { return };
+        let Some(text) = fixture("plans/gotlap-tail.json") else { return };
+        let plan: Plan = serde_json::from_str(&text).unwrap();
+        let seed_map: Option<SeedMap> = fixture("runs/corpus/seed-346705522.json").map(|t| serde_json::from_str(&t).unwrap());
+        assert_eq!(validate_plan(&plan, p, seed_map.as_ref()), vec![]);
     }
 
     #[test]

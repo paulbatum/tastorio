@@ -21,6 +21,10 @@ pub const STAND_TRIES: usize = 12;
 const BOILER_OFFSET: (f64, f64) = (0.5, 2.0);
 const ENGINE_OFFSET: (f64, f64) = (4.0, 2.0);
 const INLAND_OFFSET: (f64, f64) = (3.0, 6.0);
+/// Whether an inserter facing `d` picks up and drops at its prototype vectors turned opposite to `d`. Measured
+/// headless: a north-facing inserter picks up at `pickup_position` (north) and drops at `insert_position` (south),
+/// so the vectors turn with the direction itself.
+pub const INSERTER_DIR_FLIP: bool = false;
 pub const FURNACE_SEARCH_RADIUS: i32 = 32;
 
 /// Tiles (as centre offsets, pump facing north) that must be water: offshore-pump's second buildability rule.
