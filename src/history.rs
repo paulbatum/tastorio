@@ -8,7 +8,7 @@ use std::process::Command;
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 
-use crate::bench::{self, BenchRun, DEFAULT_SEEDS};
+use crate::bench::{self, BenchRun, DEFAULT_SEEDS, SHOWCASE_SEEDS};
 use crate::headless::TempDir;
 use crate::resources::Resources;
 use crate::types::BenchSummary;
@@ -42,7 +42,7 @@ fn archive_reason(summary: &BenchSummary, previous: Option<&BenchSummary>, force
     None
 }
 
-fn best_snapshot(goal_dir: &Path) -> Result<Option<BenchSummary>> {
+fn best_snapshot(goal_dir: &Path, total: usize) -> Result<Option<BenchSummary>> {
     let entries = match fs::read_dir(goal_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -59,6 +59,9 @@ fn best_snapshot(goal_dir: &Path) -> Result<Option<BenchSummary>> {
             continue;
         }
         let summary = bench::read_report(&path)?.summary;
+        if summary.total != total {
+            continue;
+        }
         let rank = |s: &BenchSummary| (s.passed, -s.median_ticks.unwrap_or(f64::INFINITY));
         if best.as_ref().is_none_or(|previous| rank(&summary) > rank(previous)) {
             best = Some(summary);
@@ -115,12 +118,13 @@ pub fn archive(
     options: &ArchiveOptions,
 ) -> Result<Option<(PathBuf, &'static str)>> {
     let BenchRun { report, plans } = run;
-    if options.no_archive || report.skip_headless || seeds != DEFAULT_SEEDS {
+    let eligible_seeds = seeds == DEFAULT_SEEDS || seeds == SHOWCASE_SEEDS;
+    if options.no_archive || report.skip_headless || !eligible_seeds {
         return Ok(None);
     }
 
     let goal_dir = root.join("history").join(&report.goal);
-    let previous = best_snapshot(&goal_dir)?;
+    let previous = best_snapshot(&goal_dir, report.summary.total)?;
     let summary = &report.summary;
     let Some(reason) = archive_reason(summary, previous.as_ref(), options.force_archive) else {
         return Ok(None);

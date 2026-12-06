@@ -19,6 +19,9 @@ use crate::headless::{self, repo_root, to_json_indented, write_atomic};
 use crate::types::{BenchReport, BenchSummary, Diagnostic, Plan, Prototypes, SeedMap, SeedResult, Severity};
 use crate::validator::validate_plan;
 
+/// The original two development seeds used for fast headless showcase & progress-video history.
+pub const SHOWCASE_SEEDS: [u64; 2] = [346705522, 3210708451];
+
 /// The Any% development corpus.
 pub const DEFAULT_SEEDS: [u64; 10] =
     [346705522, 3210708451, 97138427, 785026941, 1284916307, 1897342061, 2260384597, 2789613842, 3681950274, 4206831593];
@@ -63,10 +66,11 @@ pub fn cached_seed_map(seed: u64, map_gen_settings: Option<&Value>) -> Result<Se
     headless::inspect_seed(seed, 128, map_gen_settings, Some(&cache))
 }
 
-/// Parse `default` (10 seeds), `stress50` (50 seeds), `edge` (curated edge cases), or comma-separated unsigned 32-bit seeds.
+/// Parse `default` (10 seeds), `showcase` (2 original seeds), `stress50` (50 seeds), `edge` (curated edge cases), or comma-separated unsigned 32-bit seeds.
 pub fn parse_seeds(value: &str) -> Result<Vec<u64>, String> {
     match value {
         "default" => return Ok(DEFAULT_SEEDS.to_vec()),
+        "showcase" => return Ok(SHOWCASE_SEEDS.to_vec()),
         "stress50" => return Ok(STRESS_SEEDS.to_vec()),
         "edge" | "edge-cases" => return Ok(EDGE_CASE_SEEDS.to_vec()),
         _ => {}
@@ -75,7 +79,7 @@ pub fn parse_seeds(value: &str) -> Result<Vec<u64>, String> {
         .split(',')
         .map(|part| part.trim().parse::<i128>())
         .collect::<Result<_, _>>()
-        .map_err(|_| "expected default, stress50, edge, or comma-separated integer seeds".to_string())?;
+        .map_err(|_| "expected default, showcase, stress50, edge, or comma-separated integer seeds".to_string())?;
     let mut distinct = seeds.clone();
     distinct.sort_unstable();
     distinct.dedup();
