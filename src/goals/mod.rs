@@ -8,6 +8,7 @@ use crate::bench::{BenchConfig, SeedRun};
 pub mod gotlap;
 pub mod opening;
 pub mod steel_axe;
+pub mod steel_axe_micro;
 
 /// A benchmarkable goal: its names, tick budgets, and per-seed pipeline.
 #[derive(Debug)]
@@ -25,7 +26,7 @@ pub struct GoalSpec {
 }
 
 /// Every registered goal.
-pub static GOALS: &[&GoalSpec] = &[&steel_axe::SPEC, &gotlap::SPEC];
+pub static GOALS: &[&GoalSpec] = &[&steel_axe::SPEC, &steel_axe_micro::SPEC, &gotlap::SPEC];
 
 /// The registered goal called `name`.
 pub fn find_goal(name: &str) -> Result<&'static GoalSpec> {

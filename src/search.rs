@@ -138,7 +138,18 @@ pub fn beam_search<D: ScheduleDomain>(
 ) -> Option<(Vec<D::Task>, i64, usize)> {
     let mut init = SimState::new(D::route_cache(layout), prototypes, false, true);
     D::init_sim(&mut init, layout, cfg);
-    let mut beam: Vec<BeamEntry<'_, D>> = vec![(0, init, D::State::default(), Vec::new())];
+    beam_search_from::<D>(vec![(init, D::State::default())], layout, cfg, opts)
+}
+
+/// [`beam_search`] from given start states (e.g. a frontier handed over by an earlier split). The returned tasks
+/// continue from the start state they grew out of; every start must already be configured for `layout`.
+pub fn beam_search_from<'a, D: ScheduleDomain>(
+    starts: Vec<(SimState<'a>, D::State)>,
+    layout: &'a D::Layout,
+    cfg: &D::Config,
+    opts: &SearchOptions,
+) -> Option<(Vec<D::Task>, i64, usize)> {
+    let mut beam: Vec<BeamEntry<'a, D>> = starts.into_iter().map(|(sim, state)| (0, sim, state, Vec::new())).collect();
     let mut best_done: Option<(i64, Vec<D::Task>)> = None;
     let mut states_expanded = 0;
 
@@ -147,7 +158,7 @@ pub fn beam_search<D: ScheduleDomain>(
             break;
         }
         // Insertion-ordered map: a better state for a key replaces the old one in place.
-        let mut next: Vec<BeamEntry<'_, D>> = Vec::new();
+        let mut next: Vec<BeamEntry<'a, D>> = Vec::new();
         let mut index: FxHashMap<D::Key, usize> = FxHashMap::default();
         for (_, mut sim, state, tasks) in beam {
             if best_done.as_ref().is_some_and(|b| sim.tick >= b.0) {

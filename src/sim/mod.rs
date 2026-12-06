@@ -2231,7 +2231,11 @@ impl<'a> SimState<'a> {
         if avail >= 1 {
             self.take_all(slot.furnace, item, avail, "output", &note!(self, "Take {item} (~{avail}+)"))?;
             let tick = self.tick;
-            self.smelters_mut(metal)[i].take_plates(tick, avail);
+            // The runner takes everything, possibly a plate the conservative model has not credited yet, so restart
+            // the plate cycle after a drain rather than credit lagging progress moments later.
+            let sm = &mut self.smelters_mut(metal)[i];
+            sm.take_plates(tick, avail);
+            sm.acc = 0;
             taken = avail;
         }
         self.put(slot.drill, "coal", drill_coal, "fuel", "Refuel drill")?;
