@@ -150,7 +150,7 @@ local function game_end_advanced(message)
     local inner_frame = main_frame.add{ type = "frame", direction = "vertical", style="inside_shallow_frame", }
 
     do
-        local sub_header = inner_frame.add{ type = "frame", style="finished_game_subheader_frame", }
+        local sub_header = inner_frame.add{ type = "frame", style="subheader_frame", }
         local sub_header_flow = sub_header.add{ type = "flow", direction = "vertical", name = "head_time_flow",}
         sub_header_flow.add{ type = "label", caption = message .. " achieved", }
         sub_header.style.horizontally_stretchable = true
@@ -158,7 +158,7 @@ local function game_end_advanced(message)
 
     local scroll_flow = inner_frame.add{ type = "scroll-pane", direction = "vertical", style="scroll_pane_under_subheader"}
     scroll_flow.style.maximal_height = 500
-    local table_frame = scroll_flow.add{ type = "frame", direction = "vertical", style = "b_inner_frame"}
+    local table_frame = scroll_flow.add{ type = "frame", direction = "vertical", style = "inside_deep_frame"}
 
     local top_table = table_frame.add{ type = "table", style = "finished_game_table", column_count = 3,}
 
