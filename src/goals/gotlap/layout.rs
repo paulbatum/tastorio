@@ -261,7 +261,7 @@ fn try_layout(
         stands = make_stands(&coal_loops, power.stand, &cells, steel_row.stand, rail.stand);
         base = build_base_layout(sites, map, p, &footprints, &stands, slots, &[]);
     }
-    exclude_ambiguous_trees(&mut base, map, p);
+    exclude_ambiguous_mining_targets(&mut base, map, p);
     let tour = harvest_tour(&base, &coal_loops, &stands, cells[0].stand)?;
     let power_pole_crafts = (link_poles[0].len() + cells[0].poles.len()).div_ceil(2) as i64;
     let need_wood = (poles.len().div_ceil(2) + 2 * cfg.stone_drills) as i64;
@@ -281,9 +281,8 @@ fn try_layout(
     })
 }
 
-fn exclude_ambiguous_trees(base: &mut BaseLayout, map: &SeedMap, p: &Prototypes) {
-    // A click at one trunk can select a taller neighbour, outside the stand's mining reach.
-    // Reserve opening wood only from trees whose centre selects them unambiguously.
+fn exclude_ambiguous_mining_targets(base: &mut BaseLayout, map: &SeedMap, p: &Prototypes) {
+    // A canopy over a rock or tree trunk can select the wrong entity when the runner clicks its centre.
     let selection_boxes: Vec<_> = map
         .trees
         .iter()
@@ -294,11 +293,13 @@ fn exclude_ambiguous_trees(base: &mut BaseLayout, map: &SeedMap, p: &Prototypes)
             Some((pos, crate::sites::at(proto.selection_box, pos)))
         })
         .collect();
+    let unambiguous = |target: &Point| {
+        !selection_boxes.iter().any(|(pos, bounds)| pos != target && crate::validator::contains(*bounds, *target))
+    };
+    base.huge_rocks.retain(unambiguous);
+    base.big_rocks.retain(unambiguous);
     for (tree, wood) in base.sites.trees.iter().zip(&mut base.tree_wood) {
-        if selection_boxes
-            .iter()
-            .any(|(pos, bounds)| pos != tree && crate::validator::contains(*bounds, *tree))
-        {
+        if !unambiguous(tree) {
             *wood = 0;
         }
     }

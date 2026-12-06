@@ -208,14 +208,23 @@ fn print_diagnostics(plan: &Plan, prototypes: &Prototypes, seed_map: Option<&See
     diagnostics.iter().any(|d| d.severity == Severity::Error)
 }
 
+fn load_solve_seed_map(seed: u64, path: Option<&PathBuf>, settings: Option<&Value>, goal: &GoalSpec) -> Result<SeedMap> {
+    if let Some(path) = path {
+        return read_json(path);
+    }
+    let map = headless::inspect_seed(seed, 128, settings, None)?;
+    if goal.name == gotlap::SPEC.name {
+        gotlap::inspect_if_treeless(seed, map, settings)
+    } else {
+        Ok(map)
+    }
+}
+
 fn solve_command(args: SolveArgs, goal: &GoalSpec, verbose: bool) -> Result<ExitCode> {
     anyhow::ensure!(args.beam_width > 0, "--beam-width must be positive");
     let settings: Option<Value> = args.map_gen_settings.as_ref().map(read_json).transpose()?;
     let prototypes = Prototypes::shared()?;
-    let seed_map: SeedMap = match &args.seed_map {
-        Some(path) => read_json(path)?,
-        None => headless::inspect_seed(args.seed, 128, settings.as_ref(), None)?,
-    };
+    let seed_map = load_solve_seed_map(args.seed, args.seed_map.as_ref(), settings.as_ref(), goal)?;
     if goal.name == gotlap::SPEC.name {
         let (search, plan) = gotlap::build_gotlap_plan(&seed_map, prototypes, args.beam_width, settings, verbose)?;
         let ticks = goal.default_max_ticks.min(search.est_ticks + search.est_ticks / 10 + 3600);
@@ -275,10 +284,7 @@ fn trace_diff_command(args: TraceArgs) -> Result<ExitCode> {
     let settings: Option<Value> = args.map_gen_settings.as_ref().map(read_json).transpose()?;
     let prototypes = Prototypes::shared()?;
     println!("Loading seed map...");
-    let seed_map: SeedMap = match &args.seed_map {
-        Some(path) => read_json(path)?,
-        None => headless::inspect_seed(args.seed, 128, settings.as_ref(), None)?,
-    };
+    let seed_map = load_solve_seed_map(args.seed, args.seed_map.as_ref(), settings.as_ref(), args.goal)?;
     println!("Searching schedules...");
     if args.goal.name == gotlap::SPEC.name {
         let result = gotlap::optimize_gotlap_schedule(&seed_map, prototypes, args.beam_width, true)?;

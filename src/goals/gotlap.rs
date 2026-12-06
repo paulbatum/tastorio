@@ -6,6 +6,7 @@ use super::{
 use crate::{
     bench::{self, BenchConfig},
     blocks::find_coal_loops,
+    headless,
     search::{self, ScheduleDomain, SearchOptions, SearchResult},
     sim::*,
     sites::{extract_sites_with, footprint},
@@ -535,7 +536,7 @@ fn opening_tasks(sim: &SimState, prog: &OpeningProgress, layout: &GotlapLayout, 
     // 6. Chop a tree if we still need wood for stone chests or power poles.
     let wood_needed_still = layout.need_wood - 2 * prog.stone_built as i64;
     if wood < wood_needed_still && prog.used_trees.len() < layout.sites.trees.len() {
-        tasks.push(OpeningTask::ChopTree);
+        tasks.push(OpeningTask::ChopTree { search_off_grid: true });
     }
 
     // 7. Coal loop (once iron >= 2 so 2 drills easily produce 36 plates before fuel runs out).
@@ -735,7 +736,7 @@ pub fn run_seed(seed: u64, config: &BenchConfig) -> SeedResult {
     let mut stage = "inspect";
     let outcome = (|| -> Result<()> {
         let settings = bench::load_map_settings()?;
-        let seed_map = bench::cached_seed_map(seed, Some(&settings))?;
+        let seed_map = inspect_if_treeless(seed, bench::cached_seed_map(seed, Some(&settings))?, Some(&settings))?;
 
         stage = "optimize";
         let prototypes = Prototypes::shared()?;
@@ -765,6 +766,15 @@ pub fn run_seed(seed: u64, config: &BenchConfig) -> SeedResult {
         result.detail = format!("{e:#}");
     }
     result
+}
+
+/// Search farther for wood when automatic inspection found no trees in the starting area.
+pub fn inspect_if_treeless(seed: u64, seed_map: SeedMap, settings: Option<&Value>) -> Result<SeedMap> {
+    if seed_map.trees.is_empty() {
+        headless::inspect_seed(seed, 256, settings, None)
+    } else {
+        Ok(seed_map)
+    }
 }
 
 #[cfg(test)]

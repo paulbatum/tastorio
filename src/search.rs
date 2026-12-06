@@ -9,11 +9,11 @@ use std::fmt;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-use crate::sim::{RouteCache, SimResult, SimState, sim_bail};
+use crate::sim::{RouteCache, SimError, SimResult, SimState, sim_bail};
 use crate::types::Prototypes;
 
 /// A goal's schedule search problem.
@@ -225,9 +225,10 @@ pub fn replay<'a, D: ScheduleDomain>(
     let mut sim = SimState::new(D::route_cache(layout), prototypes, record_steps, false);
     D::init_sim(&mut sim, layout, &result.config);
     let mut state = D::State::default();
-    for &task in &result.tasks {
-        state = D::execute_task(&mut sim, &state, task, layout, &result.config)?;
-        sim.check_task_inventory()?;
+    for (index, &task) in result.tasks.iter().enumerate() {
+        let task_failed = |e| SimError(format!("task {} {task}: {e}", index + 1));
+        state = D::execute_task(&mut sim, &state, task, layout, &result.config).map_err(task_failed)?;
+        sim.check_task_inventory().map_err(task_failed)?;
     }
     if !D::is_done(&state) {
         sim_bail!("replayed schedule did not finish");
@@ -275,26 +276,47 @@ pub fn optimize<D: ScheduleDomain>(domain: &D, prototypes: &Prototypes, opts: &S
         bail!("No feasible {} schedule found across all macro candidates", domain.name());
     }
 
-    // Re-evaluate the top finalists with exact routing so obstacle detours are accounted for accurately.
+    // Only try lower-ranked candidates if no schedule in the current batch survives exact replay.
     results.sort_by_key(|r| r.est_ticks);
-    results.truncate(opts.finalists);
-    let exact: Vec<Option<i64>> = results.par_iter().map(|r| exact_replay_ticks(r, prototypes)).collect();
-    let mut best: Option<SearchResult<D>> = None;
-    for (finalist, exact_t) in results.into_iter().zip(exact) {
-        let Some(exact_t) = exact_t else { continue };
-        if opts.verbose {
-            println!(
-                "  exact replay: {} -> {exact_t}t ({:.1}s)",
-                domain.config_label(&finalist.config),
-                exact_t as f64 / 60.0
-            );
+    let mut first_error = None;
+    let mut ranked = results.into_iter();
+    loop {
+        let batch: Vec<_> = ranked.by_ref().take(opts.finalists).collect();
+        if batch.is_empty() {
+            break;
         }
-        if best.as_ref().is_none_or(|b| exact_t < b.est_ticks) {
-            best = Some(SearchResult { est_ticks: exact_t, ..finalist });
+        let exact: Vec<_> = batch.par_iter().map(|r| replay(r, prototypes, false).map(|(sim, _)| sim.tick)).collect();
+        let mut best: Option<SearchResult<D>> = None;
+        for (finalist, exact_t) in batch.into_iter().zip(exact) {
+            let exact_t = match exact_t {
+                Ok(ticks) => ticks,
+                Err(error) => {
+                    if opts.verbose {
+                        println!("  exact replay: {} -> {error}", domain.config_label(&finalist.config));
+                    }
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            if opts.verbose {
+                println!(
+                    "  exact replay: {} -> {exact_t}t ({:.1}s)",
+                    domain.config_label(&finalist.config),
+                    exact_t as f64 / 60.0
+                );
+            }
+            if best.as_ref().is_none_or(|b| exact_t < b.est_ticks) {
+                best = Some(SearchResult { est_ticks: exact_t, ..finalist });
+            }
+        }
+        if let Some(best) = best {
+            return Ok(SearchResult { candidates_evaluated: evaluated, states_expanded: total_expanded, ..best });
         }
     }
-    let best = best.ok_or_else(|| anyhow!("No finalist survived exact replay"))?;
-    Ok(SearchResult { candidates_evaluated: evaluated, states_expanded: total_expanded, ..best })
+    if let Some(error) = first_error {
+        bail!("No finalist survived exact replay: {error}");
+    }
+    bail!("No finalist survived exact replay")
 }
 
 #[cfg(test)]

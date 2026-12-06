@@ -283,7 +283,7 @@ pub fn execute_task<'a>(
         Task::LootWrecks { count } => open(OpeningTask::LootWrecks { count })?,
         Task::MineHugeRock { idx } => open(OpeningTask::MineHugeRock { idx })?,
         Task::MineBigRock { idx } => open(OpeningTask::MineBigRock { idx })?,
-        Task::ChopTree => open(OpeningTask::ChopTree)?,
+        Task::ChopTree => open(OpeningTask::ChopTree { search_off_grid: false })?,
         Task::PlaceIronSmelters { count, initial_coal } => open(OpeningTask::PlaceIronSmelters { count, initial_coal })?,
         Task::HandmineIron { count } => open(OpeningTask::HandmineIron { count })?,
         Task::MineOre { item, count } => open(OpeningTask::MineOre { item, count })?,

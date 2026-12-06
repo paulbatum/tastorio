@@ -484,7 +484,17 @@ local function start()
     storage.mode = "headless"
     local force = game.forces.player
     local spawn = force.get_spawn_position(surface)
-    surface.request_to_generate_chunks(spawn, 3)
+    -- With no player, distant parts of the route need to be generated before the run.
+    local radius = 3
+    local spawn_chunk_x, spawn_chunk_y = math.floor(spawn.x / 32), math.floor(spawn.y / 32)
+    for _, step in ipairs(steps) do
+      local pos = step[3]
+      if type(pos) == "table" and type(pos[1]) == "number" and type(pos[2]) == "number" then
+        radius = math.max(radius, math.abs(math.floor(pos[1] / 32) - spawn_chunk_x),
+          math.abs(math.floor(pos[2] / 32) - spawn_chunk_y))
+      end
+    end
+    surface.request_to_generate_chunks(spawn, radius)
     surface.force_generate_chunk_requests()
     c = surface.create_entity{name = "character", force = force,
       position = surface.find_non_colliding_position("character", spawn, 10, 0.5)}

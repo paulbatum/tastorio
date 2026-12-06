@@ -43,7 +43,9 @@ pub enum OpeningTask {
     MineBigRock {
         idx: usize,
     },
-    ChopTree,
+    ChopTree {
+        search_off_grid: bool,
+    },
     PlaceIronSmelters {
         count: usize,
         initial_coal: i64,
@@ -72,7 +74,7 @@ impl fmt::Display for OpeningTask {
             OpeningTask::LootWrecks { count } => write!(f, "LootWrecks(count={count})"),
             OpeningTask::MineHugeRock { idx } => write!(f, "MineHugeRock(idx={idx})"),
             OpeningTask::MineBigRock { idx } => write!(f, "MineBigRock(idx={idx})"),
-            OpeningTask::ChopTree => write!(f, "ChopTree()"),
+            OpeningTask::ChopTree { .. } => write!(f, "ChopTree()"),
             OpeningTask::PlaceIronSmelters { count, initial_coal } => {
                 write!(f, "PlaceIronSmelters(count={count}, initial_coal={initial_coal})")
             }
@@ -110,18 +112,24 @@ fn round2(v: f64) -> f64 {
 
 /// A clear spot about 2 tiles from `target`, preferring the side facing spawn.
 pub fn approach(sites: &Sites, target: Point) -> SimResult<Point> {
+    approach_where(sites, target, |_| true).ok_or_else(|| {
+        crate::sim::SimError(format!("no clear spot next to ({}, {})", target.x, target.y))
+    })
+}
+
+fn approach_where(sites: &Sites, target: Point, mut usable: impl FnMut(Point) -> bool) -> Option<Point> {
     let toward = (sites.spawn.y - target.y).atan2(sites.spawn.x - target.x);
     for radius in [2.0, 2.5, 3.0, 3.5] {
         for k in 0..16i32 {
             let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
             let angle = toward + sign * ((k + 1) / 2) as f64 * std::f64::consts::PI / 8.0;
             let point = Point::new(round2(target.x + radius * angle.cos()), round2(target.y + radius * angle.sin()));
-            if sites.clear(point) {
-                return Ok(point);
+            if sites.clear(point) && usable(point) {
+                return Some(point);
             }
         }
     }
-    sim_bail!("no clear spot next to ({}, {})", target.x, target.y)
+    None
 }
 
 /// A clear point within reach of `wreck` on the side facing `toward`.
@@ -292,27 +300,55 @@ pub fn loot_wrecks(sim: &mut SimState<'_>, sites: &Sites, wrecks: &[Wreck], towa
 }
 
 pub fn mine_huge_rock(sim: &mut SimState<'_>, sites: &Sites, rock: Point) -> SimResult<()> {
-    sim.walk_to(approach(sites, rock)?, "Walk to huge rock")?;
+    walk_to_rock(sim, sites, rock, "Walk to huge rock")?;
     sim.mine_entity(rock, HUGE_ROCK_TICKS, &[("stone", 24), ("coal", 24)], "Mine huge rock (guaranteed >=24 stone, >=24 coal)");
     Ok(())
 }
 
 pub fn mine_big_rock(sim: &mut SimState<'_>, sites: &Sites, rock: Point) -> SimResult<()> {
-    sim.walk_to(approach(sites, rock)?, "Walk to big rock for guaranteed stone")?;
+    walk_to_rock(sim, sites, rock, "Walk to big rock for guaranteed stone")?;
     sim.mine_entity(rock, BIG_ROCK_TICKS, &[("stone", 19)], "Mine big rock (+19..20 guaranteed stone)");
     Ok(())
 }
 
-pub fn chop_tree(sim: &mut SimState<'_>, layout: &BaseLayout, used_trees: &[usize]) -> SimResult<usize> {
+fn walk_to_rock(sim: &mut SimState<'_>, sites: &Sites, rock: Point, comment: &str) -> SimResult<()> {
+    let stand = approach(sites, rock)?;
+    if let Err(error) = sim.walk_to(stand, comment) {
+        // An opening build can cut off the original stand. Try the other sides of the rock.
+        let reach = sim.p.character.reach_resource_distance - 0.1;
+        if approach_where(sites, rock, |p| p != stand && dist(p, rock) <= reach && sim.walk_to(p, comment).is_ok()).is_none() {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+pub fn chop_tree(sim: &mut SimState<'_>, layout: &BaseLayout, used_trees: &[usize], search_off_grid: bool) -> SimResult<usize> {
     let trees = &layout.sites.trees;
     let mut cands: Vec<(f64, usize)> =
         trees.iter().enumerate().filter(|(i, _)| !used_trees.contains(i)).map(|(i, &t)| (dist(t, sim.pos), i)).collect();
     cands.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut chosen = None;
-    for &(_, i) in cands.iter().filter(|&&(_, i)| layout.tree_wood.get(i).is_some_and(|&w| w > 0)).take(30) {
-        let Ok(ap) = approach(&layout.sites_after, trees[i]) else { continue };
-        let connected = layout.spawn_reach.is_empty() || layout.spawn_reach.contains(&Tile::containing(ap));
-        if layout.sites_after.clear(ap) && connected {
+    let limit = if search_off_grid { cands.len() } else { 30 };
+    for &(_, i) in cands.iter().filter(|&&(_, i)| layout.tree_wood.get(i).is_some_and(|&w| w > 0)).take(limit) {
+        let tree = trees[i];
+        let in_spawn_reach = |p| layout.spawn_reach.is_empty() || layout.spawn_reach.contains(&Tile::containing(p));
+        let stand = if !search_off_grid {
+            approach(&layout.sites_after, tree).ok().filter(|&p| in_spawn_reach(p))
+        } else {
+            approach_where(&layout.sites_after, tree, |point| {
+                // Leave room for the runner's arrival tolerance before mining.
+                if dist(tree, point) > sim.p.character.reach_resource_distance - 0.1 {
+                    return false;
+                }
+                if layout.route_cache.poi.as_ref().is_some_and(|grid| !grid.on_grid(point)) {
+                    // A remote grove can be outside the factory's POI grid and still reachable.
+                    return layout.route_cache.walk_time(layout.sites.spawn, point).is_ok();
+                }
+                in_spawn_reach(point)
+            })
+        };
+        if let Some(ap) = stand {
             chosen = Some((i, ap));
             break;
         }
@@ -437,7 +473,9 @@ pub fn execute_open<'a>(
             mine_big_rock(sim, &layout.sites, layout.big_rocks[idx])?;
             next.big_mined |= 1 << idx;
         }
-        OpeningTask::ChopTree => next.used_trees.push(chop_tree(sim, layout, &next.used_trees)?),
+        OpeningTask::ChopTree { search_off_grid } => {
+            next.used_trees.push(chop_tree(sim, layout, &next.used_trees, search_off_grid)?);
+        }
         OpeningTask::PlaceIronSmelters { count, initial_coal } => {
             place_smelters(sim, Metal::Iron, &layout.iron_slots, next.iron_built, count, initial_coal, next.iron_built == 0)?;
             next.iron_built += count;

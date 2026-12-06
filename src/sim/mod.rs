@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::blocks::placement_tiles;
-use crate::sites::{PoiRouter, WalkMap, dist, walk_path, walk_ticks};
+use crate::sites::{PoiRouter, WalkMap, at, dist, walk_path, walk_ticks};
 use crate::trace_diff::StepRecorder;
 use crate::types::{CoalLoop, DrillFurnaceSlot, EntityPlacement, Plan, Point, Prototypes, Sites, Step, StepKind, Tile};
 
@@ -1352,6 +1352,14 @@ impl<'a> SimState<'a> {
         }
         let slot = self.smelters(metal)[i].slot.clone();
         self.ensure_stand(slot.stand, slot.furnace, &note!(self, "Walk to {item} cluster"))?;
+        if self.cfg.split_smelter_fuel && need_fuel && drill_coal > 0 {
+            let drill = &self.p.entities["burner-mining-drill"];
+            let drill_box = at(drill.collision_box, slot.drill);
+            let reach = self.p.character.reach_distance - 0.15;
+            if crate::validator::distance(self.pos, drill_box) > reach {
+                self.walk_to(slot.stand, "Walk to refuel drill")?;
+            }
+        }
         self.reach_at(slot.furnace, 0);
         let tick = self.tick;
         let mut avail = self.smelters_mut(metal)[i].available(tick);
@@ -2286,6 +2294,26 @@ mod tests {
         let entry = s.reach_tick(slot.furnace);
         assert!(entry < s.walk_end);
         assert_eq!(s.inv.get("iron-plate"), 30 + entry / SMELT_TICKS_DRILL);
+    }
+
+    #[test]
+    fn split_refuel_walks_when_only_the_furnace_is_in_reach() {
+        let Some(f) = fixture() else { return };
+        let mut s = f.reach_state(&[]);
+        s.cfg = SimConfig::GOTLAP;
+        let slot = DrillFurnaceSlot {
+            drill: pt(s.pos.x + s.reach + 1.75, s.pos.y),
+            furnace: pt(s.pos.x + s.reach - 0.25, s.pos.y),
+            direction: Direction::West,
+            stand: pt(s.pos.x + s.reach, s.pos.y + 2.0),
+            distance: 0.0,
+        };
+        s.iron_smelters.push(Smelter::new(slot.clone(), "iron-plate", 0, 0));
+        s.enable_fuel_bounds();
+        assert!(s.harvest_smelter(Metal::Iron, 0, 8, None, 0).unwrap().1);
+        assert_eq!(s.pos, slot.stand);
+        assert_eq!(s.steps[0].kind, StepKind::Walk);
+        assert!(s.steps.iter().any(|step| step.kind == StepKind::Put && step.x == Some(slot.drill.x)));
     }
 
     #[test]

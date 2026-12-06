@@ -105,6 +105,40 @@ fn opening_skips_tree_obscured_by_another_canopy() {
 }
 
 #[test]
+fn opening_skips_rock_obscured_by_tree_canopy() {
+    let Ok(p) = Prototypes::shared() else { return };
+    let Some(map) = crate::sites::test_support::seed_map(97138427) else { return };
+    let domain = Gotlap::new(&map, p);
+    let cfg = domain.candidates()[0];
+    let layout = domain.build_layout(&cfg).unwrap();
+    let shadowed_rock = Point::new(14.6875, 65.9375);
+    assert!(map.rocks.iter().any(|rock| Point::new(rock.x, rock.y) == shadowed_rock));
+    assert!(!layout.big_rocks.contains(&shadowed_rock));
+    assert!(layout.big_rocks.contains(&Point::new(15.75, 63.0)));
+}
+
+#[test]
+fn opening_chops_remote_dead_trees_outside_poi_grid() {
+    let Ok(p) = Prototypes::shared() else { return };
+    let Some(map) = crate::sites::test_support::seed_map(1897342061) else { return };
+    let domain = Gotlap::new(&map, p);
+    let cfg = domain.candidates()[0];
+    let layout = domain.build_layout(&cfg).unwrap();
+    let mut sim = SimState::new(&layout.route_cache, p, true, false);
+    Gotlap::init_sim(&mut sim, &layout, &cfg);
+    let mut used_trees = Vec::new();
+    for wood in (sim.inv.get("wood")..layout.need_wood).step_by(2) {
+        let tree = opening::chop_tree(&mut sim, &layout.base, &used_trees, true).unwrap();
+        assert!(!used_trees.contains(&tree));
+        assert_eq!(sim.inv.get("wood"), wood + 2);
+        assert!(!layout.route_cache.poi.as_ref().unwrap().on_grid(sim.pos));
+        used_trees.push(tree);
+    }
+    let plan = sim.to_plan(SPEC.goal, None);
+    assert!(crate::validator::validate_plan(&plan, p, Some(&map)).is_empty());
+}
+
+#[test]
 fn build_layout_rejects_invalid_lab_and_science_counts() {
     let Some(f) = fixture() else { return };
     for cfg in [
