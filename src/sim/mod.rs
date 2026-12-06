@@ -1247,6 +1247,16 @@ impl<'a> SimState<'a> {
         }
     }
 
+    /// The shared burner opening seeds both slots equally. Powered expansions can
+    /// start with the same furnace-to-drill ratio as their subsequent top-ups.
+    pub(crate) fn initial_furnace_fuel(&self, drill_fuel: i64) -> i64 {
+        if self.cfg.split_smelter_fuel && self.factory.as_ref().is_some_and(|f| f.power.is_some()) {
+            (3 * drill_fuel + 4) / 5
+        } else {
+            drill_fuel
+        }
+    }
+
     pub fn place_smelter(
         &mut self,
         slot: &DrillFurnaceSlot,
@@ -1264,14 +1274,18 @@ impl<'a> SimState<'a> {
         let furnace = EntityPlacement { item: "stone-furnace".into(), position: slot.furnace, direction: None };
         self.build(&furnace, &note!(self, "Place {label} furnace"))?;
         self.put(slot.drill, fuel_item, fuel_amount, "fuel", &note!(self, "Fuel {label} drill"))?;
-        self.put(slot.furnace, fuel_item, fuel_amount, "fuel", &note!(self, "Fuel {label} furnace"))?;
+        let furnace_fuel = self.initial_furnace_fuel(fuel_amount);
+        self.put(slot.furnace, fuel_item, furnace_fuel, "fuel", &note!(self, "Fuel {label} furnace"))?;
         // First ore takes 240 ticks + 192 ticks to smelt: count plates from tick + 192 + SAFETY.
         let mut sm = Smelter::new(slot.clone(), metal.plate(), self.tick + 192 + SAFETY, self.tick + fuel_amount * fuel_ticks(fuel_item));
         sm.drill_fuel_put = fuel_amount;
-        self.smelters_mut(metal).push(sm);
         if self.cfg.split_smelter_fuel {
             self.enable_fuel_bounds();
+            let mut bounds = FuelBounds2::new(fuel_amount);
+            bounds.furnace.put = furnace_fuel;
+            self.factory.as_mut().unwrap().smelter_fuel[metal as usize].push(bounds);
         }
+        self.smelters_mut(metal).push(sm);
         Ok(())
     }
 
@@ -1302,67 +1316,71 @@ impl<'a> SimState<'a> {
             self.enable_fuel_bounds();
         }
         for i in 0..self.smelters(metal).len() {
-            if let Some(stop) = stop_at
-                && self.inv.get(item) >= stop
-                && refuel_coal <= 0
-            {
+            if stop_at.is_some_and(|stop| self.inv.get(item) >= stop) && refuel_coal <= 0 {
                 break;
             }
-            let tick = self.tick;
-            let avail = self.smelters_mut(metal)[i].available(tick);
-            let fuel_until = self.smelters(metal)[i].fuel_until;
-            let (drill_coal, furnace_coal, threshold) = if self.cfg.split_smelter_fuel {
-                let bounds = self.factory.as_ref().unwrap().smelter_fuel[metal as usize][i];
-                let (d, f) = bounds.top_up(&self.smelters(metal)[i], refuel_coal.max(0));
-                (d, f, 4000)
-            } else {
-                (refuel_coal, refuel_coal, 2500)
-            };
-            let need_fuel = drill_coal + furnace_coal > 0
-                && fuel_until - self.tick < threshold
-                && self.inv.get("coal") - reserve_coal >= drill_coal + furnace_coal;
-            let min_take = if refuel_coal > 0 { 3 } else { 1 };
-            if avail < min_take && !need_fuel {
-                continue;
-            }
-            let slot = self.smelters(metal)[i].slot.clone();
-            self.ensure_stand(slot.stand, slot.furnace, &note!(self, "Walk to {item} cluster"))?;
-            self.reach_at(slot.furnace, 0);
-            let tick = self.tick;
-            let mut avail = self.smelters_mut(metal)[i].available(tick);
-            if let Some(stop) = stop_at {
-                avail = avail.min((stop - self.inv.get(item)).max(0));
-            }
-            if avail >= min_take {
-                let comment = note!(self, "Take {item} (~{avail}+)");
-                self.take_all(slot.furnace, item, avail, "output", &comment)?;
-                let tick = self.tick;
-                let sm = &mut self.smelters_mut(metal)[i];
-                let stored = sm.stored;
-                sm.take_plates(tick, stored);
-                total += avail;
-            }
-            if need_fuel {
-                self.put(slot.drill, "coal", drill_coal, "fuel", "Refuel drill")?;
-                self.put(slot.furnace, "coal", furnace_coal, "fuel", "Refuel furnace")?;
-                let tick = self.tick;
-                if drill_coal > 0 {
-                    self.smelters_mut(metal)[i].refuel(tick, drill_coal, "coal");
-                }
-                if self.cfg.split_smelter_fuel {
-                    let bounds = &mut self.factory.as_mut().unwrap().smelter_fuel[metal as usize][i];
-                    bounds.drill.put += drill_coal;
-                    bounds.furnace.put += furnace_coal;
-                }
-            }
-            if let Some(stop) = stop_at
-                && self.inv.get(item) >= stop
-                && !need_fuel
-            {
+            let (taken, fuelled) = self.harvest_smelter(metal, i, refuel_coal, stop_at, reserve_coal)?;
+            total += taken;
+            if stop_at.is_some_and(|stop| self.inv.get(item) >= stop) && !fuelled {
                 break;
             }
         }
         Ok(total)
+    }
+
+    pub(crate) fn harvest_smelter(
+        &mut self, metal: Metal, i: usize, refuel_coal: i64, stop_at: Option<i64>, reserve_coal: i64,
+    ) -> SimResult<(i64, bool)> {
+        let item = metal.plate();
+        let mut total = 0;
+        let tick = self.tick;
+        let avail = self.smelters_mut(metal)[i].available(tick);
+        let fuel_until = self.smelters(metal)[i].fuel_until;
+        let (drill_coal, furnace_coal, threshold) = if self.cfg.split_smelter_fuel {
+            let bounds = self.factory.as_ref().unwrap().smelter_fuel[metal as usize][i];
+            let (d, f) = bounds.top_up(&self.smelters(metal)[i], refuel_coal.max(0));
+            (d, f, 4000)
+        } else {
+            (refuel_coal, refuel_coal, 2500)
+        };
+        let need_fuel = drill_coal + furnace_coal > 0
+            && fuel_until - self.tick < threshold
+            && self.inv.get("coal") - reserve_coal >= drill_coal + furnace_coal;
+        let min_take = if refuel_coal > 0 { 3 } else { 1 };
+        if avail < min_take && !need_fuel {
+            return Ok((0, false));
+        }
+        let slot = self.smelters(metal)[i].slot.clone();
+        self.ensure_stand(slot.stand, slot.furnace, &note!(self, "Walk to {item} cluster"))?;
+        self.reach_at(slot.furnace, 0);
+        let tick = self.tick;
+        let mut avail = self.smelters_mut(metal)[i].available(tick);
+        if let Some(stop) = stop_at {
+            avail = avail.min((stop - self.inv.get(item)).max(0));
+        }
+        if avail >= min_take {
+            let comment = note!(self, "Take {item} (~{avail}+)");
+            self.take_all(slot.furnace, item, avail, "output", &comment)?;
+            let tick = self.tick;
+            let sm = &mut self.smelters_mut(metal)[i];
+            let stored = sm.stored;
+            sm.take_plates(tick, stored);
+            total = avail;
+        }
+        if need_fuel {
+            self.put(slot.drill, "coal", drill_coal, "fuel", "Refuel drill")?;
+            self.put(slot.furnace, "coal", furnace_coal, "fuel", "Refuel furnace")?;
+            let tick = self.tick;
+            if drill_coal > 0 {
+                self.smelters_mut(metal)[i].refuel(tick, drill_coal, "coal");
+            }
+            if self.cfg.split_smelter_fuel {
+                let bounds = &mut self.factory.as_mut().unwrap().smelter_fuel[metal as usize][i];
+                bounds.drill.put += drill_coal;
+                bounds.furnace.put += furnace_coal;
+            }
+        }
+        Ok((total, need_fuel))
     }
 
     fn extra_loop_count(&self) -> usize {
@@ -1384,37 +1402,43 @@ impl<'a> SimState<'a> {
     pub fn harvest_coal_loop(&mut self) -> SimResult<i64> {
         let mut gained = 0;
         for l in 0..=self.extra_loop_count() {
-            let Some(cs) = self.coal_loop_state(l) else { continue };
-            let coal_loop = cs.coal_loop;
-            if self.cfg.coal_saturation && self.factory.as_ref().and_then(|f| f.loop_sat.get(l)).is_none_or(Vec::is_empty) {
-                let stock = cs.taken.iter().map(|&taken| (0, if taken == 0 { cs.start_tick + 300 } else { self.tick })).collect();
-                let sat = &mut self.factory.get_or_insert_with(Box::default).loop_sat;
-                if sat.len() <= l {
-                    sat.resize_with(l + 1, Vec::new);
-                }
-                sat[l] = stock;
+            gained += self.harvest_loop_at(l)?;
+        }
+        Ok(gained)
+    }
+
+    pub(crate) fn harvest_loop_at(&mut self, l: usize) -> SimResult<i64> {
+        let mut gained = 0;
+        let Some(cs) = self.coal_loop_state(l) else { return Ok(0) };
+        let coal_loop = cs.coal_loop;
+        if self.cfg.coal_saturation && self.factory.as_ref().and_then(|f| f.loop_sat.get(l)).is_none_or(Vec::is_empty) {
+            let stock = cs.taken.iter().map(|&taken| (0, if taken == 0 { cs.start_tick + 300 } else { self.tick })).collect();
+            let sat = &mut self.factory.get_or_insert_with(Box::default).loop_sat;
+            if sat.len() <= l {
+                sat.resize_with(l + 1, Vec::new);
             }
-            let total: i64 = (0..coal_loop.drills.len()).map(|i| self.loop_stock(l, i)).sum();
-            if total < if l == 0 { 1 } else { 8 } {
+            sat[l] = stock;
+        }
+        let total: i64 = (0..coal_loop.drills.len()).map(|i| self.loop_stock(l, i)).sum();
+        if total < if l == 0 { 1 } else { 8 } {
+            return Ok(0);
+        }
+        self.walk_to(coal_loop.stand, "Walk to coal loop")?;
+        for (i, d) in coal_loop.drills.iter().enumerate() {
+            self.reach_at(d.position, 0);
+            let avail = self.loop_stock(l, i);
+            if avail == 0 {
                 continue;
             }
-            self.walk_to(coal_loop.stand, "Walk to coal loop")?;
-            for (i, d) in coal_loop.drills.iter().enumerate() {
-                self.reach_at(d.position, 0);
-                let avail = self.loop_stock(l, i);
-                if avail == 0 {
-                    continue;
-                }
-                let comment = note!(self, "Take {avail} coal from coal loop");
-                let take_tick = self.tick;
-                self.try_take(d.position, "coal", avail, "fuel", &comment)?;
-                if self.cfg.coal_saturation {
-                    self.factory.as_mut().unwrap().loop_sat[l][i] = (0, take_tick);
-                }
-                let cs = if l == 0 { self.coal_state.as_mut().unwrap() } else { &mut self.factory.as_mut().unwrap().extra_coal_loops[l - 1] };
-                cs.taken[i] += avail;
-                gained += avail;
+            let comment = note!(self, "Take {avail} coal from coal loop");
+            let take_tick = self.tick;
+            self.try_take(d.position, "coal", avail, "fuel", &comment)?;
+            if self.cfg.coal_saturation {
+                self.factory.as_mut().unwrap().loop_sat[l][i] = (0, take_tick);
             }
+            let cs = if l == 0 { self.coal_state.as_mut().unwrap() } else { &mut self.factory.as_mut().unwrap().extra_coal_loops[l - 1] };
+            cs.taken[i] += avail;
+            gained += avail;
         }
         Ok(gained)
     }
@@ -1422,32 +1446,38 @@ impl<'a> SimState<'a> {
     pub fn harvest_stone_drills(&mut self, refuel_coal: i64) -> SimResult<i64> {
         let mut gained = 0;
         for i in 0..self.stone_drills.len() {
-            let sd = &self.stone_drills[i];
-            let avail = sd.available(self.tick);
-            let need_fuel = refuel_coal > 0 && sd.fuel_until - self.tick < 2000 && self.inv.get("coal") >= refuel_coal;
-            if avail <= 0 && !need_fuel {
-                continue;
-            }
-            let (stand, chest, drill) = (sd.stand, sd.chest, sd.drill);
-            self.ensure_stand(stand, chest, "Walk to stone drills")?;
-            self.reach_at(chest, 0);
-            let avail = self.stone_drills[i].available(self.tick);
-            if avail > 0 {
-                let comment = note!(self, "Take {avail} stone");
-                self.try_take(chest, "stone", avail, "chest", &comment)?;
-                self.stone_drills[i].taken += avail;
-                gained += avail;
-            }
-            if need_fuel {
-                self.put(drill, "coal", refuel_coal, "fuel", "Refuel stone drill")?;
-                let tick = self.tick;
-                let sd = &mut self.stone_drills[i];
-                if tick > sd.fuel_until {
-                    sd.start_tick += tick - sd.fuel_until;
-                    sd.fuel_until = tick + refuel_coal * STONE_DRILL_FUEL_TICKS;
-                } else {
-                    sd.fuel_until += refuel_coal * STONE_DRILL_FUEL_TICKS;
-                }
+            gained += self.harvest_stone_at(i, refuel_coal)?;
+        }
+        Ok(gained)
+    }
+
+    pub(crate) fn harvest_stone_at(&mut self, i: usize, refuel_coal: i64) -> SimResult<i64> {
+        let mut gained = 0;
+        let sd = &self.stone_drills[i];
+        let avail = sd.available(self.tick);
+        let need_fuel = refuel_coal > 0 && sd.fuel_until - self.tick < 2000 && self.inv.get("coal") >= refuel_coal;
+        if avail <= 0 && !need_fuel {
+            return Ok(0);
+        }
+        let (stand, chest, drill) = (sd.stand, sd.chest, sd.drill);
+        self.ensure_stand(stand, chest, "Walk to stone drills")?;
+        self.reach_at(chest, 0);
+        let avail = self.stone_drills[i].available(self.tick);
+        if avail > 0 {
+            let comment = note!(self, "Take {avail} stone");
+            self.try_take(chest, "stone", avail, "chest", &comment)?;
+            self.stone_drills[i].taken += avail;
+            gained += avail;
+        }
+        if need_fuel {
+            self.put(drill, "coal", refuel_coal, "fuel", "Refuel stone drill")?;
+            let tick = self.tick;
+            let sd = &mut self.stone_drills[i];
+            if tick > sd.fuel_until {
+                sd.start_tick += tick - sd.fuel_until;
+                sd.fuel_until = tick + refuel_coal * STONE_DRILL_FUEL_TICKS;
+            } else {
+                sd.fuel_until += refuel_coal * STONE_DRILL_FUEL_TICKS;
             }
         }
         Ok(gained)

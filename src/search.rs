@@ -75,11 +75,13 @@ pub struct SearchOptions {
     pub finalists: usize,
     /// Print a line per candidate and finalist.
     pub verbose: bool,
+    /// Include layout starts and failure reasons in verbose progress.
+    pub log_layouts: bool,
 }
 
 impl SearchOptions {
     pub fn new(beam_width: usize) -> Self {
-        Self { beam_width, max_depth: 40, finalists: 8, verbose: false }
+        Self { beam_width, max_depth: 40, finalists: 8, verbose: false, log_layouts: false }
     }
 }
 
@@ -199,7 +201,15 @@ pub fn search_config<D: ScheduleDomain>(
     cfg: &D::Config,
     opts: &SearchOptions,
 ) -> Option<SearchResult<D>> {
-    let layout = Arc::new(domain.build_layout(cfg).ok()?);
+    let layout = match domain.build_layout(cfg) {
+        Ok(layout) => Arc::new(layout),
+        Err(e) => {
+            if opts.verbose && opts.log_layouts {
+                println!("  {cfg}: layout infeasible: {e}");
+            }
+            return None;
+        }
+    };
     let (tasks, est_ticks, states_expanded) = beam_search::<D>(&layout, prototypes, cfg, opts)?;
     Some(SearchResult { config: cfg.clone(), layout, tasks, est_ticks, candidates_evaluated: 1, states_expanded })
 }
@@ -238,6 +248,9 @@ pub fn optimize<D: ScheduleDomain>(domain: &D, prototypes: &Prototypes, opts: &S
         .par_iter()
         .enumerate()
         .map(|(idx, cfg)| {
+            if opts.verbose && opts.log_layouts {
+                println!("  [{}/{n}] starting {}", idx + 1, domain.config_label(cfg));
+            }
             let res = search_config(domain, prototypes, cfg, opts);
             if opts.verbose {
                 match &res {
@@ -336,6 +349,8 @@ mod tests {
             assert_eq!(sim.steps.len(), usize::from(record));
             assert_eq!(sim.tick, winner.est_ticks);
         }
+        let (predictions, _, _) = crate::trace_diff::replay_predictions(&winner, p).unwrap();
+        assert_eq!(predictions.last().unwrap().sim_done, winner.est_ticks);
         // Legacy opening calls without a Result still reject the entire branch on overflow.
         assert!(search_config(&domain, p, &4, &opts).is_none());
         winner.config = 4;

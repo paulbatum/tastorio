@@ -366,7 +366,7 @@ impl<'a> SimState<'a> {
 
 pub const LAB_DUR: i64 = 1818;
 pub const LAB_PACK_LIMIT: i64 = 190;
-pub const RESEARCH_GATE_MARGIN: i64 = 180;
+pub const RESEARCH_GATE_MARGIN: i64 = 720;
 const LAB_PACKS: [&str; 2] = ["automation-science-pack", "logistic-science-pack"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

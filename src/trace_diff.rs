@@ -17,7 +17,7 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 use crate::search::{ScheduleDomain, SearchResult};
-use crate::sim::SimState;
+use crate::sim::{RESEARCH_GATE_MARGIN, SimState};
 use crate::sites::walk_ticks;
 use crate::types::{Point, Prototypes, RunResult, Step, StepKind};
 
@@ -185,8 +185,22 @@ pub fn replay_predictions<D: ScheduleDomain>(
     result: &SearchResult<D>,
     prototypes: &Prototypes,
 ) -> Result<(Vec<PredictedStep>, Vec<TaskSpan>, BTreeMap<String, i64>)> {
+    let Replay { steps, spans, research, .. } = replay_with_gates(result, prototypes)?;
+    Ok((steps, spans, research))
+}
+
+struct Replay {
+    steps: Vec<PredictedStep>,
+    spans: Vec<TaskSpan>,
+    research: BTreeMap<String, i64>,
+    /// In the order in which the factory model scheduled the lab technologies.
+    lab_techs: Vec<&'static str>,
+}
+
+fn replay_with_gates<D: ScheduleDomain>(result: &SearchResult<D>, prototypes: &Prototypes) -> Result<Replay> {
     let layout = &*result.layout;
     let mut sim = SimState::new(D::route_cache(layout), prototypes, true, false);
+    D::init_sim(&mut sim, layout, &result.config);
     sim.tracer = Some(Box::default());
     let mut state = D::State::default();
     let mut spans = Vec::with_capacity(result.tasks.len());
@@ -197,21 +211,39 @@ pub fn replay_predictions<D: ScheduleDomain>(
         let first = sim.steps.len();
         state = D::execute_task(&mut sim, &state, task, layout, &result.config)
             .map_err(|e| anyhow!("replay failed at task {i} ({task}): {e}"))?;
+        sim.check_task_inventory().with_context(|| format!("inventory after task {i} ({task})"))?;
         let tick = sim.tick;
         if let Some(t) = sim.tracer.as_deref_mut() {
             t.close_open(tick);
         }
         spans.push(TaskSpan { index: i, name: task.to_string(), first_step: first, end_step: sim.steps.len() });
     }
-    let research = sim.research_done().map(|(tech, tick)| (tech.to_string(), tick)).collect();
-    let preds = sim.tracer.take().map(|t| t.into_predictions()).unwrap_or_default();
-    Ok((preds, spans, research))
+    anyhow::ensure!(D::is_done(&state), "replayed schedule did not finish");
+    let mut research: BTreeMap<_, _> = sim.research_done().map(|(tech, tick)| (tech.to_string(), tick)).collect();
+    let mut lab_techs = Vec::new();
+    if let Some(model) = sim.factory.as_ref().and_then(|f| f.research.as_ref()) {
+        for tech in model.techs.iter() {
+            lab_techs.push(tech.name);
+            if let Some(tick) = model.predict_done(tech.name) {
+                // unlock_tick applies RESEARCH_GATE_MARGIN to the unpadded model completion.
+                research.insert(tech.name.to_owned(), tick);
+            }
+        }
+    }
+    let steps = sim.tracer.take().map(|t| t.into_predictions()).unwrap_or_default();
+    Ok(Replay { steps, spans, research, lab_techs })
 }
 
 /// Replay `result` on the sim and align it with the runner trace `run`.
 pub fn analyze_run<D: ScheduleDomain>(result: &SearchResult<D>, prototypes: &Prototypes, run: &RunResult) -> Result<TraceReport> {
-    let (preds, spans, research) = replay_predictions(result, prototypes)?;
-    Ok(analyze(&preds, &spans, run, Some(&research)))
+    let replay = replay_with_gates(result, prototypes)?;
+    let mut report = analyze(&replay.steps, &replay.spans, run, Some(&replay.research));
+    report.research_gates = replay.lab_techs.iter().map(|name| {
+        let sim_done = replay.research.get(*name).copied();
+        let real_tick = report.research.iter().find(|(n, _, _)| n == *name).and_then(|(_, _, t)| *t);
+        ResearchGate::new(name, sim_done, real_tick)
+    }).collect();
+    Ok(report)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -310,6 +342,22 @@ fn serialize_indices<S: Serializer>(steps: &[StepTiming], s: S) -> std::result::
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ResearchGate {
+    pub name: String,
+    pub sim_done: Option<i64>,
+    pub real_tick: Option<i64>,
+    /// Ticks between the real completion and the earliest gated step.
+    pub slack: Option<i64>,
+}
+
+impl ResearchGate {
+    fn new(name: &str, sim_done: Option<i64>, real_tick: Option<i64>) -> Self {
+        let slack = sim_done.zip(real_tick).map(|(sim, real)| sim + RESEARCH_GATE_MARGIN - real);
+        Self { name: name.into(), sim_done, real_tick, slack }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TraceReport {
     pub reason: Option<String>,
     pub sim_final_tick: i64,
@@ -325,6 +373,7 @@ pub struct TraceReport {
     pub divergence: Option<Divergence>,
     /// (tech, sim tick, real tick).
     pub research: Vec<(String, Option<i64>, Option<i64>)>,
+    pub research_gates: Vec<ResearchGate>,
     pub warnings: Vec<Value>,
     pub errors: Vec<Value>,
 }
@@ -341,7 +390,15 @@ impl TraceReport {
 
 fn wait_category(comment: Option<&str>) -> &'static str {
     let c = comment.unwrap_or_default().to_lowercase();
-    if c.contains("iron-plate") {
+    if c.contains("research") {
+        "lab research"
+    } else if c.contains("wait for queued") {
+        "wait: queued intermediate"
+    } else if c.contains("power") {
+        "wait: power"
+    } else if c.contains("service") {
+        "wait: service"
+    } else if c.contains("iron-plate") {
         "wait: iron"
     } else if c.contains("copper-plate") {
         "wait: copper"
@@ -351,10 +408,8 @@ fn wait_category(comment: Option<&str>) -> &'static str {
         "wait: stone"
     } else if c.contains("steel") && c.contains("smelt") {
         "steel smelting"
-    } else if c.contains("research") {
-        "lab research"
     } else if c.contains("assembler") {
-        "assembler red science"
+        "wait: assembler"
     } else {
         "hand-crafting" // untagged waits come from `wait_for_item` on queued crafts
     }
@@ -529,6 +584,7 @@ pub fn analyze(
         top_drifts: top,
         divergence,
         research,
+        research_gates: vec![],
         warnings: run.warnings.clone(),
         errors: run.errors.clone(),
     }
@@ -687,6 +743,14 @@ pub fn format_report(r: &TraceReport) -> String {
         for (name, sim, real) in &r.research {
             let drift = sim.zip(*real).map(|(s, r)| r - s);
             out.push(format!("  {name:<16} {:>8} {:>10} {:>10}", clock(*sim), clock(*real), sec(drift, true)));
+        }
+        out.push(String::new());
+    }
+
+    if !r.research_gates.is_empty() {
+        out.push("Research gates                    real_tick    sim_done   slack (ticks)".into());
+        for gate in &r.research_gates {
+            out.push(format!("  {:<30} {:>9} {:>11} {:>15}", gate.name, opt(gate.real_tick), opt(gate.sim_done), opt(gate.slack)));
         }
         out.push(String::new());
     }
@@ -910,6 +974,17 @@ mod tests {
     }
 
     #[test]
+    fn research_gate_slack_uses_raw_completion_in_ticks() {
+        let gate = ResearchGate::new("engine", Some(3000), Some(3010));
+        assert_eq!(gate.slack, Some(RESEARCH_GATE_MARGIN - 10));
+        assert_eq!(ResearchGate::new("railway", Some(9000), None).slack, None);
+        let mut r = analyze(&[], &[], &trace(&[], None, vec![]), None);
+        r.research_gates.push(gate);
+        assert!(format_report(&r).contains("Research gates"));
+        assert_eq!(r.to_json()["research_gates"][0]["slack"], RESEARCH_GATE_MARGIN - 10);
+    }
+
+    #[test]
     fn categories() {
         assert_eq!(step_category(Mine, Some("Chop tree for 4 wood")), "mining trees");
         assert_eq!(step_category(Mine, Some("Hand-mine 8 iron ore")), "mining ore");
@@ -917,7 +992,10 @@ mod tests {
         assert_eq!(step_category(Wait, Some("Wait for stone drills")), "wait: stone");
         assert_eq!(step_category(Wait, Some("Wait for steel-processing research to finish")), "lab research");
         assert_eq!(step_category(Wait, Some("Wait for copper-plate")), "wait: copper");
-        assert_eq!(step_category(Wait, Some("Wait for assembler output")), "assembler red science");
+        assert_eq!(step_category(Wait, Some("Wait for assembler output")), "wait: assembler");
+        assert_eq!(step_category(Wait, Some("Wait for service")), "wait: service");
+        assert_eq!(step_category(Wait, Some("Wait for power coal")), "wait: power");
+        assert_eq!(step_category(Wait, Some("Wait for queued iron-plate")), "wait: queued intermediate");
         assert_eq!(step_category(Wait, None), "hand-crafting");
         assert_eq!(step_category(Take, Some("Take iron")), "build & logistics");
         assert_eq!(step_category(Walk, None), "walking");

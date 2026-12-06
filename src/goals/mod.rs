@@ -6,6 +6,8 @@ use anyhow::{Result, anyhow};
 use crate::bench::BenchConfig;
 use crate::types::SeedResult;
 
+pub mod gotlap;
+pub mod opening;
 pub mod steel_axe;
 
 /// A benchmarkable goal: its names, tick budgets, and per-seed pipeline.
@@ -24,7 +26,7 @@ pub struct GoalSpec {
 }
 
 /// Every registered goal.
-pub static GOALS: &[&GoalSpec] = &[&steel_axe::SPEC];
+pub static GOALS: &[&GoalSpec] = &[&steel_axe::SPEC, &gotlap::SPEC];
 
 /// The registered goal called `name`.
 pub fn find_goal(name: &str) -> Result<&'static GoalSpec> {
@@ -42,6 +44,8 @@ mod tests {
     fn find_goal_by_name() {
         let spec = find_goal("steel-axe").unwrap();
         assert_eq!((spec.goal, spec.default_max_ticks, spec.target_ticks), ("research steel-axe", 70000, 12 * 3600));
+        let spec = find_goal("gotlap").unwrap();
+        assert_eq!((spec.goal, spec.default_max_ticks, spec.target_ticks), ("place locomotive", 216_000, 144_000));
         let err = find_goal("nope").unwrap_err().to_string();
         assert!(err.contains("`nope`") && err.contains("steel-axe"), "{err}");
     }

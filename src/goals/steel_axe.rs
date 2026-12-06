@@ -9,35 +9,31 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
-use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use rustc_hash::FxHashSet;
 use serde_json::Value;
 
 use crate::bench::{self, BenchConfig};
-use crate::blocks::{drill_output, find_coal_loop, find_furnace_row, find_power_lab_block, occupied};
+use crate::blocks::{find_coal_loop, find_furnace_row, find_power_lab_block, occupied};
 use crate::goals::GoalSpec;
 use crate::search::{self, ScheduleDomain, SearchOptions, SearchResult};
-use crate::sim::{CoalLoopState, Metal, RouteCache, SimResult, SimState, StoneDrillState, note, sim_bail};
-use crate::sites::{PoiRouter, at, dist, extract_sites, footprint};
+use crate::sim::{Metal, RouteCache, SimResult, SimState, note, sim_bail};
+use crate::sites::{dist, extract_sites, footprint};
 use crate::types::{
-    CoalLoop, DrillFurnaceSlot, EntityPlacement, FurnaceRow, Plan, Point, PowerLabBlock, Prototypes, SeedMap,
-    SeedResult, Sites, Tile, Wreck,
+    CoalLoop, FurnaceRow, Plan, Point, PowerLabBlock, Prototypes, SeedMap,
+    SeedResult, Sites, Tile,
 };
-use crate::validator::distance;
+use super::opening::{OpeningProgress, OpeningTask, execute_open, ensure_stone_for, ensure_coal_for};
+pub use super::opening::{Ore, approach, loot_point, safe_stand, reachable, find_handmine_ore, HUGE_ROCK_TICKS, BIG_ROCK_TICKS, TREE_TICKS, HANDMINE_MIN_ORE};
+pub use crate::layout::POI_MARGIN;
+use crate::layout::{BaseLayout, build_base_layout, is_big_rock};
 
 pub const BOILER_COAL_TICKS: i64 = 600; // conservative boiler burn ticks per coal under lab+assembler load
 pub const RED_CRAFT_TICKS: i64 = 333; // hand-craft ticks per red science including its gear (301 + 32)
 pub const RED_LAB_TICKS: i64 = 300; // steel-processing lab ticks per red science
 pub const NEAR_ROCK: f64 = 65.0; // rocks farther than this from spawn are not worth an opening detour
-// Entity mining ticks: minable time / character mining speed (the runner's `mine` ends when the entity is gone).
-pub const HUGE_ROCK_TICKS: i64 = 360;
-pub const BIG_ROCK_TICKS: i64 = 240;
-pub const TREE_TICKS: i64 = 60;
-/// Hand-mining tiles must hold more ore than any schedule mines from one (stone: <= 180).
-pub const HANDMINE_MIN_ORE: i64 = 250;
 /// ~19.4 min cap for headless verification.
 pub const VERIFY_TICKS: i64 = 70000;
 /// Stall limit for headless verification runs.
@@ -87,52 +83,22 @@ impl fmt::Display for ScheduleConfig {
 /// Precomputed non-overlapping geometric blocks and resource targets for a seed + [`ScheduleConfig`].
 #[derive(Debug)]
 pub struct SteelAxeLayout {
-    pub sites: Arc<Sites>,
-    pub sites_after: Arc<Sites>,
-    /// Routes over `sites`, with `sites_after` as the static (all-buildings) map.
-    pub route_cache: RouteCache,
-    pub iron_slots: Vec<DrillFurnaceSlot>,
-    pub copper_slots: Vec<DrillFurnaceSlot>,
-    pub stone_slots: Vec<DrillFurnaceSlot>,
+    pub base: BaseLayout,
     pub coal_loop: CoalLoop,
     pub power_block: PowerLabBlock,
     pub steel_row: FurnaceRow,
-    pub iron_wrecks: Vec<Wreck>,
-    pub huge_rocks: Vec<Point>,
-    pub big_rocks: Vec<Point>,
-    /// (stand, ore_tile) for early iron hand-mining.
-    pub handmine_ore: Option<(Point, Point)>,
-    /// (stand, ore_tile) for opening coal without huge rocks.
-    pub handmine_coal: Option<(Point, Point)>,
-    /// (stand, ore_tile) for stone without rocks.
-    pub handmine_stone: Option<(Point, Point)>,
     pub poles_crafts: i64,
     pub need_wood: i64,
-    /// Wood each of `sites.trees` yields when chopped (0 if unknown).
-    pub tree_wood: Vec<i64>,
-    /// Tiles connected to spawn on foot once every planned building stands (empty: unknown, skip the check).
-    pub spawn_reach: FxHashSet<Tile>,
+}
+
+impl std::ops::Deref for SteelAxeLayout {
+    type Target = BaseLayout;
+    fn deref(&self) -> &Self::Target { &self.base }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Atomic macro-tasks
 // ---------------------------------------------------------------------------------------------------------------
-
-/// Ore hand-mined by [`Task::MineOre`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Ore {
-    Coal,
-    Stone,
-}
-
-impl Ore {
-    pub fn item(self) -> &'static str {
-        match self {
-            Ore::Coal => "coal",
-            Ore::Stone => "stone",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Task {
@@ -195,18 +161,7 @@ impl fmt::Display for Task {
 /// `sites.trees`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Progress {
-    pub wrecks_done: bool,
-    pub wrecks_looted: usize,
-    pub huge_mined: u64,
-    pub big_mined: u64,
-    pub used_trees: Vec<usize>,
-    pub handmined: bool,
-    pub coal_mined: i64,
-    pub stone_mined: i64,
-    pub iron_built: usize,
-    pub coal_built: bool,
-    pub stone_built: usize,
-    pub copper_built: usize,
+    pub open: OpeningProgress,
     pub power_built: bool,
     pub auto_started: bool,
     pub red_queued: i64,
@@ -225,6 +180,11 @@ pub struct Progress {
 pub struct ProgressKey {
     flags: [bool; 8],
     counts: [i64; 11],
+}
+
+impl std::ops::Deref for Progress {
+    type Target = OpeningProgress;
+    fn deref(&self) -> &OpeningProgress { &self.open }
 }
 
 impl Progress {
@@ -261,192 +221,6 @@ impl Progress {
 pub type ScheduleSearchResult = SearchResult<SteelAxe<'static>>;
 
 // ---------------------------------------------------------------------------------------------------------------
-// Geometry helpers
-// ---------------------------------------------------------------------------------------------------------------
-
-/// `v` rounded to 2 decimal places.
-fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
-}
-
-/// A clear spot about 2 tiles from `target`, preferring the side facing spawn.
-pub fn approach(sites: &Sites, target: Point) -> SimResult<Point> {
-    let toward = (sites.spawn.y - target.y).atan2(sites.spawn.x - target.x);
-    for radius in [2.0, 2.5, 3.0, 3.5] {
-        for k in 0..16i32 {
-            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
-            let angle = toward + sign * ((k + 1) / 2) as f64 * std::f64::consts::PI / 8.0;
-            let point = Point::new(round2(target.x + radius * angle.cos()), round2(target.y + radius * angle.sin()));
-            if sites.clear(point) {
-                return Ok(point);
-            }
-        }
-    }
-    sim_bail!("no clear spot next to ({}, {})", target.x, target.y)
-}
-
-/// A clear point within reach of `wreck` on the side facing `toward`.
-pub fn loot_point(sites: &Sites, wreck: &Wreck, toward: Point, prototypes: &Prototypes) -> SimResult<Point> {
-    let reach = prototypes.character.reach_distance - 1.0;
-    let Some(entity) = prototypes.entities.get(&wreck.name) else { sim_bail!("unknown wreck {}", wreck.name) };
-    let bx = at(entity.selection_box, wreck.position);
-    // Walk along the ray from wreck toward `toward` as far as reach allows.
-    let angle = (toward.y - wreck.position.y).atan2(toward.x - wreck.position.x);
-    for r in [reach, reach - 0.5, reach - 1.0, reach - 2.0, 5.0, 3.5] {
-        for k in 0..16i32 {
-            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
-            let a = angle + sign * ((k + 1) / 2) as f64 * std::f64::consts::PI / 16.0;
-            let pt = Point::new(round2(wreck.position.x + r * a.cos()), round2(wreck.position.y + r * a.sin()));
-            if sites.clear(pt) && distance(pt, bx) <= reach {
-                return Ok(pt);
-            }
-        }
-    }
-    approach(sites, wreck.position)
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// Layout extraction
-// ---------------------------------------------------------------------------------------------------------------
-
-/// Grid margin (tiles) around the layout's points of interest for its [`PoiRouter`].
-pub const POI_MARGIN: i32 = 24;
-
-/// Whether the character can stand at `pt` and walk to spawn once everything is built: `pt` is clear on
-/// `sites_after` and its tile lies in `reach` (spawn's connected component of `sites_after`).
-fn spawn_connected(sites_after: &Sites, reach: &FxHashSet<Tile>, pt: Point) -> bool {
-    sites_after.clear(pt) && reach.contains(&Tile::containing(pt))
-}
-
-/// `slot.stand` if it stays connected to spawn after all buildings are placed, else a nearby connected stand.
-fn safe_stand(sites_after: &Sites, reach: &FxHashSet<Tile>, slot: &DrillFurnaceSlot, prototypes: &Prototypes) -> Point {
-    let limit = prototypes.character.reach_distance - 0.8;
-    let connected = |pt: Point| {
-        dist(pt, slot.drill) <= limit && dist(pt, slot.furnace) <= limit && spawn_connected(sites_after, reach, pt)
-    };
-    if connected(slot.stand) {
-        return slot.stand;
-    }
-    let (cx, cy) = (slot.drill.x.floor() as i32, slot.drill.y.floor() as i32);
-    let mut cands: Vec<Point> =
-        (-9..10).flat_map(|dx| (-9..10).map(move |dy| Tile::new(cx + dx, cy + dy).centre())).collect();
-    cands.sort_by(|a, b| dist(*a, sites_after.spawn).total_cmp(&dist(*b, sites_after.spawn)));
-    cands.into_iter().find(|&pt| connected(pt)).unwrap_or(slot.stand)
-}
-
-/// Order-independent fingerprint of a tile set (for memo keys).
-fn tiles_fingerprint(tiles: &FxHashSet<Tile>) -> (u64, usize) {
-    let mut sum = 0u64;
-    for t in tiles {
-        let mut h = FxHasher::default();
-        t.hash(&mut h);
-        let mut z = h.finish().wrapping_add(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        sum = sum.wrapping_add(z ^ (z >> 31));
-    }
-    (sum, tiles.len())
-}
-
-type ReachKey = ((u64, usize), (u64, u64), (u64, u64));
-
-fn reachable_with(sites: &Sites, fingerprint: (u64, usize), target: Point) -> bool {
-    static MEMO: OnceLock<Mutex<FxHashMap<ReachKey, bool>>> = OnceLock::new();
-    let memo = MEMO.get_or_init(Default::default);
-    let key = (fingerprint, (sites.spawn.x.to_bits(), sites.spawn.y.to_bits()), (target.x.to_bits(), target.y.to_bits()));
-    if let Some(&found) = memo.lock().unwrap().get(&key) {
-        return found;
-    }
-    let found = approach(sites, target).is_ok_and(|ap| sites.route(ap, sites.spawn).is_ok());
-    memo.lock().unwrap().insert(key, found);
-    found
-}
-
-/// Whether terrain lets the character walk between spawn and `approach(sites, target)`. Routing from the target
-/// end fails fast when it sits in an enclosed pocket. Memoised per terrain, since every macro candidate asks.
-pub fn reachable(sites: &Sites, target: Point) -> bool {
-    reachable_with(sites, tiles_fingerprint(&sites.walk_blocked), target)
-}
-
-fn ore_ok(amount: i64) -> bool {
-    amount >= HANDMINE_MIN_ORE
-}
-
-/// A clear (stand, `ore` tile) pair nearest `near` within resource reach (2.7 - margin), on a tile holding at
-/// least [`HANDMINE_MIN_ORE`] so repeated hand-mining never exhausts it. With `reach`, the stand's tile must be in
-/// it (spawn's connected component).
-pub fn find_handmine_ore(
-    sites_after: &Sites,
-    seed_map: &SeedMap,
-    ore: &str,
-    near: Point,
-    occupied_tiles: &FxHashSet<Tile>,
-    reach: Option<&FxHashSet<Tile>>,
-    prototypes: &Prototypes,
-) -> Option<(Point, Point)> {
-    let res_reach = prototypes.character.reach_resource_distance - 0.25;
-    let ore_tiles: FxHashSet<Tile> = seed_map
-        .resources
-        .iter()
-        .filter(|r| r.name == ore && ore_ok(r.amount))
-        .map(|r| Tile::containing(Point::new(r.x, r.y)))
-        .filter(|t| !occupied_tiles.contains(t))
-        .collect();
-    if ore_tiles.is_empty() {
-        return None;
-    }
-    let (cx, cy) = (near.x.floor() as i32, near.y.floor() as i32);
-    let mut others: Vec<Point> = (-4..5)
-        .flat_map(|dx| (-4..5).map(move |dy| (dx, dy)))
-        .filter(|&(dx, dy)| dx != 0 || dy != 0)
-        .map(|(dx, dy)| Tile::new(cx + dx, cy + dy).centre())
-        .collect();
-    others.sort_by(|a, b| dist(*a, near).total_cmp(&dist(*b, near)));
-    for st in std::iter::once(near).chain(others) {
-        if !sites_after.clear(st) || reach.is_some_and(|r| !r.contains(&Tile::containing(st))) {
-            continue;
-        }
-        let (sx, sy) = (st.x.floor() as i32, st.y.floor() as i32);
-        let mut best: Option<(f64, Point)> = None;
-        for tx in sx - 3..sx + 4 {
-            for ty in sy - 3..sy + 4 {
-                let c = Tile::new(tx, ty).centre();
-                let d = dist(st, c);
-                if ore_tiles.contains(&Tile::new(tx, ty)) && d <= res_reach && best.is_none_or(|(bd, _)| d < bd) {
-                    best = Some((d, c));
-                }
-            }
-        }
-        if let Some((_, c)) = best {
-            return Some((st, c));
-        }
-    }
-    None
-}
-
-fn nearest_ore(seed_map: &SeedMap, ore: &str, origin: Point, occupied_tiles: &FxHashSet<Tile>) -> Option<Point> {
-    let mut best: Option<(f64, Point)> = None;
-    for r in &seed_map.resources {
-        if r.name != ore || !ore_ok(r.amount) {
-            continue;
-        }
-        let t = Tile::containing(Point::new(r.x, r.y));
-        if occupied_tiles.contains(&t) {
-            continue;
-        }
-        let c = t.centre();
-        let d = dist(c, origin);
-        if best.is_none_or(|(bd, _)| d < bd) {
-            best = Some((d, c));
-        }
-    }
-    best.map(|(_, c)| c)
-}
-
-fn is_big_rock(name: &str) -> bool {
-    name == "big-rock" || name == "big-sand-rock"
-}
-
 /// Extract all non-overlapping geometric blocks and resource targets for `cfg`.
 pub fn build_layout(sites: &Arc<Sites>, seed_map: &SeedMap, prototypes: &Prototypes, cfg: &ScheduleConfig) -> Result<SteelAxeLayout> {
     let n_iron = cfg.n_iron_drills.min(sites.iron_slots.len());
@@ -472,138 +246,11 @@ pub fn build_layout(sites: &Arc<Sites>, seed_map: &SeedMap, prototypes: &Prototy
     let steel_row = find_furnace_row(sites, prototypes, first_iron.stand, cfg.n_steel_furnaces, Some(&avoid))?;
     avoid.extend(occupied(&steel_row.furnaces, prototypes));
 
-    let mut after = (**sites).clone();
-    after.walk_blocked.extend(avoid.iter().copied());
-    let sites_after = Arc::new(after);
-    let speed = prototypes.character.running_speed;
-    let stone_near = nearest_ore(seed_map, "stone", sites.spawn, &avoid);
-
-    let iron_wrecks: Vec<Wreck> =
-        sites.wrecks.iter().filter(|w| w.items.get("iron-plate").copied().unwrap_or(0) > 0).cloned().collect();
-    // Search walks to rocks are timed on the exact router, but still drop rocks terrain makes unreachable.
-    let fp = tiles_fingerprint(&sites.walk_blocked);
-    let first4 = &sites.huge_rocks[..sites.huge_rocks.len().min(4)];
-    let mut huge_rocks: Vec<Point> =
-        first4.iter().copied().filter(|&r| dist(r, sites.spawn) <= 85.0 && reachable_with(sites, fp, r)).collect();
-    if huge_rocks.is_empty() {
-        huge_rocks = first4.iter().copied().filter(|&r| reachable_with(sites, fp, r)).take(1).collect();
-    }
-    let mut big_near: Vec<Point> = seed_map
-        .rocks
-        .iter()
-        .filter(|r| is_big_rock(&r.name))
-        .map(|r| Point::new(r.x, r.y))
-        .filter(|&p| dist(p, sites.spawn) <= 85.0)
-        .collect();
-    big_near.sort_by(|a, b| dist(*a, sites.spawn).total_cmp(&dist(*b, sites.spawn)));
-    let big_rocks: Vec<Point> = big_near.into_iter().filter(|&r| reachable_with(sites, fp, r)).take(10).collect();
-
-    // One walk grid over sites_after covering every static point of interest (restanded stands stay within
-    // reach of their drills, so well inside the margin).
-    let mut bounds = vec![sites.spawn, coal_loop.stand, power_block.stand, steel_row.stand];
-    for s in iron_slots.iter().chain(copper_slots).chain(stone_slots) {
-        bounds.extend([s.stand, s.drill, s.furnace]);
-    }
-    bounds.extend(iron_wrecks.iter().map(|w| w.position));
-    bounds.extend(huge_rocks.iter().chain(&big_rocks).copied());
-    bounds.extend(stone_near);
-    let grid = PoiRouter::grid(|t| sites_after.walk_blocked.contains(&t), &bounds, POI_MARGIN, speed);
-    let reach = grid.connected_walkable_from(sites.spawn);
-    // A blocked spawn leaves `reach` empty; then skip connectivity filtering rather than reject every stand.
-    let reach_filter = (!reach.is_empty()).then_some(&reach);
-
-    let restand = |slots: &[DrillFurnaceSlot]| -> Vec<DrillFurnaceSlot> {
-        slots
-            .iter()
-            .map(|s| match reach_filter {
-                Some(r) => DrillFurnaceSlot { stand: safe_stand(&sites_after, r, s, prototypes), ..s.clone() },
-                None => s.clone(),
-            })
-            .collect()
-    };
-    let iron_slots = restand(iron_slots);
-    let copper_slots = restand(copper_slots);
-    let stone_slots = restand(stone_slots);
-    let handmine = |ore: &str, near: Point| find_handmine_ore(&sites_after, seed_map, ore, near, &avoid, reach_filter, prototypes);
-    let handmine_ore = handmine("iron-ore", iron_slots[0].stand);
-    let handmine_coal = handmine("coal", coal_loop.stand);
-    let handmine_stone = stone_near.and_then(|near| handmine("stone", near));
-
-    // Exact routes between the static walk targets `execute_task` uses.
-    let mut pois = vec![sites.spawn, coal_loop.stand, power_block.stand, steel_row.stand];
-    pois.extend(iron_slots.iter().chain(&copper_slots).chain(&stone_slots).map(|s| s.stand));
-    pois.extend(iron_wrecks.iter().filter_map(|w| loot_point(sites, w, iron_slots[0].stand, prototypes).ok()));
-    pois.extend(huge_rocks.iter().chain(&big_rocks).filter_map(|&r| approach(sites, r).ok()));
-    pois.extend([handmine_ore, handmine_coal, handmine_stone].into_iter().flatten().map(|(stand, _)| stand));
-    let mut seen = FxHashSet::default();
-    pois.retain(|&p| {
-        grid.on_grid(p)
-            && sites_after.clear(p)
-            && reach_filter.is_none_or(|r| r.contains(&Tile::containing(p)))
-            && seen.insert((p.x.to_bits(), p.y.to_bits()))
-    });
-    let router = Arc::new(grid.with_pois(&pois));
-    let route_cache = RouteCache::new(sites.clone(), Some(sites_after.clone()), speed).with_poi_router(router);
+    let stands = [coal_loop.stand, power_block.stand, steel_row.stand];
+    let base = build_base_layout(sites, seed_map, prototypes, &avoid, &stands, [iron_slots, copper_slots, stone_slots], &[]);
     let poles_crafts = power_block.poles.len().div_ceil(2) as i64;
     let need_wood = 2 * n_stone as i64 + poles_crafts;
-    let tree_names: FxHashMap<(u64, u64), &str> =
-        seed_map.trees.iter().map(|t| ((t.x.to_bits(), t.y.to_bits()), t.name.as_str())).collect();
-    let tree_wood = sites
-        .trees
-        .iter()
-        .map(|t| {
-            let Some(e) = tree_names.get(&(t.x.to_bits(), t.y.to_bits())).and_then(|n| prototypes.entities.get(*n)) else {
-                return 0;
-            };
-            e.minable_results.iter().filter(|(item, _)| item == "wood").map(|(_, n)| n.floor() as i64).sum()
-        })
-        .collect();
-
-    Ok(SteelAxeLayout {
-        sites: sites.clone(),
-        sites_after,
-        route_cache,
-        iron_slots,
-        copper_slots,
-        stone_slots,
-        coal_loop,
-        power_block,
-        steel_row,
-        iron_wrecks,
-        huge_rocks,
-        big_rocks,
-        handmine_ore,
-        handmine_coal,
-        handmine_stone,
-        poles_crafts,
-        need_wood,
-        tree_wood,
-        spawn_reach: reach,
-    })
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// Task execution on SimState
-// ---------------------------------------------------------------------------------------------------------------
-
-fn ensure_stone_for(sim: &mut SimState<'_>, need: i64) -> SimResult<()> {
-    if sim.inv.get("stone") >= need {
-        return Ok(());
-    }
-    if sim.stone_drills.is_empty() {
-        sim_bail!("insufficient stone ({} < {need}) with no stone drills", sim.inv.get("stone"));
-    }
-    sim.ensure_stone(need)
-}
-
-fn ensure_coal_for(sim: &mut SimState<'_>, need: i64) -> SimResult<()> {
-    if sim.inv.get("coal") >= need {
-        return Ok(());
-    }
-    if sim.coal_state.is_none() {
-        sim_bail!("insufficient coal ({} < {need}) before coal loop", sim.inv.get("coal"));
-    }
-    sim.ensure_coal(need)
+    Ok(SteelAxeLayout { base, coal_loop, power_block, steel_row, poles_crafts, need_wood })
 }
 
 fn top_up_boiler(sim: &mut SimState<'_>, layout: &SteelAxeLayout, min_remaining: i64) -> SimResult<()> {
@@ -615,10 +262,6 @@ fn top_up_boiler(sim: &mut SimState<'_>, layout: &SteelAxeLayout, min_remaining:
         sim.boiler_fuel_until = sim.boiler_fuel_until.max(sim.tick) + 10 * BOILER_COAL_TICKS;
     }
     Ok(())
-}
-
-fn placement(item: &str, position: Point) -> EntityPlacement {
-    EntityPlacement { item: item.into(), position, direction: None }
 }
 
 /// Split `total` across `n` as evenly as possible, earlier entries first.
@@ -635,150 +278,18 @@ pub fn execute_task<'a>(
     cfg: &ScheduleConfig,
 ) -> SimResult<Progress> {
     let mut next = prog.clone();
+    let mut open = |task| execute_open(sim, &mut next.open, task, &layout.base, &layout.coal_loop);
     match task {
-        Task::LootWrecks { count } => {
-            let wrecks = &layout.iron_wrecks[..count.min(layout.iron_wrecks.len())];
-            for w in wrecks {
-                let lp = loot_point(&layout.sites, w, layout.iron_slots[0].stand, sim.p)?;
-                sim.walk_to(lp, &note!(sim, "Walk to {}", w.name))?;
-                let plates = w.items["iron-plate"];
-                sim.take(w.position, "iron-plate", plates, "chest", &note!(sim, "Loot {plates} iron plates"));
-            }
-            next.wrecks_done = true;
-            next.wrecks_looted = wrecks.len();
-        }
-        Task::MineHugeRock { idx } => {
-            let rock = layout.huge_rocks[idx];
-            sim.walk_to(approach(&layout.sites, rock)?, "Walk to huge rock")?;
-            sim.mine_entity(rock, HUGE_ROCK_TICKS, &[("stone", 24), ("coal", 24)], "Mine huge rock (guaranteed >=24 stone, >=24 coal)");
-            next.huge_mined |= 1 << idx;
-        }
-        Task::MineBigRock { idx } => {
-            let rock = layout.big_rocks[idx];
-            sim.walk_to(approach(&layout.sites, rock)?, "Walk to big rock for guaranteed stone")?;
-            sim.mine_entity(rock, BIG_ROCK_TICKS, &[("stone", 19)], "Mine big rock (+19..20 guaranteed stone)");
-            next.big_mined |= 1 << idx;
-        }
-        Task::ChopTree => {
-            let trees = &layout.sites.trees;
-            let mut cands: Vec<(f64, usize)> = trees
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !prog.used_trees.contains(i))
-                .map(|(i, &t)| (dist(t, sim.pos), i))
-                .collect();
-            cands.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut chosen = None;
-            for &(_, i) in cands.iter().filter(|&&(_, i)| layout.tree_wood.get(i).is_some_and(|&w| w > 0)).take(30) {
-                let Ok(ap) = approach(&layout.sites_after, trees[i]) else { continue };
-                let connected = layout.spawn_reach.is_empty() || layout.spawn_reach.contains(&Tile::containing(ap));
-                if layout.sites_after.clear(ap) && connected {
-                    chosen = Some((i, ap));
-                    break;
-                }
-            }
-            let Some((i, ap)) = chosen else { sim_bail!("no reachable tree to chop") };
-            sim.walk_to(ap, "Walk to tree for wood")?;
-            let wood = layout.tree_wood[i];
-            sim.mine_entity(trees[i], TREE_TICKS, &[("wood", wood)], &note!(sim, "Chop tree for {wood} wood"));
-            next.used_trees.push(i);
-        }
-        Task::PlaceIronSmelters { count, initial_coal } => {
-            let start_idx = prog.iron_built;
-            if start_idx + count > layout.iron_slots.len() {
-                sim_bail!("not enough iron slots");
-            }
-            // Slot 0 uses the starting drill + furnace in inventory.
-            let craft_count = (count - usize::from(start_idx == 0)) as i64;
-            if craft_count > 0 {
-                let refuel = if sim.coal_state.is_some() { 2 } else { 0 };
-                sim.wait_and_harvest_plates(Metal::Iron, 9 * craft_count, refuel, 0)?;
-                ensure_stone_for(sim, 10 * craft_count)?;
-                ensure_coal_for(sim, 2 * initial_coal * count as i64)?;
-                sim.craft("burner-mining-drill", craft_count, &note!(sim, "Craft {craft_count} iron drills"))?;
-                sim.craft("stone-furnace", craft_count, &note!(sim, "Craft {craft_count} iron furnaces"))?;
-            } else {
-                ensure_coal_for(sim, 2 * initial_coal * count as i64)?;
-            }
-            for idx in start_idx..start_idx + count {
-                sim.place_smelter(&layout.iron_slots[idx], Metal::Iron, initial_coal, &note!(sim, "iron {}", idx + 1), "coal")?;
-            }
-            next.iron_built = start_idx + count;
-        }
-        Task::HandmineIron { count } => {
-            let Some((stand, ore_tile)) = layout.handmine_ore else { sim_bail!("no hand-mining iron tile") };
-            if sim.iron_smelters.is_empty() {
-                sim_bail!("no iron smelter to feed");
-            }
-            sim.walk_to(stand, "Walk to iron ore for early hand-mining")?;
-            sim.mine_ore(ore_tile, count, crate::sim::MINE_ORE_TICKS, "iron-ore", &note!(sim, "Hand-mine {count} iron ore"));
-            sim.feed_smelter_ore(Metal::Iron, 0, count, &note!(sim, "Feed {count} hand-mined iron ore to furnace 1"))?;
-            next.handmined = true;
-        }
-        Task::MineOre { item, count } => {
-            let target = if item == Ore::Coal { layout.handmine_coal } else { layout.handmine_stone };
-            let Some((stand, ore_tile)) = target else { sim_bail!("no hand-mining {} tile", item.item()) };
-            sim.walk_to(stand, &note!(sim, "Walk to {} ore for hand-mining", item.item()))?;
-            sim.mine_ore(ore_tile, count, crate::sim::MINE_ORE_TICKS, item.item(), &note!(sim, "Hand-mine {count} {}", item.item()));
-            match item {
-                Ore::Coal => next.coal_mined += count,
-                Ore::Stone => next.stone_mined += count,
-            }
-        }
-        Task::BuildCoalLoop => {
-            let n_coal = layout.coal_loop.drills.len() as i64;
-            // Spare coal beyond the loop's seed keeps the iron smelters burning until the loop exists.
-            sim.wait_and_harvest_plates(Metal::Iron, 9 * n_coal, 2, n_coal)?;
-            ensure_stone_for(sim, 5 * n_coal)?;
-            ensure_coal_for(sim, n_coal)?;
-            sim.craft("burner-mining-drill", n_coal, &note!(sim, "Craft {n_coal} drills for coal loop"))?;
-            sim.walk_to(layout.coal_loop.stand, "Walk to coal loop")?;
-            for (idx, d) in layout.coal_loop.drills.iter().enumerate() {
-                sim.build(d, &note!(sim, "Place coal loop drill {}", idx + 1))?;
-                sim.put(d.position, "coal", 1, "fuel", &note!(sim, "Seed coal loop drill {}", idx + 1))?;
-            }
-            sim.coal_state = Some(CoalLoopState { coal_loop: &layout.coal_loop, start_tick: sim.tick, taken: vec![0; n_coal as usize] });
-            next.coal_built = true;
-        }
-        Task::BuildStoneDrills { count } => {
-            if count > layout.stone_slots.len() {
-                sim_bail!("not enough stone slots");
-            }
-            let n = count as i64;
-            sim.wait_and_harvest_plates(Metal::Iron, 9 * n, 4, 0)?;
-            ensure_stone_for(sim, 5 * n)?;
-            ensure_coal_for(sim, 4 * n)?;
-            sim.craft("burner-mining-drill", n, &note!(sim, "Craft {n} stone drills"))?;
-            sim.craft("wooden-chest", n, &note!(sim, "Craft {n} wooden chests for stone"))?;
-            for (idx, s) in layout.stone_slots[..count].iter().enumerate() {
-                let drill_pl = EntityPlacement { item: "burner-mining-drill".into(), position: s.drill, direction: Some(s.direction) };
-                let out = drill_output(&drill_pl, sim.p);
-                let chest_pos = out.centre();
-                sim.ensure_stand(s.stand, s.drill, &note!(sim, "Walk to stone drill {}", idx + 1))?;
-                sim.build(&drill_pl, &note!(sim, "Place stone drill {}", idx + 1))?;
-                sim.build(&placement("wooden-chest", chest_pos), &note!(sim, "Place stone chest {}", idx + 1))?;
-                sim.put(s.drill, "coal", 4, "fuel", &note!(sim, "Fuel stone drill {}", idx + 1))?;
-                sim.stone_drills.push(StoneDrillState::new(s.drill, chest_pos, s.stand, sim.tick, sim.tick + 4 * 1500));
-            }
-            next.stone_built = count;
-        }
-        Task::PlaceCopperSmelters { count, initial_coal } => {
-            let start_idx = prog.copper_built;
-            if start_idx + count > layout.copper_slots.len() {
-                sim_bail!("not enough copper slots");
-            }
-            let n = count as i64;
-            let refuel = if sim.coal_state.is_some() { 2 } else { 0 };
-            sim.wait_and_harvest_plates(Metal::Iron, 9 * n, refuel, 0)?;
-            ensure_stone_for(sim, 10 * n)?;
-            ensure_coal_for(sim, 2 * initial_coal * n)?;
-            sim.craft("burner-mining-drill", n, &note!(sim, "Craft {n} copper drills"))?;
-            sim.craft("stone-furnace", n, &note!(sim, "Craft {n} copper furnaces"))?;
-            for idx in start_idx..start_idx + count {
-                sim.place_smelter(&layout.copper_slots[idx], Metal::Copper, initial_coal, &note!(sim, "copper {}", idx + 1), "coal")?;
-            }
-            next.copper_built = start_idx + count;
-        }
+        Task::LootWrecks { count } => open(OpeningTask::LootWrecks { count })?,
+        Task::MineHugeRock { idx } => open(OpeningTask::MineHugeRock { idx })?,
+        Task::MineBigRock { idx } => open(OpeningTask::MineBigRock { idx })?,
+        Task::ChopTree => open(OpeningTask::ChopTree)?,
+        Task::PlaceIronSmelters { count, initial_coal } => open(OpeningTask::PlaceIronSmelters { count, initial_coal })?,
+        Task::HandmineIron { count } => open(OpeningTask::HandmineIron { count })?,
+        Task::MineOre { item, count } => open(OpeningTask::MineOre { item, count })?,
+        Task::BuildCoalLoop => open(OpeningTask::BuildCoalLoop)?,
+        Task::BuildStoneDrills { count } => open(OpeningTask::BuildStoneDrills { count })?,
+        Task::PlaceCopperSmelters { count, initial_coal } => open(OpeningTask::PlaceCopperSmelters { count, initial_coal })?,
         Task::BuildPowerAndLabs => {
             let n_labs = cfg.n_labs as i64;
             let need_iron = 42 + 36 * n_labs + if cfg.use_automation { 20 } else { 0 };
@@ -1394,8 +905,16 @@ pub fn run_seed(seed: u64, config: &BenchConfig) -> SeedResult {
 
 #[cfg(test)]
 mod tests {
+    use crate::goals::opening::spawn_connected;
+    use crate::types::EntityPlacement;
+    use crate::sites::PoiRouter;
+
     use super::*;
     use crate::sim::test_support::mini_map;
+
+    fn placement(item: &str, position: Point) -> EntityPlacement {
+        EntityPlacement { item: item.into(), position, direction: None }
+    }
 
     fn pt(x: f64, y: f64) -> Point {
         Point::new(x, y)
@@ -1448,12 +967,22 @@ mod tests {
         let Some((p, sites)) = fixture() else { return };
         let dummy = |item: &str| placement(item, pt(0.0, 0.0));
         let layout = SteelAxeLayout {
-            sites: sites.clone(),
-            sites_after: sites.clone(),
-            route_cache: RouteCache::new(sites.clone(), None, p.character.running_speed),
-            iron_slots: vec![],
-            copper_slots: vec![],
-            stone_slots: vec![],
+            base: BaseLayout {
+                sites: sites.clone(),
+                sites_after: sites.clone(),
+                route_cache: RouteCache::new(sites.clone(), None, p.character.running_speed),
+                iron_slots: vec![],
+                copper_slots: vec![],
+                stone_slots: vec![],
+                iron_wrecks: vec![],
+                huge_rocks: vec![],
+                big_rocks: vec![],
+                handmine_ore: None,
+                handmine_coal: None,
+                handmine_stone: None,
+                tree_wood: vec![],
+                spawn_reach: FxHashSet::default(),
+            },
             coal_loop: CoalLoop { drills: vec![], stand: pt(0.0, 0.0), distance: 0.0 },
             power_block: PowerLabBlock {
                 pump: dummy("offshore-pump"),
@@ -1466,16 +995,8 @@ mod tests {
                 distance: 0.0,
             },
             steel_row: FurnaceRow { furnaces: vec![placement("stone-furnace", pt(12.0, 8.0))], stand: pt(12.5, 5.5) },
-            iron_wrecks: vec![],
-            huge_rocks: vec![],
-            big_rocks: vec![],
-            handmine_ore: None,
-            handmine_coal: None,
-            handmine_stone: None,
             poles_crafts: 0,
             need_wood: 0,
-            tree_wood: vec![],
-            spawn_reach: FxHashSet::default(),
         };
         let cfg = ScheduleConfig {
             n_iron_drills: 2,

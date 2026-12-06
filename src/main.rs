@@ -2,20 +2,20 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use serde_json::Value;
 
 use tastorio::bench::{self, BenchConfig};
 use tastorio::exporter::{ExportOptions, RunnerKind, export_mod, zip_mod};
-use tastorio::goals::steel_axe::{self, VERIFY_STALL_TICKS, VERIFY_TICKS, optimize_steel_axe_schedule, replay_schedule};
-use tastorio::goals::{self, GoalSpec};
+use tastorio::goals::{self, GoalSpec, gotlap, steel_axe};
+use tastorio::search::{self, ScheduleDomain, SearchResult};
 use tastorio::headless;
 use tastorio::resources::{self, Resources};
 use tastorio::trace_diff;
 use tastorio::types::{Plan, Prototypes, SeedMap, Severity};
 use tastorio::validator::{format_diagnostic, validate_plan};
 
-/// Tastorio: Factorio speedrun planning — Steel Axe% search, plan validation, export, headless runs, and resources.
+/// Tastorio: Factorio speedrun planning — goal search, plan validation, export, headless runs, and resources.
 #[derive(Parser)]
 #[command(name = "tastorio", version)]
 struct Cli {
@@ -23,27 +23,68 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Args)]
+struct SolveArgs {
+    #[arg(long)]
+    seed: u64,
+    /// Reuse an existing seed-map JSON instead of inspecting the seed headless.
+    #[arg(long)]
+    seed_map: Option<PathBuf>,
+    /// Map-gen-settings JSON file.
+    #[arg(long)]
+    map_gen_settings: Option<PathBuf>,
+    /// Beam search width per macro candidate.
+    #[arg(long, default_value_t = 20)]
+    beam_width: usize,
+    /// Write the plan JSON here.
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Run the plan in headless Factorio and print a summary.
+    #[arg(long)]
+    verify: bool,
+}
+
+#[derive(Args)]
+struct TraceArgs {
+    #[arg(long, default_value = "steel-axe", value_parser = parse_goal)]
+    goal: &'static GoalSpec,
+    #[arg(long)]
+    seed: u64,
+    /// map-gen-settings JSON file.
+    #[arg(long)]
+    map_gen_settings: Option<PathBuf>,
+    /// Reuse an existing seed-map JSON.
+    #[arg(long)]
+    seed_map: Option<PathBuf>,
+    #[arg(long, default_value_t = 20)]
+    beam_width: usize,
+    /// Headless tick cap.
+    #[arg(long)]
+    ticks: Option<i64>,
+    #[arg(long)]
+    stall_ticks: Option<i64>,
+    /// Analyze this trace.jsonl instead of running headless.
+    #[arg(long)]
+    trace: Option<PathBuf>,
+    /// Write the headless run's trace.jsonl here.
+    #[arg(long)]
+    save_trace: Option<PathBuf>,
+    /// Also write the report as JSON.
+    #[arg(long)]
+    json: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Solve Steel Axe% for one seed and print (or write) the plan.
-    SteelAxe {
+    SteelAxe(SolveArgs),
+    /// Solve Getting on track like a pro for one seed.
+    Gotlap {
+        #[command(flatten)]
+        args: SolveArgs,
+        /// Print per-candidate and finalist search progress.
         #[arg(long)]
-        seed: u64,
-        /// Reuse an existing seed-map JSON instead of inspecting the seed headless.
-        #[arg(long)]
-        seed_map: Option<PathBuf>,
-        /// map-gen-settings JSON file.
-        #[arg(long)]
-        map_gen_settings: Option<PathBuf>,
-        /// Beam search width per macro candidate.
-        #[arg(long, default_value_t = 20)]
-        beam_width: usize,
-        /// Write the plan JSON here.
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Run the plan in headless Factorio and print a summary.
-        #[arg(long)]
-        verify: bool,
+        verbose: bool,
     },
     /// Benchmark a goal's solver on the seed corpus.
     Bench {
@@ -103,33 +144,8 @@ enum Command {
         #[arg(long)]
         map_gen_settings: Option<PathBuf>,
     },
-    /// Compare the sim's predicted step timings against a headless run of the Steel Axe% plan.
-    TraceDiff {
-        #[arg(long)]
-        seed: u64,
-        /// map-gen-settings JSON file.
-        #[arg(long)]
-        map_gen_settings: Option<PathBuf>,
-        /// Reuse an existing seed-map JSON.
-        #[arg(long)]
-        seed_map: Option<PathBuf>,
-        #[arg(long, default_value_t = 20)]
-        beam_width: usize,
-        /// Headless tick cap.
-        #[arg(long, default_value_t = VERIFY_TICKS)]
-        ticks: i64,
-        #[arg(long, default_value_t = VERIFY_STALL_TICKS)]
-        stall_ticks: i64,
-        /// Analyze this trace.jsonl instead of running headless.
-        #[arg(long)]
-        trace: Option<PathBuf>,
-        /// Write the headless run's trace.jsonl here.
-        #[arg(long)]
-        save_trace: Option<PathBuf>,
-        /// Also write the report as JSON.
-        #[arg(long)]
-        json: Option<PathBuf>,
-    },
+    /// Compare the sim's predicted step timings against a headless run.
+    TraceDiff(TraceArgs),
     /// Acquire, verify, and index the version-locked Factorio resources.
     Resources {
         #[command(subcommand)]
@@ -174,27 +190,40 @@ fn print_diagnostics(plan: &Plan, prototypes: &Prototypes, seed_map: Option<&See
     diagnostics.iter().any(|d| d.severity == Severity::Error)
 }
 
-fn steel_axe_command(
-    seed: u64,
-    seed_map: Option<PathBuf>,
-    map_gen_settings: Option<PathBuf>,
-    beam_width: usize,
-    out: Option<PathBuf>,
-    verify: bool,
-) -> Result<ExitCode> {
-    let settings: Option<Value> = map_gen_settings.as_ref().map(read_json).transpose()?;
+fn solve_command(args: SolveArgs, goal: &GoalSpec, verbose: bool) -> Result<ExitCode> {
+    anyhow::ensure!(args.beam_width > 0, "--beam-width must be positive");
+    let settings: Option<Value> = args.map_gen_settings.as_ref().map(read_json).transpose()?;
     let prototypes = Prototypes::shared()?;
-    let seed_map: SeedMap = match &seed_map {
+    let seed_map: SeedMap = match &args.seed_map {
         Some(path) => read_json(path)?,
-        None => headless::inspect_seed(seed, 128, settings.as_ref(), None)?,
+        None => headless::inspect_seed(args.seed, 128, settings.as_ref(), None)?,
     };
-    let (search, plan) = steel_axe::build_steel_axe_plan(&seed_map, prototypes, beam_width, settings, true)?;
-    if print_diagnostics(&plan, prototypes, Some(&seed_map)) {
+    if goal.name == gotlap::SPEC.name {
+        let (search, plan) = gotlap::build_gotlap_plan(&seed_map, prototypes, args.beam_width, settings, verbose)?;
+        let ticks = goal.default_max_ticks.min(search.est_ticks + search.est_ticks / 10 + 3600);
+        finish_solve(&args, "GOTLAP", search, plan, prototypes, &seed_map, ticks, gotlap::VERIFY_STALL_TICKS)
+    } else {
+        let (search, plan) = steel_axe::build_steel_axe_plan(&seed_map, prototypes, args.beam_width, settings, verbose)?;
+        finish_solve(&args, "Steel Axe%", search, plan, prototypes, &seed_map, goal.default_max_ticks, steel_axe::VERIFY_STALL_TICKS)
+    }
+}
+
+fn finish_solve<D: ScheduleDomain>(
+    args: &SolveArgs,
+    name: &str,
+    search: SearchResult<D>,
+    plan: Plan,
+    prototypes: &Prototypes,
+    seed_map: &SeedMap,
+    ticks: i64,
+    stall_ticks: i64,
+) -> Result<ExitCode> {
+    if print_diagnostics(&plan, prototypes, Some(seed_map)) {
         eprintln!("plan failed validation");
         return Ok(ExitCode::FAILURE);
     }
     println!(
-        "Solved Steel Axe%: {} ({} steps, est {} ticks = {:.1}s, {} macro candidates, {} states expanded)",
+        "Solved {name}: {} ({} steps, est {} ticks = {:.1}s, {} macro candidates, {} states expanded)",
         search.config,
         plan.steps.len(),
         search.est_ticks,
@@ -204,44 +233,60 @@ fn steel_axe_command(
     );
     let tasks: Vec<String> = search.tasks.iter().map(ToString::to_string).collect();
     println!("Tasks: {}", tasks.join(" -> "));
-    if let Some(out) = &out {
+    if let Some(out) = &args.out {
         plan.save(out)?;
         println!("{}", out.display());
     }
-    if verify {
-        let run = headless::run_plan_headless(&plan, VERIFY_TICKS, prototypes, VERIFY_STALL_TICKS)?;
+    if args.verify {
+        let run = headless::run_plan_headless(&plan, ticks, prototypes, stall_ticks)?;
         println!("{}", headless::to_json_indented(&run, 1)?);
+        if plan.goal == gotlap::SPEC.goal {
+            let passed = run.reason.as_deref() == Some("goal") && run.warnings.is_empty() && run.errors.is_empty();
+            println!("{} reason={} warnings={} errors={}", if passed { "PASS" } else { "FAIL" },
+                run.reason.as_deref().unwrap_or("incomplete"), run.warnings.len(), run.errors.len());
+            if !passed {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn trace_diff_command(
-    seed: u64,
-    map_gen_settings: Option<PathBuf>,
-    seed_map: Option<PathBuf>,
-    beam_width: usize,
-    ticks: i64,
-    stall_ticks: i64,
-    trace: Option<PathBuf>,
-    save_trace: Option<PathBuf>,
-    json: Option<PathBuf>,
-) -> Result<ExitCode> {
-    let settings: Option<Value> = map_gen_settings.as_ref().map(read_json).transpose()?;
+fn trace_diff_command(args: TraceArgs) -> Result<ExitCode> {
+    anyhow::ensure!(args.beam_width > 0, "--beam-width must be positive");
+    let settings: Option<Value> = args.map_gen_settings.as_ref().map(read_json).transpose()?;
     let prototypes = Prototypes::shared()?;
     println!("Loading seed map...");
-    let seed_map: SeedMap = match &seed_map {
+    let seed_map: SeedMap = match &args.seed_map {
         Some(path) => read_json(path)?,
-        None => headless::inspect_seed(seed, 128, settings.as_ref(), None)?,
+        None => headless::inspect_seed(args.seed, 128, settings.as_ref(), None)?,
     };
     println!("Searching schedules...");
-    let result = optimize_steel_axe_schedule(&seed_map, prototypes, beam_width, true)?;
-    let run = match &trace {
+    if args.goal.name == gotlap::SPEC.name {
+        let result = gotlap::optimize_gotlap_schedule(&seed_map, prototypes, args.beam_width, true)?;
+        compare_trace(&args, result, prototypes, settings, gotlap::VERIFY_STALL_TICKS)
+    } else {
+        let result = steel_axe::optimize_steel_axe_schedule(&seed_map, prototypes, args.beam_width, true)?;
+        compare_trace(&args, result, prototypes, settings, steel_axe::VERIFY_STALL_TICKS)
+    }
+}
+
+fn compare_trace<D: ScheduleDomain>(
+    args: &TraceArgs,
+    result: SearchResult<D>,
+    prototypes: &Prototypes,
+    settings: Option<Value>,
+    default_stall_ticks: i64,
+) -> Result<ExitCode> {
+    let run = match &args.trace {
         Some(path) => trace_diff::read_trace(path)?,
         None => {
-            let plan = replay_schedule(&result, prototypes, settings)?;
+            let plan = search::replay(&result, prototypes, true)?.0.to_plan(args.goal.goal, settings);
             println!("Running {} steps headless...", plan.steps.len());
+            let ticks = args.ticks.unwrap_or(args.goal.default_max_ticks);
+            let stall_ticks = args.stall_ticks.unwrap_or(default_stall_ticks);
             let run = headless::run_plan_headless(&plan, ticks, prototypes, stall_ticks)?;
-            if let Some(path) = &save_trace {
+            if let Some(path) = &args.save_trace {
                 let lines: String = run.events.iter().map(|e| e.to_string() + "\n").collect();
                 headless::write_atomic(path, lines)?;
             }
@@ -250,7 +295,7 @@ fn trace_diff_command(
     };
     let report = trace_diff::analyze_run(&result, prototypes, &run)?;
     println!("{}", trace_diff::format_report(&report));
-    if let Some(path) = &json {
+    if let Some(path) = &args.json {
         headless::write_atomic(path, headless::to_json_indented(&report.to_json(), 1)? + "\n")?;
     }
     Ok(ExitCode::SUCCESS)
@@ -274,9 +319,8 @@ fn resources_command(command: ResourcesCommand) -> Result<ExitCode> {
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
-        Command::SteelAxe { seed, seed_map, map_gen_settings, beam_width, out, verify } => {
-            steel_axe_command(seed, seed_map, map_gen_settings, beam_width, out, verify)
-        }
+        Command::SteelAxe(args) => solve_command(args, &steel_axe::SPEC, true),
+        Command::Gotlap { args, verbose } => solve_command(args, &gotlap::SPEC, verbose),
         Command::Bench { goal, seeds, workers, beam_width, max_ticks, skip_headless, out, compare } => {
             let max_ticks = max_ticks.unwrap_or(goal.default_max_ticks);
             anyhow::ensure!(workers >= 1 && beam_width >= 1 && max_ticks >= 1, "--workers, --beam-width and --max-ticks must be positive");
@@ -319,9 +363,7 @@ fn run() -> Result<ExitCode> {
             println!("{}", headless::to_json_indented(&headless::inspect_summary(&seed_map), 1)?);
             Ok(ExitCode::SUCCESS)
         }
-        Command::TraceDiff { seed, map_gen_settings, seed_map, beam_width, ticks, stall_ticks, trace, save_trace, json } => {
-            trace_diff_command(seed, map_gen_settings, seed_map, beam_width, ticks, stall_ticks, trace, save_trace, json)
-        }
+        Command::TraceDiff(args) => trace_diff_command(args),
         Command::Resources { command } => resources_command(command),
     }
 }
@@ -332,6 +374,24 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("error: {e:#}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gotlap_supports_solve_bench_and_trace() {
+        let cmd = Cli::try_parse_from(["tastorio", "gotlap", "--seed", "42", "--verify", "--verbose"]).unwrap().command;
+        let Command::Gotlap { args, verbose } = cmd else { panic!("wrong command") };
+        assert_eq!((args.seed, args.beam_width, args.verify, verbose), (42, 20, true, true));
+        let cmd = Cli::try_parse_from(["tastorio", "bench", "--goal", "gotlap"]).unwrap().command;
+        assert!(matches!(cmd, Command::Bench { goal, .. } if goal.name == "gotlap"));
+        for (flags, name) in [(vec![], "steel-axe"), (vec!["--goal", "gotlap"], "gotlap")] {
+            let cmd = Cli::try_parse_from(["tastorio", "trace-diff", "--seed", "42"].into_iter().chain(flags)).unwrap().command;
+            assert!(matches!(cmd, Command::TraceDiff(TraceArgs { goal, ticks: None, stall_ticks: None, .. }) if goal.name == name));
         }
     }
 }

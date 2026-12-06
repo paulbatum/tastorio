@@ -7,6 +7,7 @@ pub mod blocks;
 pub mod exporter;
 pub mod goals;
 pub mod headless;
+pub mod layout;
 pub mod prototypes;
 pub mod resources;
 pub mod search;
