@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::goals::GoalSpec;
 use crate::headless::{self, repo_root, to_json_indented, write_atomic};
-use crate::types::{BenchReport, BenchSummary, Diagnostic, Plan, Prototypes, SeedMap, SeedResult, Severity};
+use crate::types::{BenchReport, BenchSummary, Diagnostic, Plan, Prototypes, RunResult, SeedMap, SeedResult, Severity};
 use crate::validator::validate_plan;
 
 /// The original two development seeds used for fast headless showcase & progress-video history.
@@ -167,7 +167,7 @@ pub fn target_label(target_ticks: i64) -> String {
     }
 }
 
-/// The per-seed line printed as each seed finishes.
+/// The per-seed line printed as each seed finishes, ending with `  | <detail>` when the result has one.
 pub fn status_line(r: &SeedResult) -> String {
     format!(
         "{:10} {} {}  est={}  real={}  steps={}  warnings={}  errors={}  wall={:.1}s",
@@ -180,7 +180,7 @@ pub fn status_line(r: &SeedResult) -> String {
         r.validation_warnings + r.headless_warnings,
         r.validation_errors + r.headless_errors,
         r.wall_seconds,
-    )
+    ) + &if r.detail.is_empty() { String::new() } else { format!("  | {}", r.detail) }
 }
 
 /// The report as JSON in the `runs/corpus/*.json` schema, indented by 2. The median of an odd number of passes is
@@ -242,41 +242,88 @@ pub fn check_plan(
 ) -> Result<()> {
     *stage = "validate";
     let diagnostics = validate_plan(plan, prototypes, Some(seed_map));
-    let errors: Vec<&Diagnostic> = diagnostics.iter().filter(|d| d.severity == Severity::Error).collect();
-    result.validation_errors = errors.len();
-    result.validation_warnings = diagnostics.iter().filter(|d| d.severity == Severity::Warning).count();
-    if let Some(first) = errors.first() {
-        result.status = "FAIL:validate".into();
-        result.reason = first.code.clone();
-        result.detail = first.message.clone();
+    if !record_validation(&diagnostics, result) {
         return Ok(());
-    }
-    if let Some(warning) = diagnostics.iter().find(|d| d.severity == Severity::Warning) {
-        result.detail = format!("{}: {}", warning.code, warning.message);
     }
     if config.skip_headless {
         result.status = "VALIDATED".into();
     } else {
         *stage = "headless";
         let run = headless::run_plan_headless(plan, config.max_ticks, prototypes, stall_ticks)?;
-        result.real_ticks = if run.completed { run.final_tick } else { None };
-        result.headless_warnings = run.warnings.len();
-        result.headless_errors = run.errors.len();
-        if run.reason.as_deref() == Some("goal") && run.warnings.is_empty() && run.errors.is_empty() {
-            result.status = "PASS".into();
-        } else {
-            result.status = "FAIL:headless".into();
-            result.reason = match run.reason.as_deref() {
-                Some("goal") => (if run.errors.is_empty() { "warnings" } else { "errors" }).into(),
-                Some(other) => other.into(),
-                None => "tick limit".into(),
-            };
-            if let Some(first) = run.errors.first().or(run.warnings.first()) {
-                result.detail = first.to_string();
-            }
-        }
+        record_headless(&run, result);
     }
     Ok(())
+}
+
+/// One-line description of a validator diagnostic: `step <index> <code>: <message>`.
+pub fn diagnostic_detail(d: &Diagnostic) -> String {
+    format!("step {} {}: {}", d.step_index, d.code, d.message)
+}
+
+/// One-line description of a runner trace warning or error event, e.g.
+/// `warning step 356 @25294 build: no steam-engine to build`. Events without a `message` fall back to their JSON.
+pub fn headless_event_detail(event: &Value) -> String {
+    let Some(message) = event["message"].as_str() else {
+        return event.to_string();
+    };
+    let mut parts = vec![event["event"].as_str().unwrap_or("event").to_string()];
+    if let Some(step) = event["step_index"].as_i64() {
+        parts.push(format!("step {step}"));
+    }
+    if let Some(tick) = event["tick"].as_i64() {
+        parts.push(format!("@{tick}"));
+    }
+    let head = parts.join(" ");
+    match event["action"].as_str() {
+        Some(action) => format!("{head} {action}: {message}"),
+        None => format!("{head}: {message}"),
+    }
+}
+
+/// Record validator counts in `result`. On errors, marks it `FAIL:validate` with the first error and returns false;
+/// otherwise the first warning (if any) becomes the detail and it returns true.
+pub fn record_validation(diagnostics: &[Diagnostic], result: &mut SeedResult) -> bool {
+    let errors: Vec<&Diagnostic> = diagnostics.iter().filter(|d| d.severity == Severity::Error).collect();
+    result.validation_errors = errors.len();
+    result.validation_warnings = diagnostics.iter().filter(|d| d.severity == Severity::Warning).count();
+    if let Some(first) = errors.first() {
+        result.status = "FAIL:validate".into();
+        result.reason = first.code.clone();
+        result.detail = diagnostic_detail(first);
+        return false;
+    }
+    if let Some(warning) = diagnostics.iter().find(|d| d.severity == Severity::Warning) {
+        result.detail = diagnostic_detail(warning);
+    }
+    true
+}
+
+/// Record a headless run's verdict in `result`. A run passes when it reaches the plan's goal with no warnings or
+/// errors; on failure the first headless error (else warning) replaces any validator detail.
+pub fn record_headless(run: &RunResult, result: &mut SeedResult) {
+    result.real_ticks = if run.completed { run.final_tick } else { None };
+    result.headless_warnings = run.warnings.len();
+    result.headless_errors = run.errors.len();
+    if run.reason.as_deref() == Some("goal") && run.warnings.is_empty() && run.errors.is_empty() {
+        result.status = "PASS".into();
+        return;
+    }
+    result.status = "FAIL:headless".into();
+    result.reason = match run.reason.as_deref() {
+        Some("goal") => (if run.errors.is_empty() { "warnings" } else { "errors" }).into(),
+        Some(other) => other.into(),
+        None => "tick limit".into(),
+    };
+    if let Some(first) = run.errors.first().or(run.warnings.first()) {
+        result.detail = headless_event_detail(first);
+    }
+}
+
+/// Write `plan` to `<dir>/seed-<seed>.json`.
+pub fn save_seed_plan(dir: &Path, seed: u64, plan: &Plan) -> Result<PathBuf> {
+    let path = dir.join(format!("seed-{seed}.json"));
+    plan.save(&path)?;
+    Ok(path)
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -290,18 +337,23 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// Run `runner` for each seed on up to `workers` threads, printing [`status_line`] as each seed finishes, and write
 /// the report (results in `seeds` order) atomically to `out_path` when given.
 ///
-/// `wall_seconds` is measured here around each `runner` call. A panicking runner yields `FAIL:worker`.
+/// `wall_seconds` is measured here around each `runner` call. A panicking runner yields `FAIL:worker`. With
+/// `save_plans`, every produced plan (passing or not) is written there as `seed-<N>.json` as its seed finishes.
 pub fn run_benchmark<F>(
     seeds: &[u64],
     workers: usize,
     config: BenchConfig,
     runner: F,
     out_path: Option<&Path>,
+    save_plans: Option<&Path>,
 ) -> Result<BenchRun>
 where
     F: Fn(u64) -> SeedRun + Sync,
 {
     ensure!(workers >= 1, "workers must be positive");
+    if let Some(dir) = save_plans {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(workers.min(seeds.len()).max(1))
         .build()
@@ -320,6 +372,11 @@ where
                         SeedRun { result: failed, plan: None }
                     }
                 };
+                if let (Some(dir), Some(plan)) = (save_plans, &run.plan)
+                    && let Err(e) = save_seed_plan(dir, seed, plan)
+                {
+                    eprintln!("{seed}: cannot save plan: {e:#}");
+                }
                 let result = &mut run.result;
                 result.wall_seconds = (start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
                 let mut stdout = std::io::stdout().lock();
@@ -705,6 +762,7 @@ mod tests {
     fn run_benchmark_parallel_ordered_and_written() {
         let dir = TempDir::new("tastorio-bench-test-").unwrap();
         let out = dir.path().join("sub/report.json");
+        let plans_dir = dir.path().join("plans/nested");
         let config = BenchConfig { goal: &SPEC, beam_width: 3, max_ticks: 100, skip_headless: true };
         let seeds = [5, 1, 4, 2, 3];
         let BenchRun { report, plans } = run_benchmark(
@@ -721,8 +779,13 @@ mod tests {
                 SeedRun { result, plan: Some(Plan::new(SPEC.goal, Some(seed))) }
             },
             Some(&out),
+            Some(&plans_dir),
         )
         .unwrap();
+        for seed in [1, 2, 3, 5] {
+            assert_eq!(Plan::load(&plans_dir.join(format!("seed-{seed}.json"))).unwrap(), Plan::new(SPEC.goal, Some(seed)));
+        }
+        assert!(!plans_dir.join("seed-4.json").exists(), "a panicking seed has no plan");
         assert_eq!(report.results.iter().map(|r| r.seed).collect::<Vec<_>>(), seeds);
         assert_eq!((report.goal.as_str(), report.target_ticks), ("steel-axe", 43200));
         assert_eq!(report.results[2].status, "FAIL:worker");
@@ -739,7 +802,77 @@ mod tests {
         assert!(text.contains("Median finish     00:50 (3000 ticks)"));
         assert!(text.contains("  validate/E1  1") && text.contains("  worker/panic  1"));
         assert!(text.contains("Under 12m         3\n"));
-        assert!(run_benchmark(&seeds, 0, config, |_| unreachable!(), None).is_err());
+        assert!(run_benchmark(&seeds, 0, config, |_| unreachable!(), None, None).is_err());
+    }
+
+    fn diagnostic(step_index: usize, severity: Severity, code: &str, message: &str) -> Diagnostic {
+        Diagnostic { step_index, severity, code: code.into(), message: message.into() }
+    }
+
+    #[test]
+    fn validation_detail_surfaces_first_warning_or_error() {
+        let warn = |i, code| diagnostic(i, Severity::Warning, code, &format!("{code} message"));
+        let mut r = SeedResult::new(1, "");
+        assert!(record_validation(&[warn(7, "W1"), warn(9, "W2")], &mut r));
+        assert_eq!((r.validation_warnings, r.validation_errors, r.detail.as_str()), (2, 0, "step 7 W1: W1 message"));
+        assert!(status_line(&r).ends_with("  | step 7 W1: W1 message"));
+
+        let mut r = SeedResult::new(1, "");
+        let error = diagnostic(3, Severity::Error, "E1", "out of reach");
+        assert!(!record_validation(&[warn(1, "W1"), error], &mut r));
+        assert_eq!((r.status.as_str(), r.reason.as_str(), r.detail.as_str()), ("FAIL:validate", "E1", "step 3 E1: out of reach"));
+        assert_eq!((r.validation_warnings, r.validation_errors), (1, 1));
+
+        let mut r = SeedResult::new(1, "");
+        assert!(record_validation(&[], &mut r));
+        assert_eq!(r.detail, "");
+        assert!(status_line(&r).ends_with("wall=0.0s"));
+    }
+
+    fn run_result(reason: Option<&str>, warnings: Vec<Value>, errors: Vec<Value>) -> RunResult {
+        RunResult {
+            completed: reason.is_some(),
+            reason: reason.map(Into::into),
+            final_tick: Some(40000),
+            steps_executed: 10,
+            warnings,
+            errors,
+            final_position: None,
+            final_inventory: BTreeMap::new(),
+            events: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn headless_detail_surfaces_first_error_then_warning() {
+        let warning = serde_json::json!({"event": "warning", "step_index": 356, "task_id": 357, "action": "build",
+            "message": "no steam-engine to build", "tick": 25294});
+        let error = serde_json::json!({"event": "error", "step_index": 12, "message": "boom", "tick": 99});
+        assert_eq!(headless_event_detail(&warning), "warning step 356 @25294 build: no steam-engine to build");
+        assert_eq!(headless_event_detail(&error), "error step 12 @99: boom");
+        assert_eq!(headless_event_detail(&serde_json::json!({"x": 1})), "{\"x\":1}");
+
+        let validated = |detail: &str| {
+            let mut r = SeedResult::new(1, "");
+            r.detail = detail.into();
+            r
+        };
+        let mut r = validated("step 7 W1: w");
+        record_headless(&run_result(Some("goal"), vec![warning.clone()], vec![error.clone()]), &mut r);
+        assert_eq!((r.status.as_str(), r.reason.as_str(), r.detail.as_str()), ("FAIL:headless", "errors", "error step 12 @99: boom"));
+        assert_eq!((r.headless_warnings, r.headless_errors, r.real_ticks), (1, 1, Some(40000)));
+
+        let mut r = validated("");
+        record_headless(&run_result(Some("goal"), vec![warning], vec![]), &mut r);
+        assert_eq!((r.reason.as_str(), r.detail.as_str()), ("warnings", "warning step 356 @25294 build: no steam-engine to build"));
+
+        let mut r = validated("step 7 W1: w");
+        record_headless(&run_result(None, vec![], vec![]), &mut r);
+        assert_eq!((r.status.as_str(), r.reason.as_str(), r.detail.as_str(), r.real_ticks), ("FAIL:headless", "tick limit", "step 7 W1: w", None));
+
+        let mut r = validated("step 7 W1: w");
+        record_headless(&run_result(Some("goal"), vec![], vec![]), &mut r);
+        assert_eq!((r.status.as_str(), r.real_ticks), ("PASS", Some(40000)));
     }
 
     #[test]

@@ -19,10 +19,12 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 
+use crate::goals::steel_axe_micro::{self, MicroProgress, MicroSchedule, SteelAxeSplit1};
+use crate::micro::MicroDomain;
 use crate::search::{ScheduleDomain, SearchResult};
 use crate::sim::{OUTPUT_CAP, RESEARCH_GATE_MARGIN, SimState, Smelter};
 use crate::sites::walk_ticks;
-use crate::types::{Point, Prototypes, RunResult, Step, StepKind};
+use crate::types::{Plan, Point, Prototypes, RunResult, Step, StepKind};
 
 pub const ONE_TICK_KINDS: [StepKind; 7] =
     [StepKind::Build, StepKind::Put, StepKind::Take, StepKind::Recipe, StepKind::Craft, StepKind::Tech, StepKind::Pause];
@@ -245,23 +247,33 @@ fn record_stalls(sim: &SimState, t0: i64, t1: i64, stalls: &mut Vec<ProducerStal
     }
 }
 
-fn replay_with_gates<D: ScheduleDomain>(result: &SearchResult<D>, prototypes: &Prototypes) -> Result<Replay> {
-    let layout = &*result.layout;
-    let mut sim = SimState::new(D::route_cache(layout), prototypes, true, false);
-    D::init_sim(&mut sim, layout, &result.config);
-    sim.tracer = Some(Box::default());
-    let mut state = D::State::default();
-    let mut spans = Vec::with_capacity(result.tasks.len());
-    let (mut crafts, mut windows, mut stalls) = (Vec::new(), Vec::new(), Vec::new());
-    for (i, &task) in result.tasks.iter().enumerate() {
+/// Per-task bookkeeping shared by every replay: spans, crafts, craft-queue windows, and producer stalls.
+#[derive(Default)]
+struct TaskLog {
+    spans: Vec<TaskSpan>,
+    crafts: Vec<CraftEnqueue>,
+    windows: Vec<TaskWindow>,
+    stalls: Vec<ProducerStall>,
+}
+
+/// Sim state when a task began.
+struct TaskStart {
+    index: usize,
+    first_step: usize,
+    tick: i64,
+    plates: i64,
+}
+
+impl TaskLog {
+    fn begin(&self, sim: &mut SimState, index: usize) -> TaskStart {
         if let Some(t) = sim.tracer.as_deref_mut() {
-            t.task_index = i;
+            t.task_index = index;
         }
-        let first = sim.steps.len();
-        let (t0, plates0) = (sim.tick, held_plates(&sim));
-        state = D::execute_task(&mut sim, &state, task, layout, &result.config)
-            .map_err(|e| anyhow!("replay failed at task {i} ({task}): {e}"))?;
-        sim.check_task_inventory().with_context(|| format!("inventory after task {i} ({task})"))?;
+        TaskStart { index, first_step: sim.steps.len(), tick: sim.tick, plates: held_plates(sim) }
+    }
+
+    fn end(&mut self, sim: &mut SimState, prototypes: &Prototypes, start: TaskStart, name: String) {
+        let TaskStart { index: i, first_step: first, tick: t0, plates: plates0 } = start;
         let tick = sim.tick;
         if let Some(t) = sim.tracer.as_deref_mut() {
             t.close_open(tick);
@@ -271,39 +283,135 @@ fn replay_with_gates<D: ScheduleDomain>(result: &SearchResult<D>, prototypes: &P
                 let recipe = step.recipe.as_deref().and_then(|r| prototypes.recipes.get(r));
                 let base_ticks = recipe.map_or(0, |r| ((r.energy * 60.0).ceil() as i64 + 1) * step.amount.unwrap_or(1));
                 let tick = t.records.get(idx).and_then(|r| r.done).unwrap_or(t0);
-                crafts.push(CraftEnqueue { task_index: i, tick, base_ticks });
+                self.crafts.push(CraftEnqueue { task_index: i, tick, base_ticks });
             }
         }
-        windows.push(TaskWindow {
+        self.windows.push(TaskWindow {
             index: i,
-            name: task.to_string(),
+            name: name.clone(),
             start: t0,
             end: tick,
             craft_end: sim.craft_end,
-            holds_plates: plates0.min(held_plates(&sim)) > 0,
+            holds_plates: plates0.min(held_plates(sim)) > 0,
         });
-        record_stalls(&sim, t0, tick, &mut stalls);
-        spans.push(TaskSpan { index: i, name: task.to_string(), first_step: first, end_step: sim.steps.len() });
+        record_stalls(sim, t0, tick, &mut self.stalls);
+        self.spans.push(TaskSpan { index: i, name, first_step: first, end_step: sim.steps.len() });
+    }
+
+    /// Collect predictions and research ticks once the last task has run. Lab technologies come from the factory
+    /// model when the sim has one, else from the techs the sim researched, in completion order.
+    fn finish(self, sim: &mut SimState) -> Replay {
+        let mut research: BTreeMap<_, _> = sim.research_done().map(|(tech, tick)| (tech.to_string(), tick)).collect();
+        let mut lab_techs = Vec::new();
+        if let Some(model) = sim.factory.as_ref().and_then(|f| f.research.as_ref()) {
+            for tech in model.techs.iter() {
+                lab_techs.push(tech.name);
+                if let Some(tick) = model.predict_done(tech.name) {
+                    // unlock_tick applies RESEARCH_GATE_MARGIN to the unpadded model completion.
+                    research.insert(tech.name.to_owned(), tick);
+                }
+            }
+        } else {
+            let mut done: Vec<(i64, &'static str)> = sim.research_done().map(|(tech, tick)| (tick, tech)).collect();
+            done.sort();
+            lab_techs = done.into_iter().map(|(_, tech)| tech).collect();
+        }
+        let steps = sim.tracer.take().map(|t| t.into_predictions()).unwrap_or_default();
+        let TaskLog { spans, crafts, windows, stalls } = self;
+        Replay { steps, spans, research, lab_techs, crafts, windows, stalls }
+    }
+}
+
+fn replay_with_gates<D: ScheduleDomain>(result: &SearchResult<D>, prototypes: &Prototypes) -> Result<Replay> {
+    let layout = &*result.layout;
+    let mut sim = SimState::new(D::route_cache(layout), prototypes, true, false);
+    D::init_sim(&mut sim, layout, &result.config);
+    sim.tracer = Some(Box::default());
+    let mut state = D::State::default();
+    let mut log = TaskLog::default();
+    for (i, &task) in result.tasks.iter().enumerate() {
+        let start = log.begin(&mut sim, i);
+        state = D::execute_task(&mut sim, &state, task, layout, &result.config)
+            .map_err(|e| anyhow!("replay failed at task {i} ({task}): {e}"))?;
+        sim.check_task_inventory().with_context(|| format!("inventory after task {i} ({task})"))?;
+        log.end(&mut sim, prototypes, start, task.to_string());
     }
     anyhow::ensure!(D::is_done(&state), "replayed schedule did not finish");
-    let mut research: BTreeMap<_, _> = sim.research_done().map(|(tech, tick)| (tech.to_string(), tick)).collect();
-    let mut lab_techs = Vec::new();
-    if let Some(model) = sim.factory.as_ref().and_then(|f| f.research.as_ref()) {
-        for tech in model.techs.iter() {
-            lab_techs.push(tech.name);
-            if let Some(tick) = model.predict_done(tech.name) {
-                // unlock_tick applies RESEARCH_GATE_MARGIN to the unpadded model completion.
-                research.insert(tech.name.to_owned(), tick);
-            }
+    Ok(log.finish(&mut sim))
+}
+
+/// Replay a Steel Axe% micro schedule exactly as [`steel_axe_micro::replay_schedule_sim`] does with recorded steps,
+/// one task per micro action. The closing pause joins the last action's span.
+fn replay_micro_with_gates(sched: &MicroSchedule<'_>, prototypes: &Prototypes) -> Result<Replay> {
+    let mut sim = steel_axe_micro::init_sim(&sched.layout, prototypes, true, false);
+    sim.tracer = Some(Box::default());
+    let mut state = MicroProgress::default();
+    let mut log = TaskLog::default();
+    let n = sched.micro.len();
+    for (i, action) in sched.micro.iter().enumerate() {
+        let start = log.begin(&mut sim, i);
+        state = SteelAxeSplit1::execute_action(&mut sim, &state, action, &sched.layout, &sched.config)
+            .map_err(|e| anyhow!("replay failed at micro action {i} ({action:?}): {e}"))?;
+        sim.check_task_inventory().with_context(|| format!("inventory after micro action {i} ({action:?})"))?;
+        if i + 1 == n {
+            anyhow::ensure!(steel_axe_micro::is_split2_complete(&sim, &state), "replayed micro schedule did not finish");
+            sim.pause(steel_axe_micro::COMPLETE_PAUSE);
         }
+        log.end(&mut sim, prototypes, start, format!("{action:?}"));
     }
-    let steps = sim.tracer.take().map(|t| t.into_predictions()).unwrap_or_default();
-    Ok(Replay { steps, spans, research, lab_techs, crafts, windows, stalls })
+    anyhow::ensure!(n > 0, "empty micro schedule");
+    Ok(log.finish(&mut sim))
+}
+
+/// [`replay_predictions`] for a Steel Axe% micro schedule: one task span per micro action.
+pub fn replay_micro_predictions(
+    sched: &MicroSchedule<'_>,
+    prototypes: &Prototypes,
+) -> Result<(Vec<PredictedStep>, Vec<TaskSpan>, BTreeMap<String, i64>)> {
+    let Replay { steps, spans, research, .. } = replay_micro_with_gates(sched, prototypes)?;
+    Ok((steps, spans, research))
 }
 
 /// Replay `result` on the sim and align it with the runner trace `run`.
 pub fn analyze_run<D: ScheduleDomain>(result: &SearchResult<D>, prototypes: &Prototypes, run: &RunResult) -> Result<TraceReport> {
-    let replay = replay_with_gates(result, prototypes)?;
+    Ok(report_from_replay(replay_with_gates(result, prototypes)?, run))
+}
+
+/// [`analyze_run`] for a Steel Axe% micro schedule (one task per micro action).
+pub fn analyze_micro_run(sched: &MicroSchedule<'_>, prototypes: &Prototypes, run: &RunResult) -> Result<TraceReport> {
+    Ok(report_from_replay(replay_micro_with_gates(sched, prototypes)?, run))
+}
+
+/// A searched schedule `trace-diff` can export and replay: macro task schedules and Steel Axe% micro schedules.
+pub trait TraceSchedule {
+    /// The plan the headless runner executes.
+    fn plan(&self, prototypes: &Prototypes, goal: &str, map_gen_settings: Option<Value>) -> Result<Plan>;
+    /// Replay on the sim and align with the runner trace `run`.
+    fn analyze(&self, prototypes: &Prototypes, run: &RunResult) -> Result<TraceReport>;
+}
+
+impl<D: ScheduleDomain> TraceSchedule for SearchResult<D> {
+    fn plan(&self, prototypes: &Prototypes, goal: &str, map_gen_settings: Option<Value>) -> Result<Plan> {
+        Ok(crate::search::replay(self, prototypes, true)?.0.to_plan(goal, map_gen_settings))
+    }
+
+    fn analyze(&self, prototypes: &Prototypes, run: &RunResult) -> Result<TraceReport> {
+        analyze_run(self, prototypes, run)
+    }
+}
+
+impl TraceSchedule for MicroSchedule<'_> {
+    fn plan(&self, prototypes: &Prototypes, goal: &str, map_gen_settings: Option<Value>) -> Result<Plan> {
+        let plan = steel_axe_micro::schedule_plan(self, prototypes, map_gen_settings)?;
+        Ok(Plan { goal: goal.to_string(), ..plan })
+    }
+
+    fn analyze(&self, prototypes: &Prototypes, run: &RunResult) -> Result<TraceReport> {
+        analyze_micro_run(self, prototypes, run)
+    }
+}
+
+fn report_from_replay(replay: Replay, run: &RunResult) -> TraceReport {
     let mut report = analyze(&replay.steps, &replay.spans, run, Some(&replay.research));
     report.research_gates = replay.lab_techs.iter().map(|name| {
         let sim_done = replay.research.get(*name).copied();
@@ -313,7 +421,7 @@ pub fn analyze_run<D: ScheduleDomain>(result: &SearchResult<D>, prototypes: &Pro
     report.headroom.craft_queue = Some(craft_queue_usage(&replay.crafts, &replay.windows));
     report.headroom.producer_stalls = replay.stalls;
     report.headroom.producer_stalls.sort_by_key(|s| -(s.fuel_out_ticks + s.output_cap_ticks));
-    Ok(report)
+    report
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1573,5 +1681,57 @@ mod tests {
         assert_eq!(q.busy_ticks + q.idle_ticks, q.run_ticks);
         assert!(q.busy_ticks > 0 && q.idle_with_plates_ticks <= q.idle_ticks);
         assert!(report.headroom.waits.sim_ticks > 0 && report.headroom.waits.sim_fraction < 1.0);
+    }
+
+    /// Replays a Steel Axe% micro schedule (Split 1 + Split 2) on a corpus seed: one span per micro action, predictions
+    /// aligned with the exported plan, and a report from an empty trace.
+    #[test]
+    fn replay_micro_predictions_on_corpus_seed() {
+        use crate::goals::steel_axe::SteelAxe;
+        use crate::goals::steel_axe_micro::{HybridOptions, SPEC, replay_schedule_sim, search_config_micro};
+        let seed = 346705522;
+        let path = crate::bench::corpus_dir().join(format!("seed-{seed}.json"));
+        let (Ok(p), true) = (Prototypes::shared(), path.exists()) else { return };
+        let seed_map = crate::bench::cached_seed_map(seed, None).unwrap();
+        let steel = SteelAxe::new(&seed_map, p);
+        let mut opts = HybridOptions::new(5);
+        opts.frontier = 2;
+        opts.split2.max_completions = 1;
+        let (schedules, _) = search_config_micro(&steel, p, &steel.candidates()[0], &opts, None).unwrap();
+        let sched = schedules.into_iter().next().expect("a full micro schedule");
+        let plan = sched.plan(p, SPEC.goal, None).unwrap();
+        let (preds, spans, research) = replay_micro_predictions(&sched, p).unwrap();
+
+        assert_eq!(plan.goal, SPEC.goal);
+        assert_eq!(preds.len(), plan.steps.len());
+        for (i, (pred, step)) in preds.iter().zip(&plan.steps).enumerate() {
+            assert_eq!((pred.index, pred.kind, &pred.comment), (i, step.kind, &step.comment));
+            assert!(pred.sim_walk >= 0);
+        }
+        assert!(preds.windows(2).all(|w| w[0].sim_done <= w[1].sim_done), "sim_done is non-decreasing");
+        assert_eq!(spans.len(), sched.micro.len());
+        let mut next = 0;
+        for (i, span) in spans.iter().enumerate() {
+            assert_eq!((span.index, span.first_step), (i, next));
+            assert_eq!(span.name, format!("{:?}", sched.micro[i]));
+            assert!(preds[span.first_step..span.end_step].iter().all(|p| p.task_index == i));
+            next = span.end_step;
+        }
+        assert_eq!(next, preds.len());
+        let last = preds.last().unwrap();
+        assert_eq!(last.kind, Pause);
+        assert_eq!(last.sim_done, replay_schedule_sim(&sched, p, false).unwrap().tick);
+        let final_tick = last.sim_done;
+        assert!(research.get("steel-processing").is_some_and(|&t| t > 0 && t < final_tick));
+        assert!(preds.iter().any(|p| p.kind == Walk && p.sim_walk > 0));
+
+        let report = analyze_micro_run(&sched, p, &parse_trace(vec![json!({"event": "start", "tick": 0})])).unwrap();
+        assert_eq!(report.sim_final_tick, final_tick);
+        assert_eq!(report.tasks.len(), sched.micro.len());
+        assert!(report.research_gates.iter().any(|g| g.name == "steel-processing"));
+        let q = report.headroom.craft_queue.as_ref().unwrap();
+        assert_eq!(q.crafts, preds.iter().filter(|p| p.kind == Craft).count());
+        assert_eq!(q.busy_ticks + q.idle_ticks, q.run_ticks);
+        assert!(report.headroom.waits.sim_ticks > 0);
     }
 }

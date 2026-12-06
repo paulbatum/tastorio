@@ -48,6 +48,9 @@ pub static SPEC: GoalSpec = GoalSpec {
     run_seed,
 };
 
+/// Comment of the pause step closing a replayed schedule.
+pub const COMPLETE_PAUSE: &str = "Steel Axe% complete!";
+
 /// Hand-crafts queue only while the committed queue is shorter than this, so urgent items can slip in.
 pub const CRAFT_HORIZON: i64 = 900;
 /// Split 2's horizon: red science dominates the queue, so a longer one lets trips run while it keeps crafting.
@@ -1342,7 +1345,8 @@ fn is_split1_complete(sim: &SimState<'_>) -> bool {
     sim.power_built && sim.labs_built >= 1
 }
 
-fn is_split2_complete(sim: &SimState<'_>, st: &MicroProgress) -> bool {
+/// Whether the 50th steel plate has been smelted.
+pub fn is_split2_complete(sim: &SimState<'_>, st: &MicroProgress) -> bool {
     st.steel_done_tick().is_some_and(|done| sim.tick >= done)
 }
 
@@ -1604,8 +1608,36 @@ pub fn replay_schedule_sim<'a>(sched: &'a MicroSchedule<'_>, prototypes: &'a Pro
     if !is_split2_complete(&sim, &st) {
         sim_bail!("replayed micro actions did not smelt {STEEL_PLATES} steel plates ({} loaded)", st.steel_total());
     }
-    sim.pause("Steel Axe% complete!");
+    sim.pause(COMPLETE_PAUSE);
     Ok(sim)
+}
+
+/// One split's search statistics and wall-clock time.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SplitRun {
+    pub stats: MicroSearchStats,
+    pub secs: f64,
+}
+
+/// Search effort summed over a [`optimize_steel_axe_micro_profiled`] solve.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MicroSolveProfile {
+    /// Macro candidates searched.
+    pub configs: usize,
+    /// Candidates whose layout built and produced at least one full schedule.
+    pub feasible: usize,
+    /// Split-1 then Split-2 search time (summed over candidates, which run in parallel) and expansions.
+    pub split_secs: [f64; 2],
+    pub split_expanded: [usize; 2],
+    /// Candidates whose split search hit `max_expansions`.
+    pub split_truncated: [usize; 2],
+    /// Wall-clock time of the parallel candidate search and of finalist exact replay.
+    pub search_wall_secs: f64,
+    pub replay_wall_secs: f64,
+    /// Finalists exact-replayed before one survived.
+    pub replayed: usize,
+    /// Search estimate of the returned schedule (its `est_ticks` holds the exact-replay tick).
+    pub winner_search_ticks: i64,
 }
 
 /// Split-1 then Split-2 micro search for one config: up to `opts.split2.max_completions` schedules, fastest first.
@@ -1616,13 +1648,17 @@ pub fn search_config_micro<'p>(
     cfg: &ScheduleConfig,
     opts: &HybridOptions,
     shared: Option<(&SharedCutoff, &SharedCutoff)>,
-) -> Result<(Vec<MicroSchedule<'p>>, [MicroSearchStats; 2])> {
+) -> Result<(Vec<MicroSchedule<'p>>, [SplitRun; 2])> {
     let layout = Arc::new(MicroLayout::new(Arc::new(steel.build_layout(cfg)?), prototypes));
     let seed = SeedState::new(init_sim(&layout, prototypes, false, true), MicroProgress::default());
+    let started = std::time::Instant::now();
     let res1 = time_beam_search_shared::<SteelAxeSplit1<'p>>(vec![seed], &layout, cfg, &opts.split1, shared.map(|s| s.0));
+    let run1 = SplitRun { stats: res1.stats, secs: started.elapsed().as_secs_f64() };
     let seeds: Vec<_> = res1.completions.into_iter().take(opts.frontier).collect();
     let split1: Vec<(i64, Vec<SteelAxeMicroAction>)> = seeds.iter().map(|c| (c.tick(), c.history.clone())).collect();
+    let started = std::time::Instant::now();
     let res2 = time_beam_search_shared::<SteelAxeSplit2<'p>>(seeds, &layout, cfg, &opts.split2, shared.map(|s| s.1));
+    let run2 = SplitRun { stats: res2.stats, secs: started.elapsed().as_secs_f64() };
     let out = res2
         .completions
         .into_iter()
@@ -1632,55 +1668,79 @@ pub fn search_config_micro<'p>(
             MicroSchedule { config: *cfg, layout: layout.clone(), est_ticks: c.tick(), split1_ticks, micro: c.history }
         })
         .collect();
-    Ok((out, [res1.stats, res2.stats]))
+    Ok((out, [run1, run2]))
 }
 
 /// Steel Axe% micro planner: Split 1 per macro candidate, Split 2 seeded with its frontier completions, then exact
 /// replay of the best finalists. Returns the fastest exactly replayed schedule (`est_ticks` = exact ticks).
 pub fn optimize_steel_axe_micro<'p>(seed_map: &SeedMap, prototypes: &'p Prototypes, opts: &HybridOptions) -> Result<MicroSchedule<'p>> {
+    optimize_steel_axe_micro_profiled(seed_map, prototypes, opts).map(|(sched, _)| sched)
+}
+
+/// [`optimize_steel_axe_micro`], also reporting where the solve spent its effort.
+pub fn optimize_steel_axe_micro_profiled<'p>(
+    seed_map: &SeedMap,
+    prototypes: &'p Prototypes,
+    opts: &HybridOptions,
+) -> Result<(MicroSchedule<'p>, MicroSolveProfile)> {
     let steel = SteelAxe::new(seed_map, prototypes);
     let candidates = steel.candidates();
     let n = candidates.len();
+    let mut profile = MicroSolveProfile { configs: n, ..Default::default() };
     let shared = (SharedCutoff::new(SPLIT1_CANDIDATE_SLACK), SharedCutoff::new(SPLIT2_CANDIDATE_SLACK));
-    let searched: Vec<Vec<MicroSchedule<'p>>> = candidates
+    let search_started = std::time::Instant::now();
+    let searched: Vec<(Vec<MicroSchedule<'p>>, Option<[SplitRun; 2]>)> = candidates
         .par_iter()
         .enumerate()
         .map(|(i, cfg)| {
             let started = std::time::Instant::now();
             match search_config_micro(&steel, prototypes, cfg, opts, Some((&shared.0, &shared.1))) {
-                Ok((schedules, stats)) => {
+                Ok((schedules, runs)) => {
                     if opts.verbose {
                         let split1: Vec<i64> = schedules.iter().map(|s| s.split1_ticks).collect();
                         let ests: Vec<i64> = schedules.iter().map(|s| s.est_ticks).collect();
-                        let trunc = |s: &MicroSearchStats| if s.truncated { ", truncated" } else { "" };
+                        let trunc = |r: &SplitRun| if r.stats.truncated { ", truncated" } else { "" };
                         println!(
                             "  [{}/{n}] {} -> split1 {split1:?} full {ests:?} ({}{} + {}{} expanded, {:.1}s)",
                             i + 1,
                             steel.config_label(cfg),
-                            stats[0].expanded,
-                            trunc(&stats[0]),
-                            stats[1].expanded,
-                            trunc(&stats[1]),
+                            runs[0].stats.expanded,
+                            trunc(&runs[0]),
+                            runs[1].stats.expanded,
+                            trunc(&runs[1]),
                             started.elapsed().as_secs_f64()
                         );
                     }
-                    schedules
+                    (schedules, Some(runs))
                 }
                 Err(e) => {
                     if opts.verbose {
                         println!("  [{}/{n}] {} -> infeasible: {e}", i + 1, steel.config_label(cfg));
                     }
-                    Vec::new()
+                    (Vec::new(), None)
                 }
             }
         })
         .collect();
-    let mut all: Vec<MicroSchedule<'p>> = searched.into_iter().flatten().collect();
+    profile.search_wall_secs = search_started.elapsed().as_secs_f64();
+    let mut all: Vec<MicroSchedule<'p>> = Vec::new();
+    for (schedules, runs) in searched {
+        if let Some(runs) = runs {
+            for (k, r) in runs.iter().enumerate() {
+                profile.split_secs[k] += r.secs;
+                profile.split_expanded[k] += r.stats.expanded;
+                profile.split_truncated[k] += usize::from(r.stats.truncated);
+            }
+        }
+        profile.feasible += usize::from(!schedules.is_empty());
+        all.extend(schedules);
+    }
     if all.is_empty() {
         bail!("No feasible Steel Axe% micro schedule found across all macro candidates");
     }
     all.sort_by_key(|s| s.est_ticks);
 
+    let replay_started = std::time::Instant::now();
     let mut first_error = None;
     let mut ranked = all.into_iter();
     loop {
@@ -1688,8 +1748,9 @@ pub fn optimize_steel_axe_micro<'p>(seed_map: &SeedMap, prototypes: &'p Prototyp
         if batch.is_empty() {
             break;
         }
+        profile.replayed += batch.len();
         let exact: Vec<SimResult<i64>> = batch.par_iter().map(|s| replay_schedule_sim(s, prototypes, false).map(|sim| sim.tick)).collect();
-        let mut best: Option<MicroSchedule<'p>> = None;
+        let mut best: Option<(MicroSchedule<'p>, i64)> = None;
         for (sched, exact) in batch.into_iter().zip(exact) {
             match exact {
                 Ok(t) => {
@@ -1701,8 +1762,9 @@ pub fn optimize_steel_axe_micro<'p>(seed_map: &SeedMap, prototypes: &'p Prototyp
                             sched.est_ticks
                         );
                     }
-                    if best.as_ref().is_none_or(|b| t < b.est_ticks) {
-                        best = Some(MicroSchedule { est_ticks: t, ..sched });
+                    if best.as_ref().is_none_or(|b| t < b.0.est_ticks) {
+                        let search_ticks = sched.est_ticks;
+                        best = Some((MicroSchedule { est_ticks: t, ..sched }, search_ticks));
                     }
                 }
                 Err(e) => {
@@ -1713,8 +1775,10 @@ pub fn optimize_steel_axe_micro<'p>(seed_map: &SeedMap, prototypes: &'p Prototyp
                 }
             }
         }
-        if let Some(best) = best {
-            return Ok(best);
+        if let Some((best, search_ticks)) = best {
+            profile.replay_wall_secs = replay_started.elapsed().as_secs_f64();
+            profile.winner_search_ticks = search_ticks;
+            return Ok((best, profile));
         }
     }
     match first_error {
@@ -1968,6 +2032,52 @@ mod tests {
         let errors = diags.iter().filter(|d| d.severity == Severity::Error).count();
         let warnings = diags.iter().filter(|d| d.severity == Severity::Warning).count();
         assert_eq!((errors, warnings), (0, 0), "{diags:#?}");
+    }
+
+    /// The production per-config path (Split-1 search, Split-2 search from its frontier, exact replay into a plan)
+    /// on the first macro candidate validates cleanly offline.
+    #[test]
+    fn search_config_plan_validates_with_no_errors_or_warnings() {
+        let seed = 346705522;
+        let Some((p, map, _)) = corpus(seed) else { return };
+        let steel = SteelAxe::new(&map, p);
+        let cfg = steel.candidates()[0];
+        let mut opts = HybridOptions::new(5);
+        opts.frontier = 2;
+        opts.split2.max_completions = 1;
+        let (schedules, runs) = search_config_micro(&steel, p, &cfg, &opts, None).unwrap();
+        let sched = schedules.into_iter().next().unwrap_or_else(|| panic!("no full schedule: {runs:?}"));
+        assert!(sched.split1_ticks > 0 && sched.split1_ticks < sched.est_ticks);
+        let plan = schedule_plan(&sched, p, None).unwrap();
+        assert_eq!(plan.steps.last().and_then(|s| s.comment.as_deref()), Some(COMPLETE_PAUSE));
+        let diags = validate_plan(&plan, p, Some(&map));
+        let errors = diags.iter().filter(|d| d.severity == Severity::Error).count();
+        let warnings = diags.iter().filter(|d| d.severity == Severity::Warning).count();
+        assert_eq!((errors, warnings), (0, 0), "{diags:#?}");
+    }
+
+    /// Offline sweep of the default corpus with the benchmark's settings: every seed validates with no warnings.
+    /// Run with `cargo test --release -- --ignored default_corpus_validates_offline --nocapture`.
+    #[test]
+    #[ignore = "solves all 10 default-corpus seeds; about a minute in release"]
+    fn default_corpus_validates_offline() {
+        let Ok(settings) = bench::load_map_settings() else { return };
+        let config = BenchConfig { goal: &SPEC, beam_width: 20, max_ticks: VERIFY_TICKS, skip_headless: true };
+        let mut failures = Vec::new();
+        for seed in bench::DEFAULT_SEEDS {
+            if bench::cached_seed_map(seed, Some(&settings)).is_err() {
+                return;
+            }
+            let r = run_seed(seed, &config).result;
+            println!(
+                "seed {seed}: {} est {:?} errors {} warnings {} {}",
+                r.status, r.est_ticks, r.validation_errors, r.validation_warnings, r.detail
+            );
+            if r.status != "VALIDATED" || r.validation_errors > 0 || r.validation_warnings > 0 {
+                failures.push((seed, r.status, r.validation_warnings, r.detail));
+            }
+        }
+        assert!(failures.is_empty(), "{} of {} seeds failed: {failures:#?}", failures.len(), bench::DEFAULT_SEEDS.len());
     }
 
     #[test]

@@ -21,4 +21,8 @@ serde_json = { version = "1", features = ["preserve_order"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
-debug = 1
+# Fast incremental release rebuilds for the dev loop: incremental reuses unchanged codegen units and line tables keep
+# backtraces/profiles useful with less debuginfo to emit and link.
+incremental = true
+codegen-units = 16
+debug = "line-tables-only"

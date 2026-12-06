@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use tastorio::bench::{self, BenchConfig};
 use tastorio::exporter::{ExportOptions, RunnerKind, export_mod, install_mod, zip_mod};
-use tastorio::goals::{self, GoalSpec, gotlap, steel_axe};
-use tastorio::search::{self, ScheduleDomain, SearchResult};
+use tastorio::goals::{self, GoalSpec, gotlap, steel_axe, steel_axe_micro};
+use tastorio::search::{ScheduleDomain, SearchResult};
 use tastorio::headless;
 use tastorio::history::{self, ArchiveOptions};
 use tastorio::resources::{self, Resources};
@@ -122,6 +122,9 @@ enum Command {
         /// Record a note in the snapshot metadata if archived.
         #[arg(long, value_name = "TEXT")]
         note: Option<String>,
+        /// Save every produced plan (passing or failing) as DIR/seed-<N>.json, creating DIR if needed.
+        #[arg(long, value_name = "DIR")]
+        save_plans: Option<PathBuf>,
     },
     /// Check a plan offline against prototypes and (optionally) its seed map.
     Validate {
@@ -300,15 +303,19 @@ fn trace_diff_command(args: TraceArgs) -> Result<ExitCode> {
     if args.goal.name == gotlap::SPEC.name {
         let result = gotlap::optimize_gotlap_schedule(&seed_map, prototypes, args.beam_width, true)?;
         compare_trace(&args, result, prototypes, settings, gotlap::VERIFY_STALL_TICKS)
+    } else if args.goal.name == steel_axe_micro::SPEC.name {
+        let opts = steel_axe_micro::HybridOptions { verbose: true, ..steel_axe_micro::HybridOptions::new(args.beam_width) };
+        let result = steel_axe_micro::optimize_steel_axe_micro(&seed_map, prototypes, &opts)?;
+        compare_trace(&args, result, prototypes, settings, steel_axe::VERIFY_STALL_TICKS)
     } else {
         let result = steel_axe::optimize_steel_axe_schedule(&seed_map, prototypes, args.beam_width, true)?;
         compare_trace(&args, result, prototypes, settings, steel_axe::VERIFY_STALL_TICKS)
     }
 }
 
-fn compare_trace<D: ScheduleDomain>(
+fn compare_trace<S: trace_diff::TraceSchedule>(
     args: &TraceArgs,
-    result: SearchResult<D>,
+    result: S,
     prototypes: &Prototypes,
     settings: Option<Value>,
     default_stall_ticks: i64,
@@ -316,7 +323,7 @@ fn compare_trace<D: ScheduleDomain>(
     let run = match &args.trace {
         Some(path) => trace_diff::read_trace(path)?,
         None => {
-            let plan = search::replay(&result, prototypes, true)?.0.to_plan(args.goal.goal, settings);
+            let plan = result.plan(prototypes, args.goal.goal, settings)?;
             println!("Running {} steps headless...", plan.steps.len());
             let ticks = args.ticks.unwrap_or(args.goal.default_max_ticks);
             let stall_ticks = args.stall_ticks.unwrap_or(default_stall_ticks);
@@ -328,7 +335,7 @@ fn compare_trace<D: ScheduleDomain>(
             run
         }
     };
-    let report = trace_diff::analyze_run(&result, prototypes, &run)?;
+    let report = result.analyze(prototypes, &run)?;
     println!("{}", trace_diff::format_report(&report));
     if let Some(path) = &args.json {
         headless::write_atomic(path, headless::to_json_indented(&report.to_json(), 1)? + "\n")?;
@@ -356,7 +363,9 @@ fn run() -> Result<ExitCode> {
     match cli.command {
         Command::SteelAxe(args) => solve_command(args, &steel_axe::SPEC, true),
         Command::Gotlap { args, verbose } => solve_command(args, &gotlap::SPEC, verbose),
-        Command::Bench { goal, seeds, workers, beam_width, max_ticks, skip_headless, out, compare, no_archive, force_archive, note } => {
+        Command::Bench {
+            goal, seeds, workers, beam_width, max_ticks, skip_headless, out, compare, no_archive, force_archive, note, save_plans,
+        } => {
             let workers = workers.unwrap_or(if skip_headless { 8 } else { goal.default_headless_workers });
             let max_ticks = max_ticks.unwrap_or(goal.default_max_ticks);
             anyhow::ensure!(workers >= 1 && beam_width >= 1 && max_ticks >= 1, "--workers, --beam-width and --max-ticks must be positive");
@@ -365,7 +374,10 @@ fn run() -> Result<ExitCode> {
             let baseline = compare.as_deref().map(bench::read_report).transpose()?;
             let config = BenchConfig { goal, beam_width, max_ticks, skip_headless };
             let runner = |seed| (goal.run_seed)(seed, &config);
-            let run = bench::run_benchmark(&seeds, workers, config, runner, Some(&out))?;
+            let run = bench::run_benchmark(&seeds, workers, config, runner, Some(&out), save_plans.as_deref())?;
+            if let Some(dir) = &save_plans {
+                println!("Saved plans -> {}/", dir.display());
+            }
             let report = &run.report;
             println!("{}", bench::summary_text(report, &out));
             if let Some(baseline) = &baseline {
@@ -477,6 +489,15 @@ mod tests {
             .command;
         assert!(matches!(command, Command::Bench { no_archive: true, force_archive: true, note: Some(note), .. }
             if note == "a faster opening"));
+    }
+
+    #[test]
+    fn bench_save_plans_flag() {
+        let command = Cli::try_parse_from(["tastorio", "bench"]).unwrap().command;
+        assert!(matches!(command, Command::Bench { save_plans: None, .. }));
+        let command = Cli::try_parse_from(["tastorio", "bench", "--save-plans", "runs/plans"]).unwrap().command;
+        assert!(matches!(command, Command::Bench { save_plans: Some(dir), .. } if dir == PathBuf::from("runs/plans")));
+        assert!(Cli::try_parse_from(["tastorio", "bench", "--save-plans"]).is_err());
     }
 
     #[test]
