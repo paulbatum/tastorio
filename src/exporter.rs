@@ -19,7 +19,7 @@ use crate::prototypes::repo_root;
 use crate::steps::{kind_name, pyjson};
 use crate::types::{Box2D, Plan, Point, Prototypes, RunResult, Step, StepKind};
 
-pub const FTG_FILES: [&str; 4] = ["control.lua", "goals.lua", "settings.lua", "locale/en/locale.cfg"];
+pub const FTG_FILES: [&str; 5] = ["control.lua", "goals.lua", "settings.lua", "locale/en/locale.cfg", "LICENSE"];
 pub const FTG_GOALS: [&str; 4] = ["Any%", "Steel Axe", "Getting On Track Like A Pro", "Supply challenge"];
 pub const FTG_MINE_ALL: i64 = 1000;
 pub const WSL_USERS_DIR: &str = "/mnt/c/Users";
