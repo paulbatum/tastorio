@@ -126,15 +126,19 @@ fn remove_dir(path: &Path) {
     let _ = fs::remove_dir_all(path);
 }
 
-/// A uniquely named directory under the system temp dir, removed on drop.
+/// A uniquely named temporary directory, removed on drop.
 pub struct TempDir(PathBuf);
 
 impl TempDir {
     pub fn new(prefix: &str) -> Result<Self> {
+        Self::new_in(&std::env::temp_dir(), prefix)
+    }
+
+    pub fn new_in(parent: &Path, prefix: &str) -> Result<Self> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}{}-{unique}-{nanos}", std::process::id()));
+        let path = parent.join(format!("{prefix}{}-{unique}-{nanos}", std::process::id()));
         fs::create_dir_all(&path).with_context(|| format!("cannot create {}", path.display()))?;
         Ok(Self(path))
     }

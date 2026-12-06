@@ -3,8 +3,7 @@
 
 use anyhow::{Result, anyhow};
 
-use crate::bench::BenchConfig;
-use crate::types::SeedResult;
+use crate::bench::{BenchConfig, SeedRun};
 
 pub mod gotlap;
 pub mod opening;
@@ -22,7 +21,7 @@ pub struct GoalSpec {
     /// Passes finishing under this many ticks count toward `BenchSummary.under_target`.
     pub target_ticks: i64,
     /// Solve, validate, and (unless `config.skip_headless`) verify one corpus seed.
-    pub run_seed: fn(u64, &BenchConfig) -> SeedResult,
+    pub run_seed: fn(u64, &BenchConfig) -> SeedRun,
 }
 
 /// Every registered goal.

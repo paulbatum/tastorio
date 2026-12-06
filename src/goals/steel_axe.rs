@@ -15,7 +15,7 @@ use anyhow::{Result, anyhow, bail};
 use rustc_hash::FxHashSet;
 use serde_json::Value;
 
-use crate::bench::{self, BenchConfig};
+use crate::bench::{self, BenchConfig, SeedRun};
 use crate::blocks::{find_coal_loop, find_furnace_row, find_power_lab_block, occupied};
 use crate::goals::GoalSpec;
 use crate::search::{self, ScheduleDomain, SearchOptions, SearchResult};
@@ -878,10 +878,10 @@ pub fn build_steel_axe_plan(
 }
 
 /// Solve, validate, and (unless `config.skip_headless`) verify one corpus seed for the benchmark.
-pub fn run_seed(seed: u64, config: &BenchConfig) -> SeedResult {
+pub fn run_seed(seed: u64, config: &BenchConfig) -> SeedRun {
     let mut result = SeedResult::new(seed, "FAIL:inspect");
     let mut stage = "inspect";
-    let outcome = (|| -> Result<()> {
+    let outcome = (|| -> Result<Plan> {
         let settings = bench::load_map_settings()?;
         let seed_map = bench::cached_seed_map(seed, Some(&settings))?;
 
@@ -893,14 +893,15 @@ pub fn run_seed(seed: u64, config: &BenchConfig) -> SeedResult {
         let plan = replay_schedule(&search, prototypes, Some(settings))?;
         result.steps = Some(plan.steps.len());
 
-        bench::check_plan(&plan, &seed_map, prototypes, config, VERIFY_STALL_TICKS, &mut result, &mut stage)
+        bench::check_plan(&plan, &seed_map, prototypes, config, VERIFY_STALL_TICKS, &mut result, &mut stage)?;
+        Ok(plan)
     })();
-    if let Err(e) = outcome {
+    if let Err(e) = &outcome {
         result.status = format!("FAIL:{stage}");
         result.reason = "RuntimeError".into();
         result.detail = format!("{e:#}");
     }
-    result
+    SeedRun { result, plan: outcome.ok() }
 }
 
 #[cfg(test)]

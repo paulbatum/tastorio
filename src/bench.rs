@@ -211,6 +211,18 @@ pub struct BenchConfig {
     pub skip_headless: bool,
 }
 
+/// A seed's benchmark result and the plan produced by its solver, when available.
+pub struct SeedRun {
+    pub result: SeedResult,
+    pub plan: Option<Plan>,
+}
+
+/// The benchmark report plus the plans that passed headless verification.
+pub struct BenchRun {
+    pub report: BenchReport,
+    pub plans: BTreeMap<u64, Plan>,
+}
+
 /// Validate a goal's `plan` against `seed_map` and, unless `config.skip_headless`, run it headless for
 /// `config.max_ticks` ticks with `stall_ticks`, recording the counts and verdict in `result`. A run passes when it
 /// reaches the plan's goal with no warnings or errors. `stage` is set to the step in progress, so a goal's `run_seed`
@@ -276,37 +288,46 @@ pub fn run_benchmark<F>(
     config: BenchConfig,
     runner: F,
     out_path: Option<&Path>,
-) -> Result<BenchReport>
+) -> Result<BenchRun>
 where
-    F: Fn(u64) -> SeedResult + Sync,
+    F: Fn(u64) -> SeedRun + Sync,
 {
     ensure!(workers >= 1, "workers must be positive");
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(workers.min(seeds.len()).max(1))
         .build()
         .context("cannot build worker pool")?;
-    let results: Vec<SeedResult> = pool.install(|| {
+    let runs: Vec<SeedRun> = pool.install(|| {
         seeds
             .par_iter()
             .map(|&seed| {
                 let start = Instant::now();
-                let mut result = match catch_unwind(AssertUnwindSafe(|| runner(seed))) {
-                    Ok(result) => result,
+                let mut run = match catch_unwind(AssertUnwindSafe(|| runner(seed))) {
+                    Ok(run) => run,
                     Err(payload) => {
                         let mut failed = SeedResult::new(seed, "FAIL:worker");
                         failed.reason = "panic".into();
                         failed.detail = panic_message(payload.as_ref());
-                        failed
+                        SeedRun { result: failed, plan: None }
                     }
                 };
+                let result = &mut run.result;
                 result.wall_seconds = (start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
                 let mut stdout = std::io::stdout().lock();
-                let _ = writeln!(stdout, "{}", status_line(&result));
+                let _ = writeln!(stdout, "{}", status_line(result));
                 let _ = stdout.flush();
-                result
+                run
             })
             .collect()
     });
+    let mut results = Vec::with_capacity(runs.len());
+    let mut plans = BTreeMap::new();
+    for SeedRun { result, plan } in runs {
+        if result.status == "PASS" && let Some(plan) = plan {
+            plans.insert(result.seed, plan);
+        }
+        results.push(result);
+    }
     let report = BenchReport {
         goal: config.goal.name.into(),
         beam_width: config.beam_width,
@@ -319,7 +340,7 @@ where
     if let Some(path) = out_path {
         write_report(path, &report)?;
     }
-    Ok(report)
+    Ok(BenchRun { report, plans })
 }
 
 /// The closing summary block printed after the per-seed lines.
@@ -677,17 +698,18 @@ mod tests {
         let out = dir.path().join("sub/report.json");
         let config = BenchConfig { goal: &SPEC, beam_width: 3, max_ticks: 100, skip_headless: true };
         let seeds = [5, 1, 4, 2, 3];
-        let report = run_benchmark(
+        let BenchRun { report, plans } = run_benchmark(
             &seeds,
             3,
             config,
             |seed| {
                 std::thread::sleep(std::time::Duration::from_millis(10 * seed));
-                match seed {
+                let result = match seed {
                     4 => panic!("boom {seed}"),
                     2 => result(seed, "FAIL:validate", "E1", None),
                     _ => result(seed, "PASS", "", Some(1000 * seed as i64)),
-                }
+                };
+                SeedRun { result, plan: Some(Plan::new(SPEC.goal, Some(seed))) }
             },
             Some(&out),
         )
@@ -698,6 +720,7 @@ mod tests {
         assert_eq!(report.results[2].detail, "boom 4");
         assert!(report.results.iter().all(|r| r.wall_seconds > 0.0));
         assert_eq!(report.summary.passed, 3);
+        assert_eq!(plans.keys().copied().collect::<Vec<_>>(), [1, 3, 5]);
         assert_eq!(report.summary.median_ticks, Some(3000.0));
         assert_eq!(exit_code(&report), 1);
         assert_eq!(read_report(&out).unwrap(), report);
@@ -707,7 +730,7 @@ mod tests {
         assert!(text.contains("Median finish     00:50 (3000 ticks)"));
         assert!(text.contains("  validate/E1  1") && text.contains("  worker/panic  1"));
         assert!(text.contains("Under 12m         3\n"));
-        assert!(run_benchmark(&seeds, 0, config, |s| SeedResult::new(s, "PASS"), None).is_err());
+        assert!(run_benchmark(&seeds, 0, config, |_| unreachable!(), None).is_err());
     }
 
     #[test]

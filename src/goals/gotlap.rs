@@ -4,7 +4,7 @@ use super::{
     opening::{self, OpeningProgress, OpeningTask, Ore},
 };
 use crate::{
-    bench::{self, BenchConfig},
+    bench::{self, BenchConfig, SeedRun},
     blocks::find_coal_loops,
     headless,
     search::{self, ScheduleDomain, SearchOptions, SearchResult},
@@ -731,10 +731,10 @@ pub fn build_gotlap_plan(
 }
 
 /// Solve, validate, and (unless `config.skip_headless`) verify one corpus seed for the benchmark.
-pub fn run_seed(seed: u64, config: &BenchConfig) -> SeedResult {
+pub fn run_seed(seed: u64, config: &BenchConfig) -> SeedRun {
     let mut result = SeedResult::new(seed, "FAIL:inspect");
     let mut stage = "inspect";
-    let outcome = (|| -> Result<()> {
+    let outcome = (|| -> Result<Plan> {
         let settings = bench::load_map_settings()?;
         let seed_map = inspect_if_treeless(seed, bench::cached_seed_map(seed, Some(&settings))?, Some(&settings))?;
 
@@ -758,14 +758,15 @@ pub fn run_seed(seed: u64, config: &BenchConfig) -> SeedResult {
             VERIFY_STALL_TICKS,
             &mut result,
             &mut stage,
-        )
+        )?;
+        Ok(plan)
     })();
-    if let Err(e) = outcome {
+    if let Err(e) = &outcome {
         result.status = format!("FAIL:{stage}");
         result.reason = "RuntimeError".into();
         result.detail = format!("{e:#}");
     }
-    result
+    SeedRun { result, plan: outcome.ok() }
 }
 
 /// Search farther for wood when automatic inspection found no trees in the starting area.

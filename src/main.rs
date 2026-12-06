@@ -11,6 +11,7 @@ use tastorio::exporter::{ExportOptions, RunnerKind, export_mod, install_mod, zip
 use tastorio::goals::{self, GoalSpec, gotlap, steel_axe};
 use tastorio::search::{self, ScheduleDomain, SearchResult};
 use tastorio::headless;
+use tastorio::history::{self, ArchiveOptions};
 use tastorio::resources::{self, Resources};
 use tastorio::trace_diff;
 use tastorio::types::{Plan, Prototypes, SeedMap, Severity};
@@ -111,6 +112,15 @@ enum Command {
         /// Baseline report to diff the new report against.
         #[arg(long, value_name = "PATH")]
         compare: Option<PathBuf>,
+        /// Disable automatic snapshots of headless default-corpus benchmarks.
+        #[arg(long)]
+        no_archive: bool,
+        /// Snapshot a headless default-corpus benchmark regardless of improvement.
+        #[arg(long)]
+        force_archive: bool,
+        /// Record a note in the snapshot metadata if archived.
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
     },
     /// Check a plan offline against prototypes and (optionally) its seed map.
     Validate {
@@ -345,7 +355,7 @@ fn run() -> Result<ExitCode> {
     match cli.command {
         Command::SteelAxe(args) => solve_command(args, &steel_axe::SPEC, true),
         Command::Gotlap { args, verbose } => solve_command(args, &gotlap::SPEC, verbose),
-        Command::Bench { goal, seeds, workers, beam_width, max_ticks, skip_headless, out, compare } => {
+        Command::Bench { goal, seeds, workers, beam_width, max_ticks, skip_headless, out, compare, no_archive, force_archive, note } => {
             let max_ticks = max_ticks.unwrap_or(goal.default_max_ticks);
             anyhow::ensure!(workers >= 1 && beam_width >= 1 && max_ticks >= 1, "--workers, --beam-width and --max-ticks must be positive");
             let seeds = bench::parse_seeds(&seeds).map_err(|e| anyhow::anyhow!("--seeds: {e}"))?;
@@ -353,12 +363,17 @@ fn run() -> Result<ExitCode> {
             let baseline = compare.as_deref().map(bench::read_report).transpose()?;
             let config = BenchConfig { goal, beam_width, max_ticks, skip_headless };
             let runner = |seed| (goal.run_seed)(seed, &config);
-            let report = bench::run_benchmark(&seeds, workers, config, runner, Some(&out))?;
-            println!("{}", bench::summary_text(&report, &out));
+            let run = bench::run_benchmark(&seeds, workers, config, runner, Some(&out))?;
+            let report = &run.report;
+            println!("{}", bench::summary_text(report, &out));
             if let Some(baseline) = &baseline {
-                println!("{}", bench::format_comparison(&report, baseline));
+                println!("{}", bench::format_comparison(report, baseline));
             }
-            Ok(ExitCode::from(bench::exit_code(&report) as u8))
+            let options = ArchiveOptions { no_archive, force_archive, note };
+            if let Some((path, reason)) = history::archive(&headless::repo_root(), &seeds, &run, &options)? {
+                println!("Archived snapshot -> {}/ ({reason})", path.display());
+            }
+            Ok(ExitCode::from(bench::exit_code(report) as u8))
         }
         Command::Validate { plan, seed_map } => {
             let prototypes = Prototypes::shared()?;
@@ -450,6 +465,17 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bench_archive_flags() {
+        let command = Cli::try_parse_from(["tastorio", "bench"]).unwrap().command;
+        assert!(matches!(command, Command::Bench { no_archive: false, force_archive: false, note: None, .. }));
+        let command = Cli::try_parse_from(["tastorio", "bench", "--no-archive", "--force-archive", "--note", "a faster opening"])
+            .unwrap()
+            .command;
+        assert!(matches!(command, Command::Bench { no_archive: true, force_archive: true, note: Some(note), .. }
+            if note == "a faster opening"));
+    }
 
     #[test]
     fn gotlap_supports_solve_bench_and_trace() {
