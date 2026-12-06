@@ -9,6 +9,7 @@ pub mod goals;
 pub mod headless;
 pub mod history;
 pub mod layout;
+pub mod micro;
 pub mod prototypes;
 pub mod resources;
 pub mod search;

@@ -163,13 +163,38 @@ impl FuelBounds2 {
     }
 }
 
-/// A burner drill feeding a stone furnace, optionally topped up with hand-mined ore.
+/// Which burner of a smelter slot a fuel operation targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Burner {
+    Drill,
+    Furnace,
+}
+
+/// What has gone into a burner's single fuel slot. Unburnt wood and coal cannot share the slot (a later `put` would
+/// short-insert), so wood goes in 1 item at a time and coal waits until that wood has moved into the burner.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BurnerSlot {
+    pub last_item: Option<&'static str>,
+    /// Before this tick unburnt wood may still sit in the slot.
+    pub wood_slot_until: i64,
+    /// Upper bound on when the wood put in last stops burning.
+    pub wood_burn_hi: i64,
+}
+
+/// A stone furnace, optionally fed by a burner drill, optionally topped up with hand-mined ore.
+///
+/// Smelters placed by [`Smelter::new`] (the paired drill + furnace opening) keep one fuel clock: the furnace gets at
+/// least as much fuel as the drill and burns slower, so `furnace_fuel_until` mirrors `drill_fuel_until`. Smelters
+/// placed by [`Smelter::furnace_only`] track the furnace's own clock and may gain a drill later
+/// ([`Smelter::attach_drill`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Smelter {
     pub slot: DrillFurnaceSlot,
     /// "iron-plate" or "copper-plate".
     pub item: &'static str,
     pub last_tick: i64,
+    /// The limiting fuel clock: the furnace's for an undrilled smelter, else the earlier of drill and furnace.
+    /// Derived from the two clocks below; do not write.
     pub fuel_until: i64,
     pub stored: i64,
     /// Ticks of progress toward the next plate.
@@ -177,28 +202,136 @@ pub struct Smelter {
     /// Hand-fed ore not yet smelted.
     pub extra_ore: i64,
     pub produced_total: i64,
+    pub has_drill: bool,
+    pub drill_fuel_until: i64,
+    pub furnace_fuel_until: i64,
+    /// Whether the furnace's fuel clock is tracked independently of the drill's.
+    pub furnace_tracked: bool,
+    /// Drill-fed plates count from this tick (first-ore latency after attaching a drill).
+    pub drill_start: i64,
+    /// Conservative upper bound on the ore in the furnace's input slot (<= [`INPUT_CAP`]).
+    pub buffered_ore: i64,
+    pub drill_burner: BurnerSlot,
+    pub furnace_burner: BurnerSlot,
     /// Plates made without hand-fed ore establish a lower bound on drill work.
     drill_produced: i64,
     /// Enables backfilling the fuel bounds even when no plan steps were recorded.
     drill_fuel_put: i64,
+    furnace_fuel_put: i64,
+    hand_ore_put: i64,
+    drill_attach: i64,
+    /// Energy put into the drill, bounding the ore it can have mined.
+    drill_energy_kj: i64,
+}
+
+/// Ore the furnace input holds (one stack); hand-fed `put`s must stay within it.
+pub const INPUT_CAP: i64 = 50;
+/// Fuel items a burner may be modelled to hold (stack 50, with margin).
+pub const FUEL_SLOT_LIMIT: i64 = 45;
+/// Conservative furnace-only burn ticks per fuel item (real 90 kW: coal 2667t, wood 1333t).
+pub const FUEL_TICKS_FURNACE_COAL: i64 = 2530;
+pub const FUEL_TICKS_FURNACE_WOOD: i64 = 1265;
+/// A burner whose fuel clock is within this many ticks of running out is "low" (servicing and events).
+pub const LOW_FUEL_TICKS: i64 = 2500;
+/// Ticks from attaching a fuelled drill until drill-fed plates start counting (first ore + smelt).
+pub const DRILL_FIRST_PLATE_TICKS: i64 = 192 + SAFETY;
+const DRILL_ORE_TICKS_REAL: i64 = 240;
+const DRILL_ORE_KJ: i64 = 600;
+const UNKNOWN_ENERGY_KJ: i64 = i64::MAX / 4;
+
+/// Burn ticks per item of `fuel` in a furnace working alone.
+pub fn furnace_fuel_ticks(fuel: &str) -> i64 {
+    if fuel == "wood" { FUEL_TICKS_FURNACE_WOOD } else { FUEL_TICKS_FURNACE_COAL }
+}
+
+fn fuel_kj(fuel: &str) -> i64 {
+    if fuel == "wood" { 2000 } else { 4000 }
+}
+
+fn fuel_name(item: &str) -> Option<&'static str> {
+    match item {
+        "coal" => Some("coal"),
+        "wood" => Some("wood"),
+        _ => None,
+    }
 }
 
 impl Smelter {
+    /// A drill + furnace pair sharing one fuel clock.
     pub fn new(slot: DrillFurnaceSlot, item: &'static str, last_tick: i64, fuel_until: i64) -> Self {
-        Self { slot, item, last_tick, fuel_until, stored: 0, acc: 0, extra_ore: 0, produced_total: 0, drill_produced: 0, drill_fuel_put: 0 }
+        let mut sm = Self {
+            slot,
+            item,
+            last_tick,
+            fuel_until,
+            stored: 0,
+            acc: 0,
+            extra_ore: 0,
+            produced_total: 0,
+            has_drill: true,
+            drill_fuel_until: fuel_until,
+            furnace_fuel_until: fuel_until,
+            furnace_tracked: false,
+            drill_start: i64::MIN,
+            buffered_ore: 0,
+            drill_burner: BurnerSlot::default(),
+            furnace_burner: BurnerSlot::default(),
+            drill_produced: 0,
+            drill_fuel_put: 0,
+            furnace_fuel_put: 0,
+            hand_ore_put: 0,
+            drill_attach: last_tick,
+            drill_energy_kj: UNKNOWN_ENERGY_KJ,
+        };
+        sm.refresh_buffer();
+        sm
+    }
+
+    /// An undrilled furnace placed at `now` with `fuel_amount` `fuel_item`.
+    pub fn furnace_only(slot: DrillFurnaceSlot, item: &'static str, now: i64, fuel_amount: i64, fuel_item: &str) -> Self {
+        let mut sm = Self::new(slot, item, now, now);
+        sm.has_drill = false;
+        sm.furnace_tracked = true;
+        sm.drill_start = i64::MAX;
+        sm.drill_energy_kj = 0;
+        sm.drill_fuel_until = now;
+        sm.furnace_fuel_until = now;
+        if fuel_amount > 0 {
+            sm.refuel_furnace(now, fuel_amount, fuel_item);
+        }
+        sm.sync_clock();
+        sm.refresh_buffer();
+        sm
+    }
+
+    fn sync_clock(&mut self) {
+        self.fuel_until =
+            if self.has_drill { self.drill_fuel_until.min(self.furnace_fuel_until) } else { self.furnace_fuel_until };
+    }
+
+    fn refresh_buffer(&mut self) {
+        let mined_hi = if self.has_drill {
+            let elapsed = (self.last_tick - self.drill_attach).max(0);
+            (elapsed / DRILL_ORE_TICKS_REAL + 1).min(self.drill_energy_kj / DRILL_ORE_KJ)
+        } else {
+            0
+        };
+        self.buffered_ore = (self.hand_ore_put + mined_hi - self.produced_total).clamp(0, INPUT_CAP).max(self.extra_ore);
     }
 
     pub fn advance(&mut self, now: i64) {
         if now <= self.last_tick {
             return;
         }
-        let (mut t, end) = (self.last_tick, now.min(self.fuel_until));
-        while t < end && self.stored < OUTPUT_CAP {
+        let furnace_end = now.min(self.furnace_fuel_until);
+        let drill_end = if self.has_drill { furnace_end.min(self.drill_fuel_until) } else { i64::MIN };
+        let mut t = self.last_tick;
+        while t < furnace_end && self.stored < OUTPUT_CAP {
             let made;
             if self.extra_ore > 0 {
                 let need = (SMELT_TICKS_ORE - self.acc).max(0);
-                if end - t < need {
-                    self.acc += end - t;
+                if furnace_end - t < need {
+                    self.acc += furnace_end - t;
                     break;
                 }
                 t += need;
@@ -206,9 +339,13 @@ impl Smelter {
                 self.extra_ore -= 1;
                 made = 1;
             } else {
-                let total = self.acc + end - t;
+                let start = t.max(self.drill_start);
+                if start >= drill_end {
+                    break;
+                }
+                let total = self.acc + drill_end - start;
                 self.acc = total.rem_euclid(SMELT_TICKS_DRILL);
-                t = end;
+                t = drill_end;
                 made = total.div_euclid(SMELT_TICKS_DRILL).min(OUTPUT_CAP - self.stored);
                 self.drill_produced += made;
             }
@@ -220,6 +357,7 @@ impl Smelter {
             self.acc = 0;
         }
         self.last_tick = now;
+        self.refresh_buffer();
     }
 
     pub fn available(&mut self, now: i64) -> i64 {
@@ -237,15 +375,183 @@ impl Smelter {
         self.last_tick + (rate - self.acc).max(1) + SAFETY
     }
 
+    /// Add drill fuel (the legacy single-clock refuel).
     pub fn refuel(&mut self, now: i64, amount: i64, fuel_item: &str) {
+        self.refuel_drill(now, amount, fuel_item);
+    }
+
+    pub fn refuel_drill(&mut self, now: i64, amount: i64, fuel_item: &str) {
         self.advance(now);
-        self.fuel_until = self.fuel_until.max(now) + amount * fuel_ticks(fuel_item);
+        self.drill_fuel_until = self.drill_fuel_until.max(now) + amount * fuel_ticks(fuel_item);
+        if !self.furnace_tracked {
+            self.furnace_fuel_until = self.drill_fuel_until;
+        }
         self.drill_fuel_put += amount;
+        self.drill_energy_kj = self.drill_energy_kj.saturating_add(amount * fuel_kj(fuel_item));
+        self.record_fuel(Burner::Drill, now, fuel_item, amount);
+        self.sync_clock();
+        self.refresh_buffer();
+    }
+
+    /// Add furnace fuel, tracking the furnace clock independently from here on.
+    pub fn refuel_furnace(&mut self, now: i64, amount: i64, fuel_item: &str) {
+        self.advance(now);
+        self.furnace_tracked = true;
+        self.furnace_fuel_until = self.furnace_fuel_until.max(now) + amount * furnace_fuel_ticks(fuel_item);
+        self.furnace_fuel_put += amount;
+        self.record_fuel(Burner::Furnace, now, fuel_item, amount);
+        self.sync_clock();
+    }
+
+    /// Attach a burner drill at `now` with `amount` `fuel_item`.
+    pub fn attach_drill(&mut self, now: i64, amount: i64, fuel_item: &str) {
+        self.advance(now);
+        self.has_drill = true;
+        self.drill_attach = now;
+        self.drill_start = now + DRILL_FIRST_PLATE_TICKS;
+        self.drill_fuel_until = now;
+        self.drill_energy_kj = 0;
+        if amount > 0 {
+            self.refuel_drill(now, amount, fuel_item);
+        }
+        self.sync_clock();
+        self.refresh_buffer();
     }
 
     pub fn put_ore(&mut self, now: i64, count: i64) {
         self.advance(now);
         self.extra_ore += count;
+        self.hand_ore_put += count;
+        self.refresh_buffer();
+    }
+
+    pub fn burner(&self, burner: Burner) -> &BurnerSlot {
+        match burner {
+            Burner::Drill => &self.drill_burner,
+            Burner::Furnace => &self.furnace_burner,
+        }
+    }
+
+    /// Upper bound on the fuel items `burner` still holds, from the minimum burn its production implies.
+    pub fn fuel_content_hi(&self, burner: Burner) -> i64 {
+        match burner {
+            Burner::Drill => FuelBounds { put: self.drill_fuel_put, per_unit_milli: 150 }.content_hi(self.drill_produced),
+            Burner::Furnace => FuelBounds { put: self.furnace_fuel_put, per_unit_milli: 72 }.content_hi(self.produced_total),
+        }
+    }
+
+    /// Fuel items that can surely be put into `burner` without overflowing its slot.
+    pub fn fuel_room(&self, burner: Burner) -> i64 {
+        (FUEL_SLOT_LIMIT - self.fuel_content_hi(burner)).max(0)
+    }
+
+    /// First tick at or after `now` the burner surely pulls fuel from its slot, or `i64::MAX` if it has no work.
+    fn work_start(&self, burner: Burner, now: i64) -> i64 {
+        match burner {
+            Burner::Drill if self.has_drill => now,
+            Burner::Drill => i64::MAX,
+            Burner::Furnace if self.extra_ore > 0 => now,
+            Burner::Furnace if self.has_drill && self.drill_fuel_until > now => {
+                now.max(self.drill_attach + DRILL_ORE_TICKS_REAL + 30)
+            }
+            Burner::Furnace => i64::MAX,
+        }
+    }
+
+    fn record_fuel(&mut self, burner: Burner, now: i64, fuel_item: &str, amount: i64) {
+        let Some(item) = fuel_name(fuel_item) else { return };
+        if amount <= 0 {
+            return;
+        }
+        let start = self.work_start(burner, now);
+        let real = match burner {
+            Burner::Drill => 800,
+            Burner::Furnace => 1334,
+        };
+        let slot = match burner {
+            Burner::Drill => &mut self.drill_burner,
+            Burner::Furnace => &mut self.furnace_burner,
+        };
+        if item == "wood" {
+            let mut entry = start.max(now + 1);
+            if slot.last_item == Some("wood") {
+                entry = entry.max(slot.wood_burn_hi);
+            }
+            slot.wood_slot_until = entry;
+            slot.wood_burn_hi = entry.saturating_add(real * amount + 30);
+        }
+        slot.last_item = Some(item);
+    }
+
+    /// Whether `amount` `item` can go into `burner` at `now` without overflowing the slot or mixing wood and coal.
+    pub fn check_fuel_put(&self, burner: Burner, now: i64, item: &str, amount: i64) -> SimResult<()> {
+        let Some(item) = fuel_name(item) else { sim_bail!("{item} is not smelter fuel") };
+        if burner == Burner::Drill && !self.has_drill {
+            sim_bail!("no drill to fuel at {:?}", self.slot.drill);
+        }
+        let room = self.fuel_room(burner);
+        if amount > room {
+            sim_bail!("{amount} {item} would overflow the {burner:?} fuel slot (room {room})");
+        }
+        let slot = self.burner(burner);
+        if now < slot.wood_slot_until {
+            sim_bail!("unburnt wood may still sit in the {burner:?} fuel slot until tick {}", slot.wood_slot_until);
+        }
+        if item == "wood" {
+            if amount != 1 {
+                sim_bail!("wood goes into a burner 1 item at a time (asked for {amount})");
+            }
+            if slot.last_item == Some("coal") {
+                sim_bail!("wood after coal would share the {burner:?} fuel slot");
+            }
+            if self.work_start(burner, now) == i64::MAX {
+                sim_bail!("the {burner:?} has no work to burn wood immediately");
+            }
+        }
+        Ok(())
+    }
+
+    /// First tick in (`from`, `until`] at which `pred` holds for a forecast copy (`pred` monotone in time).
+    fn first_tick(&self, from: i64, until: i64, pred: impl Fn(&Smelter) -> bool) -> Option<i64> {
+        let holds = |t: i64| {
+            let mut c = self.clone();
+            c.advance(t);
+            pred(&c)
+        };
+        if until <= from || !holds(until) {
+            return None;
+        }
+        let (mut lo, mut hi) = (from, until);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if holds(mid) { hi = mid } else { lo = mid }
+        }
+        Some(hi)
+    }
+
+    fn production_horizon(&self, now: i64) -> i64 {
+        self.furnace_fuel_until.min(now + 200_000)
+    }
+
+    /// Tick the next plate is counted after `now`, if fuel and ore allow one.
+    pub fn next_plate_event(&self, now: i64) -> Option<i64> {
+        let mut base = self.clone();
+        base.advance(now);
+        if base.stored >= OUTPUT_CAP {
+            return None;
+        }
+        let made = base.produced_total;
+        base.first_tick(now, base.production_horizon(now), |c| c.produced_total > made)
+    }
+
+    /// Tick the output reaches [`OUTPUT_CAP`] after `now` if nothing is taken.
+    pub fn output_cap_event(&self, now: i64) -> Option<i64> {
+        let mut base = self.clone();
+        base.advance(now);
+        if base.stored >= OUTPUT_CAP {
+            return None;
+        }
+        base.first_tick(now, base.production_horizon(now), |c| c.stored >= OUTPUT_CAP)
     }
 }
 
@@ -452,6 +758,48 @@ impl Metal {
             Metal::Copper => "copper-ore",
         }
     }
+}
+
+/// Something [`SimState`] can wait for: production thresholds and the loss/deadline events a wait must not skip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimEventKind {
+    PlateReady { metal: Metal, idx: usize },
+    /// Output reaches [`OUTPUT_CAP`]: production stops until plates are taken.
+    OutputCap { metal: Metal, idx: usize },
+    /// Last tick to refuel before the burner is within [`LOW_FUEL_TICKS`] of running out.
+    FuelLow { metal: Metal, idx: usize, burner: Burner },
+    FuelOut { metal: Metal, idx: usize, burner: Burner },
+    /// The coal loop holds a harvestable batch.
+    CoalReady { loop_idx: usize },
+    /// A coal loop drill reaches the 46-coal cap (production is lost after this under saturation).
+    CoalSaturated { loop_idx: usize, drill: usize },
+    CraftDone,
+    BoilerLow,
+    BoilerEmpty,
+}
+
+impl SimEventKind {
+    /// Whether waiting past this event can lose production.
+    pub fn is_loss(self) -> bool {
+        !matches!(self, SimEventKind::PlateReady { .. } | SimEventKind::CoalReady { .. } | SimEventKind::CraftDone)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimEvent {
+    pub tick: i64,
+    pub kind: SimEventKind,
+}
+
+/// How a hand-craft checks recipe unlocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnlockCheck {
+    /// No checks (Steel Axe% macro model).
+    Off,
+    /// Strict crafting: scheduled unlocks, waiting for near-ready queued ingredients.
+    Scheduled,
+    /// Micro actions: unlocked at the current tick, no waits.
+    Now,
 }
 
 /// Item counts: missing items count 0, and counts may go negative.
@@ -850,17 +1198,34 @@ impl<'a> SimState<'a> {
     }
 
     pub fn craft(&mut self, recipe: &str, count: i64, comment: &str) -> SimResult<()> {
+        let unlock = if self.cfg.strict_crafting { UnlockCheck::Scheduled } else { UnlockCheck::Off };
+        self.craft_with(recipe, count, comment, unlock)
+    }
+
+    /// Queue a hand-craft without any hidden wait: the recipe and every intermediate it hand-crafts must be unlocked
+    /// now (trigger techs from smelted plates and crafted labs, see [`SimState::recipe_unlocked_now`]) and the raw
+    /// ingredients already in inventory. Fails, leaving the state unchanged, otherwise. Leftover intermediates land
+    /// when the queue finishes, as in strict crafting.
+    pub fn craft_now(&mut self, recipe: &str, count: i64, comment: &str) -> SimResult<()> {
+        self.craft_with(recipe, count, comment, UnlockCheck::Now)
+    }
+
+    fn craft_with(&mut self, recipe: &str, count: i64, comment: &str, unlock: UnlockCheck) -> SimResult<()> {
         if count <= 0 {
             return Ok(());
         }
         self.sync_crafts();
-        if self.cfg.strict_crafting {
-            self.check_handcraft(recipe)?;
-            self.wait_for_pending_ingredients(recipe);
+        match unlock {
+            UnlockCheck::Scheduled => {
+                self.check_handcraft(recipe)?;
+                self.wait_for_pending_ingredients(recipe);
+            }
+            UnlockCheck::Now => self.check_handcraft_now(recipe)?,
+            UnlockCheck::Off => {}
         }
         let mut leftovers = Vec::new();
-        let original_inv = (self.cfg.strict_crafting || self.cfg.slot_limit.is_some()).then(|| self.inv.clone());
-        let dur_ticks = match self.consume_for_craft(recipe, count, &mut leftovers) {
+        let original_inv = (unlock != UnlockCheck::Off || self.cfg.slot_limit.is_some()).then(|| self.inv.clone());
+        let dur_ticks = match self.consume_for_craft(recipe, count, &mut leftovers, unlock) {
             Ok(ticks) => ticks,
             Err(err) => {
                 if let Some(inv) = original_inv { self.inv = inv; }
@@ -912,6 +1277,66 @@ impl<'a> SimState<'a> {
         Ok(())
     }
 
+    fn check_handcraft_now(&mut self, recipe: &str) -> SimResult<()> {
+        if !self.p.handcraftable(recipe) {
+            sim_bail!("{recipe} is not hand-craftable");
+        }
+        if !self.recipe_unlocked_now(recipe) {
+            sim_bail!("{recipe} is locked at tick {}", self.tick);
+        }
+        Ok(())
+    }
+
+    /// Whether `recipe` is unlocked at the current tick: enabled from the start, scheduled research
+    /// ([`SimState::unlock_tick`]), or a trigger technology whose trigger the sim has met (`craft-item` of smelted
+    /// iron or copper plates, which wreck plates do not count toward, or of a crafted lab).
+    pub fn recipe_unlocked_now(&mut self, recipe: &str) -> bool {
+        let p = self.p;
+        let Some(r) = p.recipes.get(recipe) else { return false };
+        if r.enabled || self.unlock_tick(recipe).is_some_and(|t| t <= self.tick) {
+            return true;
+        }
+        p.technologies
+            .values()
+            .filter(|t| t.unlocks_recipes.iter().any(|u| u == recipe))
+            .any(|t| self.tech_unlocked_now(&t.name, 0))
+    }
+
+    /// Whether `tech` is researched at the current tick (see [`SimState::recipe_unlocked_now`]).
+    pub fn tech_unlocked_now(&mut self, tech: &str, depth: usize) -> bool {
+        let p = self.p;
+        let Some(t) = p.technologies.get(tech) else { return false };
+        if self.tech_done_tick(tech).is_some_and(|done| done <= self.tick) {
+            return true;
+        }
+        if depth > 8 || !t.prerequisites.iter().all(|pre| self.tech_unlocked_now(pre, depth + 1)) {
+            return false;
+        }
+        let Some(trigger) = &t.research_trigger else {
+            let model = self.factory.as_ref().and_then(|f| f.research.as_ref());
+            return model
+                .and_then(|m| m.predict_done(tech))
+                .is_some_and(|done| done + RESEARCH_GATE_MARGIN <= self.tick);
+        };
+        if trigger.get("type").and_then(serde_json::Value::as_str) != Some("craft-item") {
+            return false;
+        }
+        let count = trigger.get("count").and_then(serde_json::Value::as_i64).unwrap_or(1);
+        match trigger.get("item").and_then(serde_json::Value::as_str) {
+            Some("iron-plate") => self.iron_smelted_total() >= count,
+            Some("copper-plate") => self.copper_smelted_total() >= count,
+            Some("lab") => count <= 1 && self.lab_crafted(),
+            _ => false,
+        }
+    }
+
+    /// Whether a lab has finished hand-crafting (held, placed, or in a research model).
+    fn lab_crafted(&self) -> bool {
+        self.inv.get("lab") > 0
+            || self.labs_built > 0
+            || self.factory.as_ref().and_then(|f| f.research.as_ref()).is_some_and(|m| !m.labs.is_empty())
+    }
+
     fn wait_for_pending_ingredients(&mut self, recipe: &str) {
         if self.pending.is_empty() {
             return;
@@ -942,7 +1367,9 @@ impl<'a> SimState<'a> {
     }
 
     /// Deduct ingredients (hand-crafting intermediates as Factorio does) and return total crafting ticks.
-    fn consume_for_craft(&mut self, recipe: &str, count: i64, leftovers: &mut Vec<(&'a str, i64)>) -> SimResult<i64> {
+    fn consume_for_craft(
+        &mut self, recipe: &str, count: i64, leftovers: &mut Vec<(&'a str, i64)>, unlock: UnlockCheck,
+    ) -> SimResult<i64> {
         let p = self.p;
         let Some(r) = p.recipes.get(recipe) else { sim_bail!("unknown recipe {recipe}") };
         let mut total_ticks = ((r.energy * 60.0).ceil() as i64 + 1) * count; // +1 tick per craft in 2.1's queue
@@ -960,13 +1387,15 @@ impl<'a> SimState<'a> {
             };
             let sub_prod = sub.products[0].1 as i64;
             let sub_times = (short + sub_prod - 1) / sub_prod;
-            if self.cfg.strict_crafting {
-                self.check_handcraft(ing)?;
+            match unlock {
+                UnlockCheck::Scheduled => self.check_handcraft(ing)?,
+                UnlockCheck::Now => self.check_handcraft_now(ing)?,
+                UnlockCheck::Off => {}
             }
-            total_ticks += self.consume_for_craft(ing, sub_times, leftovers)?;
+            total_ticks += self.consume_for_craft(ing, sub_times, leftovers, unlock)?;
             let leftover = sub_times * sub_prod - short;
             if leftover > 0 {
-                if self.cfg.strict_crafting {
+                if unlock != UnlockCheck::Off {
                     leftovers.push((ing, leftover));
                 } else {
                     self.inv.add(ing, leftover);
@@ -1279,6 +1708,12 @@ impl<'a> SimState<'a> {
         // First ore takes 240 ticks + 192 ticks to smelt: count plates from tick + 192 + SAFETY.
         let mut sm = Smelter::new(slot.clone(), metal.plate(), self.tick + 192 + SAFETY, self.tick + fuel_amount * fuel_ticks(fuel_item));
         sm.drill_fuel_put = fuel_amount;
+        sm.furnace_fuel_put = furnace_fuel;
+        sm.drill_attach = self.tick;
+        sm.drill_energy_kj = fuel_amount * fuel_kj(fuel_item);
+        sm.drill_burner.last_item = fuel_name(fuel_item);
+        sm.furnace_burner.last_item = fuel_name(fuel_item);
+        sm.refresh_buffer();
         if self.cfg.split_smelter_fuel {
             self.enable_fuel_bounds();
             let mut bounds = FuelBounds2::new(fuel_amount);
@@ -1336,6 +1771,7 @@ impl<'a> SimState<'a> {
         let tick = self.tick;
         let avail = self.smelters_mut(metal)[i].available(tick);
         let fuel_until = self.smelters(metal)[i].fuel_until;
+        let (has_drill, furnace_tracked) = (self.smelters(metal)[i].has_drill, self.smelters(metal)[i].furnace_tracked);
         let (drill_coal, furnace_coal, threshold) = if self.cfg.split_smelter_fuel {
             let bounds = self.factory.as_ref().unwrap().smelter_fuel[metal as usize][i];
             let (d, f) = bounds.top_up(&self.smelters(metal)[i], refuel_coal.max(0));
@@ -1343,6 +1779,7 @@ impl<'a> SimState<'a> {
         } else {
             (refuel_coal, refuel_coal, 2500)
         };
+        let drill_coal = if has_drill { drill_coal } else { 0 };
         let need_fuel = drill_coal + furnace_coal > 0
             && fuel_until - self.tick < threshold
             && self.inv.get("coal") - reserve_coal >= drill_coal + furnace_coal;
@@ -1379,8 +1816,15 @@ impl<'a> SimState<'a> {
             self.put(slot.drill, "coal", drill_coal, "fuel", "Refuel drill")?;
             self.put(slot.furnace, "coal", furnace_coal, "fuel", "Refuel furnace")?;
             let tick = self.tick;
+            let sm = &mut self.smelters_mut(metal)[i];
             if drill_coal > 0 {
-                self.smelters_mut(metal)[i].refuel(tick, drill_coal, "coal");
+                sm.refuel(tick, drill_coal, "coal");
+            }
+            if furnace_tracked && furnace_coal > 0 {
+                sm.refuel_furnace(tick, furnace_coal, "coal");
+            } else {
+                sm.furnace_fuel_put += furnace_coal;
+                sm.furnace_burner.last_item = Some("coal");
             }
             if self.cfg.split_smelter_fuel {
                 let bounds = &mut self.factory.as_mut().unwrap().smelter_fuel[metal as usize][i];
@@ -1614,6 +2058,345 @@ impl<'a> SimState<'a> {
 
     pub fn to_plan(&self, goal: &str, map_gen_settings: Option<serde_json::Value>) -> Plan {
         Plan { goal: goal.to_string(), seed: self.sites.seed, map_gen_settings, steps: self.steps.clone() }
+    }
+
+    // --- Non-blocking micro actions --------------------------------------------------------------------------
+    //
+    // These may walk, wait for reach entry, mine, or take a 1-tick dispatch, but never wait for materials, crafts,
+    // or fuel: an action whose inputs are not ready fails instead.
+
+    /// Fail unless `need` `item` are held, or queued to be ready by the time a step aimed at `target` fires.
+    fn require_ready(&self, item: &str, need: i64, target: Point) -> SimResult<()> {
+        let have = self.inv.get(item);
+        if have >= need {
+            return Ok(());
+        }
+        let deadline = if self.walk_end > self.tick {
+            self.reach_tick(target).min(self.walk_end - ARRIVAL_MARGIN)
+        } else {
+            self.tick
+        };
+        let incoming: i64 =
+            self.pending.iter().filter(|&&(ready, it, _)| it == item && ready <= deadline).map(|e| e.2).sum();
+        if have + incoming < need {
+            sim_bail!("{need} {item} not ready by reach (have {have}, {incoming} queued in time)");
+        }
+        Ok(())
+    }
+
+    fn slot_in_use(&self, slot: &DrillFurnaceSlot) -> bool {
+        self.iron_smelters.iter().chain(&self.copper_smelters).any(|sm| sm.slot.furnace == slot.furnace)
+    }
+
+    /// Place an undrilled stone furnace on `slot`, fuelled with `fuel_coal` held coal. Returns its smelter index.
+    pub fn place_furnace_only(&mut self, slot: &DrillFurnaceSlot, metal: Metal, fuel_coal: i64, comment: &str) -> SimResult<usize> {
+        if !(0..=FUEL_SLOT_LIMIT).contains(&fuel_coal) {
+            sim_bail!("furnace fuel {fuel_coal} outside 0..={FUEL_SLOT_LIMIT}");
+        }
+        if self.slot_in_use(slot) {
+            sim_bail!("a smelter already occupies {:?}", slot.furnace);
+        }
+        if self.inv.get("coal") < fuel_coal {
+            sim_bail!("need {fuel_coal} coal to fuel the furnace (have {})", self.inv.get("coal"));
+        }
+        self.ensure_stand(slot.stand, slot.furnace, &note!(self, "Walk to {} furnace", metal.plate()))?;
+        self.require_ready("stone-furnace", 1, slot.furnace)?;
+        let furnace = EntityPlacement { item: "stone-furnace".into(), position: slot.furnace, direction: None };
+        self.build(&furnace, comment)?;
+        self.put(slot.furnace, "coal", fuel_coal, "fuel", &note!(self, "Fuel {} furnace", metal.plate()))?;
+        let sm = Smelter::furnace_only(slot.clone(), metal.plate(), self.tick, fuel_coal, "coal");
+        self.smelters_mut(metal).push(sm);
+        if self.cfg.split_smelter_fuel {
+            self.enable_fuel_bounds();
+            let bounds = self.factory.as_mut().unwrap().smelter_fuel[metal as usize].last_mut().unwrap();
+            bounds.furnace.put = fuel_coal;
+        }
+        Ok(self.smelters(metal).len() - 1)
+    }
+
+    /// Attach a burner drill to the undrilled furnace `idx`, fuelled with `fuel_amount` held `fuel_item` (wood only
+    /// 1 at a time).
+    pub fn attach_drill(&mut self, metal: Metal, idx: usize, fuel_amount: i64, fuel_item: &str, comment: &str) -> SimResult<()> {
+        let Some(sm) = self.smelters(metal).get(idx) else { sim_bail!("no {} smelter {idx}", metal.plate()) };
+        if sm.has_drill {
+            sim_bail!("{} smelter {idx} already has a drill", metal.plate());
+        }
+        if fuel_amount < 0 || fuel_amount > FUEL_SLOT_LIMIT {
+            sim_bail!("drill fuel {fuel_amount} outside 0..={FUEL_SLOT_LIMIT}");
+        }
+        if fuel_amount > 0 {
+            if fuel_name(fuel_item).is_none() {
+                sim_bail!("{fuel_item} is not drill fuel");
+            }
+            if fuel_item == "wood" && fuel_amount != 1 {
+                sim_bail!("wood goes into a burner 1 item at a time (asked for {fuel_amount})");
+            }
+            if self.inv.get(fuel_item) < fuel_amount {
+                sim_bail!("need {fuel_amount} {fuel_item} to fuel the drill (have {})", self.inv.get(fuel_item));
+            }
+        }
+        let slot = sm.slot.clone();
+        self.ensure_stand(slot.stand, slot.drill, &note!(self, "Walk to {} drill", metal.plate()))?;
+        self.require_ready("burner-mining-drill", 1, slot.drill)?;
+        let drill = EntityPlacement { item: "burner-mining-drill".into(), position: slot.drill, direction: Some(slot.direction) };
+        self.build(&drill, comment)?;
+        self.put(slot.drill, fuel_item, fuel_amount, "fuel", &note!(self, "Fuel {} drill", metal.plate()))?;
+        let tick = self.tick;
+        self.smelters_mut(metal)[idx].attach_drill(tick, fuel_amount, fuel_item);
+        if let Some(bounds) = self.factory.as_mut().and_then(|f| f.smelter_fuel[metal as usize].get_mut(idx)) {
+            bounds.drill.put += fuel_amount;
+        }
+        Ok(())
+    }
+
+    /// Put `count` held ore into furnace `idx`, failing if the input could then exceed [`INPUT_CAP`].
+    pub fn feed_furnace_ore_checked(&mut self, metal: Metal, idx: usize, count: i64, comment: &str) -> SimResult<()> {
+        if count <= 0 {
+            return Ok(());
+        }
+        let Some(sm) = self.smelters(metal).get(idx) else { sim_bail!("no {} smelter {idx}", metal.plate()) };
+        let slot = sm.slot.clone();
+        if self.inv.get(metal.ore()) < count {
+            sim_bail!("need {count} {} (have {})", metal.ore(), self.inv.get(metal.ore()));
+        }
+        self.ensure_stand(slot.stand, slot.furnace, &note!(self, "Walk to {} furnace", metal.plate()))?;
+        let mut forecast = self.smelters(metal)[idx].clone();
+        forecast.advance(self.reach_tick(slot.furnace));
+        if forecast.buffered_ore + count > INPUT_CAP {
+            sim_bail!("{count} ore could overflow the furnace input (up to {} already)", forecast.buffered_ore);
+        }
+        self.put(slot.furnace, metal.ore(), count, "input", comment)?;
+        let tick = self.tick;
+        self.smelters_mut(metal)[idx].put_ore(tick, count);
+        Ok(())
+    }
+
+    /// Visit `metal` smelters with plates ready now, or low on fuel when held coal beyond `reserve_coal` can top
+    /// them up (`refuel_coal` per drill, 3/5 of it per furnace). Takes plates at reach entry. Never fetches coal or
+    /// waits. Returns (plates taken, smelters refuelled).
+    pub fn service_smelters_now(&mut self, metal: Metal, refuel_coal: i64, reserve_coal: i64) -> SimResult<(i64, usize)> {
+        let (mut plates, mut refuelled) = (0, 0);
+        for i in 0..self.smelters(metal).len() {
+            let (taken, fuelled) = self.service_smelter_now(metal, i, refuel_coal, reserve_coal)?;
+            plates += taken;
+            refuelled += fuelled as usize;
+        }
+        Ok((plates, refuelled))
+    }
+
+    /// Coal (drill, furnace) a service visit would put into smelter `i` now.
+    fn service_refuel_plan(&self, metal: Metal, i: usize, refuel_coal: i64, reserve_coal: i64) -> (i64, i64) {
+        if refuel_coal <= 0 {
+            return (0, 0);
+        }
+        let (sm, tick) = (&self.smelters(metal)[i], self.tick);
+        let mut drill = 0;
+        if sm.has_drill && sm.drill_fuel_until - tick < LOW_FUEL_TICKS {
+            drill = refuel_coal.min(sm.fuel_room(Burner::Drill));
+            if sm.check_fuel_put(Burner::Drill, tick, "coal", drill).is_err() {
+                drill = 0;
+            }
+        }
+        let mut furnace = 0;
+        if sm.furnace_fuel_until - tick < LOW_FUEL_TICKS {
+            furnace = ((3 * refuel_coal + 4) / 5).min(sm.fuel_room(Burner::Furnace));
+            if sm.check_fuel_put(Burner::Furnace, tick, "coal", furnace).is_err() {
+                furnace = 0;
+            }
+        }
+        if self.inv.get("coal") - reserve_coal < drill + furnace { (0, 0) } else { (drill, furnace) }
+    }
+
+    fn service_smelter_now(&mut self, metal: Metal, i: usize, refuel_coal: i64, reserve_coal: i64) -> SimResult<(i64, bool)> {
+        let item = metal.plate();
+        let tick = self.tick;
+        let ready = self.smelters_mut(metal)[i].available(tick);
+        let (drill_coal, furnace_coal) = self.service_refuel_plan(metal, i, refuel_coal, reserve_coal);
+        if ready < 1 && drill_coal + furnace_coal == 0 {
+            return Ok((0, false));
+        }
+        let slot = self.smelters(metal)[i].slot.clone();
+        self.ensure_stand(slot.stand, slot.furnace, &note!(self, "Walk to {item} cluster"))?;
+        if drill_coal > 0 {
+            let drill = &self.p.entities["burner-mining-drill"];
+            let drill_box = at(drill.collision_box, slot.drill);
+            if crate::validator::distance(self.pos, drill_box) > self.p.character.reach_distance - 0.15 {
+                self.walk_to(slot.stand, "Walk to refuel drill")?;
+            }
+        }
+        self.reach_at(slot.furnace, 0);
+        let tick = self.tick;
+        let avail = self.smelters_mut(metal)[i].available(tick);
+        let mut taken = 0;
+        if avail >= 1 {
+            self.take_all(slot.furnace, item, avail, "output", &note!(self, "Take {item} (~{avail}+)"))?;
+            let tick = self.tick;
+            self.smelters_mut(metal)[i].take_plates(tick, avail);
+            taken = avail;
+        }
+        self.put(slot.drill, "coal", drill_coal, "fuel", "Refuel drill")?;
+        self.put(slot.furnace, "coal", furnace_coal, "fuel", "Refuel furnace")?;
+        let tick = self.tick;
+        let sm = &mut self.smelters_mut(metal)[i];
+        if drill_coal > 0 {
+            sm.refuel_drill(tick, drill_coal, "coal");
+        }
+        if furnace_coal > 0 {
+            sm.refuel_furnace(tick, furnace_coal, "coal");
+        }
+        if let Some(bounds) = self.factory.as_mut().and_then(|f| f.smelter_fuel[metal as usize].get_mut(i)) {
+            bounds.drill.put += drill_coal;
+            bounds.furnace.put += furnace_coal;
+        }
+        Ok((taken, drill_coal + furnace_coal > 0))
+    }
+
+    /// Model coal loops as saturating (time a drill spends at the 46-coal cap is lost), carrying each drill's
+    /// current stock over. Micro search enables this so repeated visits never bank idle saturation time.
+    pub fn enable_coal_saturation(&mut self) {
+        if self.cfg.coal_saturation {
+            return;
+        }
+        self.cfg.coal_saturation = true;
+        let tick = self.tick;
+        for l in 0..=self.extra_loop_count() {
+            let Some(cs) = self.coal_loop_state(l) else { continue };
+            let stock: Vec<(i64, i64)> = (0..cs.coal_loop.drills.len())
+                .map(|i| (cs.available(i, tick), tick.max(cs.start_tick + 300)))
+                .collect();
+            let sat = &mut self.factory.get_or_insert_with(Box::default).loop_sat;
+            if sat.len() <= l {
+                sat.resize_with(l + 1, Vec::new);
+            }
+            sat[l] = stock;
+        }
+    }
+
+    /// Take ready coal from coal loop `loop_idx` (0 = the primary loop) if it holds a batch; never waits.
+    pub fn harvest_coal_loop_now(&mut self, loop_idx: usize) -> SimResult<i64> {
+        if loop_idx > self.extra_loop_count() || self.coal_loop_state(loop_idx).is_none() {
+            sim_bail!("no coal loop {loop_idx}");
+        }
+        self.harvest_loop_at(loop_idx)
+    }
+
+    /// Take ready stone from every stone drill and top up those low on fuel from held coal; never waits.
+    pub fn harvest_stone_drills_now(&mut self, refuel_coal: i64) -> SimResult<i64> {
+        self.harvest_stone_drills(refuel_coal)
+    }
+
+    // --- Event clock -----------------------------------------------------------------------------------------
+
+    /// Future smelter events: next plate, output cap, and low-fuel / out-of-fuel deadlines per burner.
+    pub fn next_smelter_events(&self) -> Vec<SimEvent> {
+        let tick = self.tick;
+        let mut events = Vec::new();
+        for metal in [Metal::Iron, Metal::Copper] {
+            for (idx, sm) in self.smelters(metal).iter().enumerate() {
+                let mut push = |at: Option<i64>, kind| {
+                    if let Some(at) = at.filter(|&t| t > tick) {
+                        events.push(SimEvent { tick: at, kind });
+                    }
+                };
+                push(sm.next_plate_event(tick), SimEventKind::PlateReady { metal, idx });
+                push(sm.output_cap_event(tick), SimEventKind::OutputCap { metal, idx });
+                let mut clocks = Vec::new();
+                if sm.has_drill {
+                    clocks.push((Burner::Drill, sm.drill_fuel_until));
+                }
+                if sm.furnace_tracked {
+                    clocks.push((Burner::Furnace, sm.furnace_fuel_until));
+                }
+                for (burner, until) in clocks {
+                    push(Some(until - LOW_FUEL_TICKS), SimEventKind::FuelLow { metal, idx, burner });
+                    push(Some(until), SimEventKind::FuelOut { metal, idx, burner });
+                }
+            }
+        }
+        events
+    }
+
+    /// Saturating-model (stock, tick) of coal loop drill `i`, as `harvest_loop_at` would initialise it.
+    fn loop_sat_base(&self, l: usize, i: usize) -> (i64, i64) {
+        if let Some(stock) = self.factory.as_ref().and_then(|f| f.loop_sat.get(l)).filter(|v| !v.is_empty()) {
+            return stock[i];
+        }
+        let cs = self.coal_loop_state(l).unwrap();
+        (0, if cs.taken[i] == 0 { cs.start_tick + 300 } else { self.tick })
+    }
+
+    fn loop_stock_at(&self, l: usize, i: usize, t: i64) -> i64 {
+        if self.cfg.coal_saturation {
+            saturated_stock(self.loop_sat_base(l, i), t)
+        } else {
+            self.coal_loop_state(l).unwrap().available(i, t)
+        }
+    }
+
+    /// Future coal loop events: a harvestable batch (as `harvest_coal_loop_now` requires) and each drill reaching
+    /// the 46-coal cap.
+    pub fn next_coal_events(&self) -> Vec<SimEvent> {
+        let tick = self.tick;
+        let mut events = Vec::new();
+        for l in 0..=self.extra_loop_count() {
+            let Some(cs) = self.coal_loop_state(l) else { continue };
+            let n = cs.coal_loop.drills.len();
+            let total = |t: i64| (0..n).map(|i| self.loop_stock_at(l, i, t)).sum::<i64>();
+            let threshold = if l == 0 { 1 } else { 8 };
+            if n > 0 && total(tick) < threshold {
+                let (mut lo, mut hi) = (tick, tick.max(cs.start_tick + 300) + 300 * (threshold + 1));
+                if total(hi) >= threshold {
+                    while hi - lo > 1 {
+                        let mid = lo + (hi - lo) / 2;
+                        if total(mid) >= threshold { hi = mid } else { lo = mid }
+                    }
+                    events.push(SimEvent { tick: hi, kind: SimEventKind::CoalReady { loop_idx: l } });
+                }
+            }
+            for i in 0..n {
+                let full = if self.cfg.coal_saturation {
+                    let (stock, since) = self.loop_sat_base(l, i);
+                    since + 300 * (46 - stock).max(0)
+                } else {
+                    cs.start_tick + 300 + 300 * (cs.taken[i] + 46)
+                };
+                if full > tick {
+                    events.push(SimEvent { tick: full, kind: SimEventKind::CoalSaturated { loop_idx: l, drill: i } });
+                }
+            }
+        }
+        events
+    }
+
+    /// The next queued hand-craft batch to land in inventory.
+    pub fn next_craft_event(&self) -> Option<SimEvent> {
+        self.pending
+            .iter()
+            .map(|e| e.0)
+            .filter(|&t| t > self.tick)
+            .min()
+            .map(|tick| SimEvent { tick, kind: SimEventKind::CraftDone })
+    }
+
+    /// The next boiler fuel deadline: low fuel, then empty.
+    pub fn next_boiler_event(&self) -> Option<SimEvent> {
+        if !self.power_built {
+            return None;
+        }
+        [(self.boiler_fuel_until - LOW_FUEL_TICKS, SimEventKind::BoilerLow), (self.boiler_fuel_until, SimEventKind::BoilerEmpty)]
+            .into_iter()
+            .find(|&(t, _)| t > self.tick)
+            .map(|(tick, kind)| SimEvent { tick, kind })
+    }
+
+    /// Every future event above, earliest first.
+    pub fn next_events(&self) -> Vec<SimEvent> {
+        let mut events = self.next_smelter_events();
+        events.extend(self.next_coal_events());
+        events.extend(self.next_craft_event());
+        events.extend(self.next_boiler_event());
+        events.sort_by_key(|e| e.tick);
+        events
     }
 }
 
@@ -2428,5 +3211,248 @@ mod tests {
         let (_, ticks) = cache.route(sites.spawn, end, &Arc::from(Vec::new())).unwrap();
         assert_eq!(cache.static_len(), 0);
         assert!(ticks > 0);
+    }
+
+    // --- Two-stage smelters, non-blocking micro actions, and events ----------------------------------------------
+
+    fn furnace(fuel_coal: i64) -> Smelter {
+        Smelter::furnace_only(slot(), "iron-plate", 0, fuel_coal, "coal")
+    }
+
+    #[test]
+    fn wood_drill_with_unfuelled_furnace_makes_nothing_until_fuelled() {
+        let mut sm = furnace(0);
+        assert!(!sm.has_drill && sm.furnace_tracked);
+        sm.attach_drill(0, 1, "wood");
+        assert_eq!((sm.drill_fuel_until, sm.furnace_fuel_until, sm.fuel_until), (FUEL_TICKS_WOOD, 0, 0));
+        assert_eq!(sm.available(300), 0);
+        sm.refuel_furnace(300, 1, "coal");
+        assert_eq!(sm.furnace_fuel_until, 300 + FUEL_TICKS_FURNACE_COAL);
+        assert_eq!(sm.fuel_until, FUEL_TICKS_WOOD, "the drill now limits");
+        // Drill-fed plates count from max(fuelled furnace, first-ore latency) until the wood runs out.
+        let window = FUEL_TICKS_WOOD - 300.max(DRILL_FIRST_PLATE_TICKS);
+        assert_eq!(sm.available(5000), window / SMELT_TICKS_DRILL);
+        let made = sm.produced_total;
+        sm.refuel_drill(5000, 2, "coal");
+        assert_eq!(sm.available(6000), made, "the furnace ran out at 2830");
+        sm.refuel_furnace(6000, 1, "coal");
+        let acc = window % SMELT_TICKS_DRILL;
+        assert_eq!(sm.available(20_000), made + (acc + 5000 + 2 * FUEL_TICKS_COAL - 6000) / SMELT_TICKS_DRILL);
+    }
+
+    #[test]
+    fn undrilled_furnace_smelts_hand_fed_ore_then_stops() {
+        let mut sm = furnace(1);
+        assert_eq!(sm.fuel_until, FUEL_TICKS_FURNACE_COAL);
+        sm.put_ore(0, 3);
+        assert_eq!(sm.buffered_ore, 3);
+        assert_eq!(sm.available(3 * SMELT_TICKS_ORE - 1), 2);
+        assert_eq!(sm.available(3 * SMELT_TICKS_ORE), 3);
+        assert_eq!((sm.available(10_000), sm.buffered_ore), (3, 0), "no drill: no more ore");
+        sm.put_ore(10_000, 5);
+        assert_eq!(sm.available(20_000), 3, "out of furnace fuel");
+        assert_eq!(sm.buffered_ore, 5);
+        sm.refuel_furnace(20_000, 1, "coal");
+        assert_eq!(sm.available(20_000 + 5 * SMELT_TICKS_ORE), 8);
+    }
+
+    #[test]
+    fn attaching_a_drill_later_transitions_to_drill_rate() {
+        let mut sm = furnace(2);
+        sm.put_ore(0, 2);
+        let t = 2 * SMELT_TICKS_ORE;
+        assert_eq!(sm.available(t), 2);
+        sm.attach_drill(t, 4, "coal");
+        assert_eq!(sm.fuel_until, 2 * FUEL_TICKS_FURNACE_COAL);
+        assert_eq!(sm.drill_fuel_until, t + 4 * FUEL_TICKS_COAL);
+        let start = t + DRILL_FIRST_PLATE_TICKS;
+        assert_eq!(sm.available(start + SMELT_TICKS_DRILL - 1), 2);
+        assert_eq!(sm.available(start + SMELT_TICKS_DRILL), 3);
+        assert_eq!(sm.available(start + 3 * SMELT_TICKS_DRILL), 5);
+        // A legacy paired smelter keeps one clock.
+        let mut legacy = smelter(1000);
+        legacy.refuel(0, 1, "coal");
+        assert_eq!((legacy.furnace_fuel_until, legacy.fuel_until), (1000 + FUEL_TICKS_COAL, 1000 + FUEL_TICKS_COAL));
+    }
+
+    #[test]
+    fn fuel_slot_guard_keeps_wood_and_coal_apart() {
+        let mut sm = furnace(0);
+        assert!(sm.check_fuel_put(Burner::Drill, 0, "coal", 1).is_err(), "no drill yet");
+        assert!(sm.check_fuel_put(Burner::Furnace, 0, "wood", 1).is_err(), "idle furnace would keep the wood");
+        sm.put_ore(0, 1);
+        assert!(sm.check_fuel_put(Burner::Furnace, 0, "wood", 2).is_err());
+        sm.check_fuel_put(Burner::Furnace, 0, "wood", 1).unwrap();
+        sm.refuel_furnace(0, 1, "wood");
+        assert!(sm.check_fuel_put(Burner::Furnace, 0, "coal", 2).is_err(), "wood still in the slot");
+        sm.check_fuel_put(Burner::Furnace, 1, "coal", 2).unwrap();
+        sm.refuel_furnace(1, 2, "coal");
+        assert!(sm.check_fuel_put(Burner::Furnace, 5000, "wood", 1).is_err(), "wood after coal");
+        assert!(sm.check_fuel_put(Burner::Furnace, 5000, "coal", FUEL_SLOT_LIMIT).is_err(), "slot room");
+        assert!(sm.check_fuel_put(Burner::Furnace, 5000, "iron-ore", 1).is_err());
+    }
+
+    #[test]
+    fn place_attach_and_feed_through_sim_state() {
+        let Some(f) = fixture() else { return };
+        for record in [false, true] {
+            let mut s = f.state(record);
+            let slot = f.sites().iron_slots[0].clone();
+            s.inv.add("iron-ore", 60);
+            let idx = s.place_furnace_only(&slot, Metal::Iron, 0, "Place furnace").unwrap();
+            assert!(s.place_furnace_only(&slot, Metal::Iron, 0, "").is_err(), "slot taken");
+            assert_eq!((idx, s.inv.get("stone-furnace"), s.inv.get("coal")), (0, 0, 40));
+            assert!(s.feed_furnace_ore_checked(Metal::Iron, 0, INPUT_CAP + 1, "").is_err());
+            s.feed_furnace_ore_checked(Metal::Iron, 0, INPUT_CAP, "Feed").unwrap();
+            assert!(s.feed_furnace_ore_checked(Metal::Iron, 0, 1, "").unwrap_err().0.contains("overflow"));
+            assert!(s.attach_drill(Metal::Iron, 0, 2, "wood", "").is_err(), "wood 1 at a time");
+            s.attach_drill(Metal::Iron, 0, 1, "wood", "Drill").unwrap();
+            assert!(s.attach_drill(Metal::Iron, 0, 1, "coal", "").is_err(), "already drilled");
+            assert_eq!((s.inv.get("wood"), s.inv.get("burner-mining-drill")), (0, 0));
+            let sm = &s.iron_smelters[0];
+            assert!(sm.has_drill && sm.furnace_fuel_until <= s.tick && sm.drill_fuel_until > s.tick);
+            assert!(!s.steps.iter().any(|st| st.kind == StepKind::Wait));
+            if record {
+                let puts: Vec<_> = s.steps.iter().filter(|st| st.kind == StepKind::Put).map(|st| st.item.clone().unwrap()).collect();
+                assert_eq!(puts, ["iron-ore", "wood"]);
+            }
+        }
+    }
+
+    #[test]
+    fn craft_now_gates_on_smelted_plates_not_wreck_plates() {
+        let Some(f) = fixture() else { return };
+        let mut s = f.state(true);
+        s.inv.add("iron-plate", 100); // looted, not smelted
+        s.inv.add("stone-furnace", 1);
+        assert!(s.craft_now("boiler", 1, "").unwrap_err().0.contains("locked"));
+        assert!(s.craft_now("pipe", 1, "").is_err());
+        s.craft_now("iron-gear-wheel", 1, "").unwrap(); // enabled from the start
+        let mut sm = Smelter::furnace_only(slot(), "iron-plate", 0, 10, "coal");
+        sm.put_ore(0, 50);
+        s.iron_smelters.push(sm);
+        s.tick = 50 * SMELT_TICKS_ORE - 1;
+        assert!(s.craft_now("boiler", 1, "").is_err(), "49 smelted");
+        s.tick += 1;
+        let (tick, steps) = (s.tick, s.steps.len());
+        s.craft_now("boiler", 1, "Boiler").unwrap(); // hand-crafts its pipes too
+        assert_eq!((s.tick, s.steps.len()), (tick + 1, steps + 1));
+        // Electronics needs 10 smelted copper; red science needs a crafted lab.
+        s.inv.add("copper-plate", 20);
+        assert!(s.craft_now("copper-cable", 1, "").is_err());
+        let mut cu = Smelter::furnace_only(slot(), "copper-plate", s.tick, 5, "coal");
+        cu.put_ore(s.tick, 10);
+        s.copper_smelters.push(cu);
+        s.tick += 10 * SMELT_TICKS_ORE;
+        s.craft_now("copper-cable", 1, "").unwrap();
+        assert!(s.craft_now(PACK, 1, "").is_err());
+        s.inv.add("lab", 1);
+        s.craft_now(PACK, 1, "").unwrap();
+        assert!(!s.steps.iter().any(|st| st.kind == StepKind::Wait));
+    }
+
+    #[test]
+    fn craft_now_never_waits_for_queued_ingredients() {
+        let Some(f) = fixture() else { return };
+        let mut s = f.state(true);
+        s.inv.set("iron-plate", 2);
+        s.craft_now("iron-gear-wheel", 1, "").unwrap();
+        let snapshot = (s.tick, s.steps.len(), s.inv.clone(), s.pending.clone());
+        assert!(s.craft_now("iron-gear-wheel", 1, "").is_err());
+        assert!(s.craft_now("burner-mining-drill", 1, "").is_err());
+        assert_eq!((s.tick, s.steps.len(), s.inv.clone(), s.pending.clone()), snapshot);
+        // Explicitly researched techs unlock too.
+        s.inv.set("iron-plate", 10);
+        s.inv.add("copper-plate", 10);
+        s.set_tech_done("electronics", s.tick);
+        s.craft_now("electronic-circuit", 1, "").unwrap();
+    }
+
+    #[test]
+    fn service_smelters_now_never_fetches_coal_or_waits() {
+        let Some(f) = fixture() else { return };
+        let mut s = f.state(true);
+        let slot = f.sites().iron_slots[0].clone();
+        s.inv.add("iron-ore", 5);
+        s.place_furnace_only(&slot, Metal::Iron, 1, "").unwrap();
+        s.feed_furnace_ore_checked(Metal::Iron, 0, 5, "").unwrap();
+        assert_eq!(s.service_smelters_now(Metal::Iron, 0, 0).unwrap(), (0, 0), "nothing ready: no visit");
+        s.wait(5 * SMELT_TICKS_ORE + 10, "Test wait");
+        let waits = s.steps.iter().filter(|st| st.kind == StepKind::Wait).count();
+        let plates = s.inv.get("iron-plate");
+        // Low furnace fuel, but only 2 coal beyond the reserve: harvest without refuelling (and no coal fetch).
+        s.inv.set("coal", 4);
+        assert_eq!(s.service_smelters_now(Metal::Iron, 4, 2).unwrap(), (5, 0));
+        assert_eq!((s.inv.get("iron-plate"), s.inv.get("coal")), (plates + 5, 4));
+        s.inv.set("coal", 10);
+        let clock = s.iron_smelters[0].furnace_fuel_until;
+        assert_eq!(s.service_smelters_now(Metal::Iron, 4, 2).unwrap(), (0, 1));
+        assert_eq!(s.inv.get("coal"), 10 - 3);
+        assert_eq!(s.iron_smelters[0].furnace_fuel_until, clock.max(s.tick - 1) + 3 * FUEL_TICKS_FURNACE_COAL);
+        assert_eq!(s.steps.iter().filter(|st| st.kind == StepKind::Wait).count(), waits);
+        assert!(!s.steps.iter().any(|st| st.kind == StepKind::Put && st.x == Some(slot.drill.x) && st.y == Some(slot.drill.y)));
+        // Stone drills and coal loops: nothing built.
+        assert_eq!(s.harvest_stone_drills_now(4).unwrap(), 0);
+        assert!(s.harvest_coal_loop_now(0).is_err());
+    }
+
+    #[test]
+    fn coal_loop_now_with_saturation() {
+        let Some(f) = fixture() else { return };
+        let coal_loop = test_loop(pt(1.0, 1.0));
+        let mut s = f.state(true);
+        s.coal_state = Some(CoalLoopState { coal_loop: &coal_loop, start_tick: 0, taken: vec![0] });
+        s.tick = 3000;
+        s.enable_coal_saturation();
+        assert!(s.cfg.coal_saturation);
+        assert_eq!(s.factory.as_ref().unwrap().loop_sat[0], [(9, 3000)]);
+        s.tick = 80_000;
+        assert_eq!(s.harvest_coal_loop_now(0).unwrap(), 46);
+        assert_eq!(s.harvest_coal_loop_now(0).unwrap(), 0);
+        assert!(s.harvest_coal_loop_now(1).is_err());
+        assert!(!s.steps.iter().any(|st| st.kind == StepKind::Wait));
+        let events = s.next_coal_events();
+        let take = s.factory.as_ref().unwrap().loop_sat[0][0].1;
+        assert!(events.contains(&SimEvent { tick: take + 300, kind: SimEventKind::CoalReady { loop_idx: 0 } }));
+        assert!(events.contains(&SimEvent { tick: take + 300 * 46, kind: SimEventKind::CoalSaturated { loop_idx: 0, drill: 0 } }));
+    }
+
+    #[test]
+    fn event_clock() {
+        let Some(f) = fixture() else { return };
+        let coal_loop = test_loop(pt(1.0, 1.0));
+        let mut s = f.state(false);
+        let mut hand = Smelter::furnace_only(slot(), "iron-plate", 0, 1, "coal");
+        hand.put_ore(0, 3);
+        s.iron_smelters.push(hand);
+        s.copper_smelters.push(Smelter::new(slot(), "copper-plate", 0, 100_000));
+        let ev = s.next_smelter_events();
+        let iron = |kind| ev.iter().find(|e| e.kind == kind).map(|e| e.tick);
+        assert_eq!(iron(SimEventKind::PlateReady { metal: Metal::Iron, idx: 0 }), Some(SMELT_TICKS_ORE));
+        assert_eq!(iron(SimEventKind::OutputCap { metal: Metal::Iron, idx: 0 }), None);
+        let (metal, idx, burner) = (Metal::Iron, 0, Burner::Furnace);
+        assert_eq!(iron(SimEventKind::FuelOut { metal, idx, burner }), Some(FUEL_TICKS_FURNACE_COAL));
+        assert_eq!(iron(SimEventKind::FuelLow { metal, idx, burner }), Some(FUEL_TICKS_FURNACE_COAL - LOW_FUEL_TICKS));
+        assert_eq!(iron(SimEventKind::FuelOut { metal, idx, burner: Burner::Drill }), None);
+        let metal = Metal::Copper;
+        assert_eq!(iron(SimEventKind::PlateReady { metal, idx }), Some(SMELT_TICKS_DRILL));
+        assert_eq!(iron(SimEventKind::OutputCap { metal, idx }), Some(OUTPUT_CAP * SMELT_TICKS_DRILL));
+        assert_eq!(iron(SimEventKind::FuelOut { metal, idx, burner: Burner::Drill }), Some(100_000));
+        assert!(s.next_craft_event().is_none() && s.next_boiler_event().is_none());
+        s.craft("iron-gear-wheel", 1, "").unwrap();
+        assert_eq!(s.next_craft_event(), Some(SimEvent { tick: s.pending[0].0, kind: SimEventKind::CraftDone }));
+        s.power_built = true;
+        s.boiler_fuel_until = 10_000;
+        assert_eq!(s.next_boiler_event().unwrap(), SimEvent { tick: 10_000 - LOW_FUEL_TICKS, kind: SimEventKind::BoilerLow });
+        s.coal_state = Some(CoalLoopState { coal_loop: &coal_loop, start_tick: 0, taken: vec![0] });
+        let coal = s.next_coal_events();
+        assert_eq!(coal, [
+            SimEvent { tick: 600, kind: SimEventKind::CoalReady { loop_idx: 0 } },
+            SimEvent { tick: 300 + 300 * 46, kind: SimEventKind::CoalSaturated { loop_idx: 0, drill: 0 } },
+        ]);
+        let all = s.next_events();
+        assert!(all.windows(2).all(|w| w[0].tick <= w[1].tick));
+        assert_eq!(all[0], SimEvent { tick: FUEL_TICKS_FURNACE_COAL - LOW_FUEL_TICKS, kind: SimEventKind::FuelLow { metal: Metal::Iron, idx, burner } });
+        assert!(SimEventKind::OutputCap { metal, idx }.is_loss() && !SimEventKind::CraftDone.is_loss());
     }
 }

@@ -8,6 +8,9 @@
 //! Each step's duration is measured from the previous step's completion. For non-walk steps, the part of that
 //! duration the sim spent arriving from an earlier walk is booked as walking; for one-tick steps (build, put, take,
 //! craft, ...) any real overrun is also assumed to be walking or reach time.
+//!
+//! `Headroom` bounds what a finer-grained planner could win: wait time by reason, hand-craft queue idle time (and
+//! the part of it while the character held plates), and producers stalled on fuel or a full output during replay.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -17,13 +20,14 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 use crate::search::{ScheduleDomain, SearchResult};
-use crate::sim::{RESEARCH_GATE_MARGIN, SimState};
+use crate::sim::{OUTPUT_CAP, RESEARCH_GATE_MARGIN, SimState, Smelter};
 use crate::sites::walk_ticks;
 use crate::types::{Point, Prototypes, RunResult, Step, StepKind};
 
 pub const ONE_TICK_KINDS: [StepKind; 7] =
     [StepKind::Build, StepKind::Put, StepKind::Take, StepKind::Recipe, StepKind::Craft, StepKind::Tech, StepKind::Pause];
 pub const TOP_DRIFTS: usize = 10;
+pub const TOP_IDLE_TASKS: usize = 5;
 
 /// The snake_case name of a step kind, as written in plans and traces.
 pub fn kind_name(kind: StepKind) -> String {
@@ -195,6 +199,50 @@ struct Replay {
     research: BTreeMap<String, i64>,
     /// In the order in which the factory model scheduled the lab technologies.
     lab_techs: Vec<&'static str>,
+    crafts: Vec<CraftEnqueue>,
+    windows: Vec<TaskWindow>,
+    stalls: Vec<ProducerStall>,
+}
+
+fn held_plates(sim: &SimState) -> i64 {
+    sim.inv.get("iron-plate") + sim.inv.get("copper-plate")
+}
+
+/// Add the stalls each producer shows over `[t0, t1]`, judged from its state at the end of the task.
+fn record_stalls(sim: &SimState, t0: i64, t1: i64, stalls: &mut Vec<ProducerStall>) {
+    let mut add = |producer: String, fuel_out: i64, output_cap: i64, first: Option<i64>| {
+        if fuel_out == 0 && output_cap == 0 {
+            return;
+        }
+        let entry = match stalls.iter_mut().position(|s| s.producer == producer) {
+            Some(i) => &mut stalls[i],
+            None => {
+                stalls.push(ProducerStall { producer, ..Default::default() });
+                stalls.last_mut().unwrap()
+            }
+        };
+        entry.fuel_out_ticks += fuel_out;
+        entry.output_cap_ticks += output_cap;
+        entry.first_stall_tick = entry.first_stall_tick.or(first);
+    };
+    for (metal, smelters) in [("iron", &sim.iron_smelters), ("copper", &sim.copper_smelters)] {
+        for (i, s) in smelters.iter().enumerate() {
+            let st = smelter_stall(s, t0, t1);
+            add(format!("{metal} smelter #{i}"), st.fuel_out, st.output_cap, st.first);
+        }
+    }
+    for (i, d) in sim.stone_drills.iter().enumerate() {
+        let from = d.fuel_until.max(d.start_tick).max(t0);
+        let dry = (t1 - from).max(0);
+        add(format!("stone drill #{i}"), dry, 0, (dry > 0).then_some(from));
+    }
+    if let Some(coal) = &sim.coal_state {
+        for (i, &taken) in coal.taken.iter().enumerate() {
+            let from = coal_cap_tick(coal.start_tick, taken).max(t0);
+            let capped = (t1 - from).max(0);
+            add(format!("coal drill #{i}"), 0, capped, (capped > 0).then_some(from));
+        }
+    }
 }
 
 fn replay_with_gates<D: ScheduleDomain>(result: &SearchResult<D>, prototypes: &Prototypes) -> Result<Replay> {
@@ -204,11 +252,13 @@ fn replay_with_gates<D: ScheduleDomain>(result: &SearchResult<D>, prototypes: &P
     sim.tracer = Some(Box::default());
     let mut state = D::State::default();
     let mut spans = Vec::with_capacity(result.tasks.len());
+    let (mut crafts, mut windows, mut stalls) = (Vec::new(), Vec::new(), Vec::new());
     for (i, &task) in result.tasks.iter().enumerate() {
         if let Some(t) = sim.tracer.as_deref_mut() {
             t.task_index = i;
         }
         let first = sim.steps.len();
+        let (t0, plates0) = (sim.tick, held_plates(&sim));
         state = D::execute_task(&mut sim, &state, task, layout, &result.config)
             .map_err(|e| anyhow!("replay failed at task {i} ({task}): {e}"))?;
         sim.check_task_inventory().with_context(|| format!("inventory after task {i} ({task})"))?;
@@ -216,6 +266,23 @@ fn replay_with_gates<D: ScheduleDomain>(result: &SearchResult<D>, prototypes: &P
         if let Some(t) = sim.tracer.as_deref_mut() {
             t.close_open(tick);
         }
+        if let Some(t) = sim.tracer.as_deref() {
+            for (idx, step) in sim.steps.iter().enumerate().skip(first).filter(|(_, s)| s.kind == StepKind::Craft) {
+                let recipe = step.recipe.as_deref().and_then(|r| prototypes.recipes.get(r));
+                let base_ticks = recipe.map_or(0, |r| ((r.energy * 60.0).ceil() as i64 + 1) * step.amount.unwrap_or(1));
+                let tick = t.records.get(idx).and_then(|r| r.done).unwrap_or(t0);
+                crafts.push(CraftEnqueue { task_index: i, tick, base_ticks });
+            }
+        }
+        windows.push(TaskWindow {
+            index: i,
+            name: task.to_string(),
+            start: t0,
+            end: tick,
+            craft_end: sim.craft_end,
+            holds_plates: plates0.min(held_plates(&sim)) > 0,
+        });
+        record_stalls(&sim, t0, tick, &mut stalls);
         spans.push(TaskSpan { index: i, name: task.to_string(), first_step: first, end_step: sim.steps.len() });
     }
     anyhow::ensure!(D::is_done(&state), "replayed schedule did not finish");
@@ -231,7 +298,7 @@ fn replay_with_gates<D: ScheduleDomain>(result: &SearchResult<D>, prototypes: &P
         }
     }
     let steps = sim.tracer.take().map(|t| t.into_predictions()).unwrap_or_default();
-    Ok(Replay { steps, spans, research, lab_techs })
+    Ok(Replay { steps, spans, research, lab_techs, crafts, windows, stalls })
 }
 
 /// Replay `result` on the sim and align it with the runner trace `run`.
@@ -243,6 +310,9 @@ pub fn analyze_run<D: ScheduleDomain>(result: &SearchResult<D>, prototypes: &Pro
         let real_tick = report.research.iter().find(|(n, _, _)| n == *name).and_then(|(_, _, t)| *t);
         ResearchGate::new(name, sim_done, real_tick)
     }).collect();
+    report.headroom.craft_queue = Some(craft_queue_usage(&replay.crafts, &replay.windows));
+    report.headroom.producer_stalls = replay.stalls;
+    report.headroom.producer_stalls.sort_by_key(|s| -(s.fuel_out_ticks + s.output_cap_ticks));
     Ok(report)
 }
 
@@ -374,8 +444,94 @@ pub struct TraceReport {
     /// (tech, sim tick, real tick).
     pub research: Vec<(String, Option<i64>, Option<i64>)>,
     pub research_gates: Vec<ResearchGate>,
+    pub headroom: Headroom,
     pub warnings: Vec<Value>,
     pub errors: Vec<Value>,
+}
+
+/// Time a finer-grained plan could reclaim.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Headroom {
+    pub waits: WaitBreakdown,
+    /// From the sim replay (`analyze_run` only).
+    pub craft_queue: Option<CraftQueueUsage>,
+    /// From the sim replay (`analyze_run` only), most stalled first.
+    pub producer_stalls: Vec<ProducerStall>,
+}
+
+/// Wait steps' own time (walking before them excluded), by reason.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct WaitBreakdown {
+    pub sim_ticks: i64,
+    /// Over wait steps that ran.
+    pub real_ticks: i64,
+    /// Of the sim run time.
+    pub sim_fraction: f64,
+    /// Of the real time covered by steps that ran.
+    pub real_fraction: f64,
+    /// Most sim time first.
+    pub reasons: Vec<WaitReason>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct WaitReason {
+    pub reason: String,
+    pub count: usize,
+    pub sim_ticks: i64,
+    pub real_ticks: i64,
+}
+
+/// A hand-craft enqueued during replay: queued at `tick`, lasting at least `base_ticks` (the recipe itself, without
+/// intermediates crafted for it).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CraftEnqueue {
+    pub task_index: usize,
+    pub tick: i64,
+    pub base_ticks: i64,
+}
+
+/// A task's sim tick range and the craft queue's end once it finishes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskWindow {
+    pub index: usize,
+    pub name: String,
+    pub start: i64,
+    pub end: i64,
+    pub craft_end: i64,
+    /// The character held iron or copper plates at both the start and the end of the task.
+    pub holds_plates: bool,
+}
+
+/// Hand-craft queue utilisation over the sim run. The queue end after each task is exact; within a task each craft
+/// but the last is assumed to take its recipe's own time.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct CraftQueueUsage {
+    pub crafts: usize,
+    pub run_ticks: i64,
+    pub busy_ticks: i64,
+    pub idle_ticks: i64,
+    /// Idle ticks during tasks in which the character held plates throughout (see `TaskWindow::holds_plates`).
+    pub idle_with_plates_ticks: i64,
+    /// Tasks with the most idle-with-plates time.
+    pub top_idle_tasks: Vec<TaskIdle>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TaskIdle {
+    pub task_index: usize,
+    pub task: String,
+    pub idle_ticks: i64,
+    pub idle_with_plates_ticks: i64,
+}
+
+/// Ticks a drill or smelter stood still during the sim replay. Lower bounds: a stall ended by an interaction within
+/// the same task (refuel, take) is not seen.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ProducerStall {
+    pub producer: String,
+    pub fuel_out_ticks: i64,
+    pub output_cap_ticks: i64,
+    pub first_stall_tick: Option<i64>,
 }
 
 impl TraceReport {
@@ -454,6 +610,7 @@ pub fn analyze(
     let mut cats_sim: BTreeMap<String, i64> = BTreeMap::new();
     let mut cats_real: BTreeMap<String, i64> = BTreeMap::new();
     let (mut prev_sim, mut prev_real) = (0i64, Some(start_tick));
+    let mut waits: Vec<WaitReason> = Vec::new();
     for p in preds {
         let mut real_done = real_at.get(&p.index).copied();
         let mut partial = false;
@@ -484,6 +641,18 @@ pub fn analyze(
         let sim_walk = if p.kind != StepKind::Walk { p.sim_walk.min(sim_dur.max(0)) } else { sim_dur };
         *cats_sim.entry("walking".into()).or_default() += sim_walk;
         *cats_sim.entry(category.into()).or_default() += sim_dur - sim_walk;
+        if p.kind == StepKind::Wait {
+            let reason = wait_reason(p.comment.as_deref());
+            let i = waits.iter().position(|w| w.reason == reason).unwrap_or_else(|| {
+                waits.push(WaitReason { reason: reason.into(), ..Default::default() });
+                waits.len() - 1
+            });
+            waits[i].count += 1;
+            waits[i].sim_ticks += sim_dur - sim_walk;
+            if let Some(real_dur) = real_dur.filter(|_| !stalled) {
+                waits[i].real_ticks += real_dur - real_dur.min(sim_walk);
+            }
+        }
         if let Some(real_dur) = real_dur {
             if stalled {
                 *cats_real.entry("stalled".into()).or_default() += real_dur;
@@ -565,6 +734,22 @@ pub fn analyze(
     let research =
         names.into_iter().map(|n| (n.clone(), sim_research.get(n).copied(), real_research.get(n).copied())).collect();
 
+    let total_sim: i64 = cats_sim.values().sum();
+    let total_real: i64 = cats_real.values().sum();
+    let fraction = |part: i64, total: i64| if total > 0 { part as f64 / total as f64 } else { 0.0 };
+    waits.sort_by_key(|w| -w.sim_ticks);
+    let wait_sim = waits.iter().map(|w| w.sim_ticks).sum();
+    let wait_real = waits.iter().map(|w| w.real_ticks).sum();
+    let headroom = Headroom {
+        waits: WaitBreakdown {
+            sim_ticks: wait_sim,
+            real_ticks: wait_real,
+            sim_fraction: fraction(wait_sim, total_sim),
+            real_fraction: fraction(wait_real, total_real),
+            reasons: waits,
+        },
+        ..Default::default()
+    };
     let categories = cats_sim
         .keys()
         .chain(cats_real.keys())
@@ -585,9 +770,115 @@ pub fn analyze(
         divergence,
         research,
         research_gates: vec![],
+        headroom,
         warnings: run.warnings.clone(),
         errors: run.errors.clone(),
     }
+}
+
+/// Bucket for a wait step's comment.
+pub fn wait_reason(comment: Option<&str>) -> &'static str {
+    let c = comment.unwrap_or_default().to_lowercase();
+    if c.is_empty() || c.contains("queued") {
+        "craft queue" // untagged waits come from `wait_for_item` on queued crafts
+    } else if c.contains("research") || c.contains("unlock") {
+        "research/unlock"
+    } else if c.contains("coal loop") {
+        "coal loop"
+    } else if c.contains("iron-plate") {
+        "iron plates"
+    } else if c.contains("copper-plate") {
+        "copper plates"
+    } else if c.contains("stone") {
+        "stone drills"
+    } else if c.contains("steel") && c.contains("smelt") {
+        "steel smelting"
+    } else if c.contains("assembler") {
+        "assemblers"
+    } else {
+        "other"
+    }
+}
+
+/// Tick from which coal-loop drill stock sits at its cap, given its takes so far.
+fn coal_cap_tick(start_tick: i64, taken: i64) -> i64 {
+    start_tick + 300 + 300 * (46 + taken)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SmelterStall {
+    pub fuel_out: i64,
+    pub output_cap: i64,
+    pub first: Option<i64>,
+}
+
+/// Ticks of `[t0, t1]` a smelter (in its state at `t1`, before advancing) stood out of fuel or with a full output.
+pub fn smelter_stall(s: &Smelter, t0: i64, t1: i64) -> SmelterStall {
+    let dry_from = s.fuel_until.max(t0);
+    let fuel_out = (t1 - dry_from).max(0);
+    // No interaction after `last_tick`, so the output only grows until the fuel runs out.
+    let (lo, hi) = (t0.max(s.last_tick), t1.min(s.fuel_until));
+    let capped_at = |t: i64| {
+        let mut c = s.clone();
+        c.advance(t);
+        c.stored >= OUTPUT_CAP
+    };
+    let cap_from = if lo < hi && capped_at(hi) {
+        let (mut a, mut b) = (lo, hi);
+        if capped_at(a) {
+            b = a;
+        }
+        while b - a > 1 {
+            let m = (a + b) / 2;
+            if capped_at(m) { b = m } else { a = m }
+        }
+        Some(b)
+    } else {
+        None
+    };
+    let output_cap = cap_from.map_or(0, |from| hi - from);
+    let first = cap_from.filter(|_| output_cap > 0).or((fuel_out > 0).then_some(dry_from));
+    SmelterStall { fuel_out, output_cap, first }
+}
+
+/// Craft queue busy and idle time over the task windows, with crafts in queue order.
+pub fn craft_queue_usage(crafts: &[CraftEnqueue], windows: &[TaskWindow]) -> CraftQueueUsage {
+    let mut busy: Vec<(i64, i64)> = Vec::new();
+    let mut queue_end = 0i64;
+    for w in windows {
+        let task_crafts: Vec<&CraftEnqueue> = crafts.iter().filter(|c| c.task_index == w.index).collect();
+        for (k, c) in task_crafts.iter().enumerate() {
+            let start = queue_end.max(c.tick);
+            let end = if k + 1 == task_crafts.len() { w.craft_end.max(start) } else { start + c.base_ticks };
+            busy.push((start, end));
+            queue_end = end;
+        }
+    }
+    let overlap = |a: i64, b: i64| busy.iter().map(|&(s, e)| (e.min(b) - s.max(a)).max(0)).sum::<i64>();
+    let mut usage = CraftQueueUsage { crafts: crafts.len(), ..Default::default() };
+    let mut idle_tasks = Vec::new();
+    for w in windows {
+        let len = (w.end - w.start).max(0);
+        let busy_ticks = overlap(w.start, w.end);
+        let idle = len - busy_ticks;
+        let with_plates = if w.holds_plates { idle } else { 0 };
+        usage.run_ticks += len;
+        usage.busy_ticks += busy_ticks;
+        usage.idle_ticks += idle;
+        usage.idle_with_plates_ticks += with_plates;
+        if with_plates > 0 {
+            idle_tasks.push(TaskIdle {
+                task_index: w.index,
+                task: w.name.clone(),
+                idle_ticks: idle,
+                idle_with_plates_ticks: with_plates,
+            });
+        }
+    }
+    idle_tasks.sort_by_key(|t| -t.idle_with_plates_ticks);
+    idle_tasks.truncate(TOP_IDLE_TASKS);
+    usage.top_idle_tasks = idle_tasks;
+    usage
 }
 
 /// `items[start..end]`, with both bounds clamped to the slice.
@@ -755,6 +1046,8 @@ pub fn format_report(r: &TraceReport) -> String {
         out.push(String::new());
     }
 
+    format_headroom(&r.headroom, &mut out);
+
     if let Some(d) = &r.divergence {
         out.push(format!(
             "Divergence ({}) at step {} [{}] in task {} {}",
@@ -778,9 +1071,70 @@ pub fn format_report(r: &TraceReport) -> String {
     out.join("\n")
 }
 
+fn pct(fraction: f64) -> String {
+    format!("{:.1}%", fraction * 100.0)
+}
+
+fn format_headroom(h: &Headroom, out: &mut Vec<String>) {
+    let w = &h.waits;
+    if !w.reasons.is_empty() {
+        out.push(format!(
+            "Waits: sim {} ({} of run), real {} ({} of run)",
+            sec(Some(w.sim_ticks), false),
+            pct(w.sim_fraction),
+            sec(Some(w.real_ticks), false),
+            pct(w.real_fraction)
+        ));
+        out.push("  Wait reason             count      sim     real   share".into());
+        for reason in &w.reasons {
+            let share = if w.sim_ticks > 0 { reason.sim_ticks as f64 / w.sim_ticks as f64 } else { 0.0 };
+            out.push(format!(
+                "  {:<22} {:>6} {:>8} {:>8} {:>7}",
+                reason.reason,
+                reason.count,
+                sec(Some(reason.sim_ticks), false),
+                sec(Some(reason.real_ticks), false),
+                pct(share)
+            ));
+        }
+        out.push(String::new());
+    }
+    if let Some(q) = &h.craft_queue {
+        let of_run = |t: i64| pct(if q.run_ticks > 0 { t as f64 / q.run_ticks as f64 } else { 0.0 });
+        out.push(format!(
+            "Craft queue (sim, {} crafts): busy {} ({}), idle {} ({}), idle while holding plates {} ({})",
+            q.crafts,
+            sec(Some(q.busy_ticks), false),
+            of_run(q.busy_ticks),
+            sec(Some(q.idle_ticks), false),
+            of_run(q.idle_ticks),
+            sec(Some(q.idle_with_plates_ticks), false),
+            of_run(q.idle_with_plates_ticks)
+        ));
+        for t in &q.top_idle_tasks {
+            out.push(format!("  {:>2} {:<40} idle with plates {:>8}", t.task_index, truncate(&t.task, 40), sec(Some(t.idle_with_plates_ticks), false)));
+        }
+        out.push(String::new());
+    }
+    if !h.producer_stalls.is_empty() {
+        out.push("Producer stalls (sim, lower bounds)  fuel-out  output-cap   first".into());
+        for s in &h.producer_stalls {
+            out.push(format!(
+                "  {:<32} {:>9} {:>11} {:>8}",
+                s.producer,
+                sec(Some(s.fuel_out_ticks), false),
+                sec(Some(s.output_cap_ticks), false),
+                clock(s.first_stall_tick)
+            ));
+        }
+        out.push(String::new());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::DrillFurnaceSlot;
     use serde_json::json;
 
     use StepKind::*;
@@ -1050,6 +1404,133 @@ mod tests {
         let _ = format_report(&report);
     }
 
+    #[test]
+    fn wait_reasons() {
+        assert_eq!(wait_reason(None), "craft queue");
+        assert_eq!(wait_reason(Some("")), "craft queue");
+        assert_eq!(wait_reason(Some("Wait for queued iron-plate before crafting iron-gear-wheel")), "craft queue");
+        assert_eq!(wait_reason(Some("Wait for coal loop")), "coal loop");
+        assert_eq!(wait_reason(Some("Wait for iron-plate production")), "iron plates");
+        assert_eq!(wait_reason(Some("Wait for copper-plate production")), "copper plates");
+        assert_eq!(wait_reason(Some("Wait for stone drills")), "stone drills");
+        assert_eq!(wait_reason(Some("Wait for research unlock")), "research/unlock");
+        assert_eq!(wait_reason(Some("Unlock")), "research/unlock");
+        assert_eq!(wait_reason(Some("Wait for automation research to finish")), "research/unlock");
+        assert_eq!(wait_reason(Some("Wait for 50 steel plates to smelt (triggers steel-axe!)")), "steel smelting");
+        assert_eq!(wait_reason(Some("Wait for assemblers to finish 50 red science")), "assemblers");
+        assert_eq!(wait_reason(Some("Wait for service")), "other");
+    }
+
+    #[test]
+    fn wait_breakdown_by_reason() {
+        let report = analyze(&preds(), &spans(), &trace(&perfect(), Some(("done", 3477)), vec![]), None);
+        let w = &report.headroom.waits;
+        assert_eq!((w.sim_ticks, w.real_ticks), (3000, 3000));
+        assert!((w.sim_fraction - 3000.0 / 3477.0).abs() < 1e-9);
+        assert!((w.real_fraction - 3000.0 / 3477.0).abs() < 1e-9);
+        let reasons: Vec<(&str, usize, i64, i64)> =
+            w.reasons.iter().map(|r| (r.reason.as_str(), r.count, r.sim_ticks, r.real_ticks)).collect();
+        assert_eq!(reasons, [("steel smelting", 1, 2000, 2000), ("iron plates", 1, 1000, 1000)]);
+        assert!(report.headroom.craft_queue.is_none() && report.headroom.producer_stalls.is_empty());
+
+        // Overruns land on the real side; a stalled wait's time is not counted.
+        let real = [(0, 0), (1, 575), (2, 576), (3, 1876), (4, 1977), (5, 3977)];
+        let report = analyze(&preds(), &spans(), &trace(&real, Some(("done", 3977)), vec![]), None);
+        assert_eq!(report.headroom.waits.real_ticks, 1300 + 2000);
+        let stalled = analyze(&preds(), &spans(), &trace(&real[..3], Some(("stall", 1700)), vec![]), None);
+        assert_eq!(stalled.headroom.waits.real_ticks, 0);
+        assert_eq!(stalled.headroom.waits.sim_ticks, 3000);
+
+        let text = format_report(&report);
+        assert!(text.contains("Waits: sim 50.0s (86.3% of run), real 55.0s (83.0% of run)"), "{text}");
+        assert!(text.contains("  iron plates                 1    16.7s    21.7s   33.3%"), "{text}");
+        let v = report.to_json();
+        assert_eq!(v["headroom"]["waits"]["reasons"][0]["reason"], json!("steel smelting"));
+        assert_eq!(v["headroom"]["craft_queue"], Value::Null);
+    }
+
+    fn window(index: usize, start: i64, end: i64, craft_end: i64, holds_plates: bool) -> TaskWindow {
+        TaskWindow { index, name: format!("Task{index}"), start, end, craft_end, holds_plates }
+    }
+
+    #[test]
+    fn craft_queue_busy_idle_and_holding_plates() {
+        let crafts = [
+            CraftEnqueue { task_index: 0, tick: 10, base_ticks: 100 },
+            CraftEnqueue { task_index: 0, tick: 20, base_ticks: 100 }, // last in task: ends at the exact queue end
+            CraftEnqueue { task_index: 1, tick: 1200, base_ticks: 50 },
+        ];
+        let windows =
+            [window(0, 0, 1000, 300, false), window(1, 1000, 2000, 1500, true), window(2, 2000, 2500, 1500, true)];
+        let q = craft_queue_usage(&crafts, &windows);
+        assert_eq!((q.crafts, q.run_ticks, q.busy_ticks, q.idle_ticks), (3, 2500, 290 + 300, 710 + 700 + 500));
+        assert_eq!(q.idle_with_plates_ticks, 700 + 500);
+        let top: Vec<(usize, i64, i64)> =
+            q.top_idle_tasks.iter().map(|t| (t.task_index, t.idle_ticks, t.idle_with_plates_ticks)).collect();
+        assert_eq!(top, [(1, 700, 700), (2, 500, 500)]);
+
+        // A queue running past its task keeps the next task busy.
+        let crafts = [CraftEnqueue { task_index: 0, tick: 900, base_ticks: 10 }];
+        let q = craft_queue_usage(&crafts, &[window(0, 0, 1000, 1400, true), window(1, 1000, 2000, 1400, true)]);
+        assert_eq!((q.busy_ticks, q.idle_ticks, q.idle_with_plates_ticks), (500, 1500, 1500));
+        assert_eq!(craft_queue_usage(&[], &[]), CraftQueueUsage::default());
+    }
+
+    fn smelter(fuel_until: i64) -> Smelter {
+        let at = Point::new(0.0, 0.0);
+        let slot = DrillFurnaceSlot { drill: at, furnace: at, direction: Default::default(), stand: at, distance: 0.0 };
+        Smelter::new(slot, "iron-plate", 0, fuel_until)
+    }
+
+    #[test]
+    fn smelter_fuel_out_and_output_cap() {
+        use crate::sim::SMELT_TICKS_DRILL;
+        let full = OUTPUT_CAP * SMELT_TICKS_DRILL; // drill-fed output fills at this tick
+        let stall = |fuel_until, t0, t1| smelter_stall(&smelter(fuel_until), t0, t1);
+        assert_eq!(stall(1_000_000, 0, full - 1), SmelterStall::default());
+        assert_eq!(stall(1_000_000, 0, full + 100), SmelterStall { fuel_out: 0, output_cap: 100, first: Some(full) });
+        assert_eq!(stall(1_000_000, full + 50, full + 80), SmelterStall { fuel_out: 0, output_cap: 30, first: Some(full + 50) });
+        assert_eq!(stall(1000, 0, 2000), SmelterStall { fuel_out: 1000, output_cap: 0, first: Some(1000) });
+        assert_eq!(stall(1000, 3000, 4000), SmelterStall { fuel_out: 1000, output_cap: 0, first: Some(3000) });
+        // Fills, then runs dry: the two never overlap.
+        assert_eq!(
+            stall(full + 500, 0, full + 2000),
+            SmelterStall { fuel_out: 1500, output_cap: 500, first: Some(full) }
+        );
+        // Plates taken at the last interaction push the cap out.
+        let mut s = smelter(1_000_000);
+        s.take_plates(full + 10, 90);
+        assert_eq!(smelter_stall(&s, 0, full + 20).output_cap, 0);
+        assert_eq!(coal_cap_tick(100, 2), 100 + 300 + 300 * 48);
+    }
+
+    #[test]
+    fn format_headroom_sections() {
+        let mut r = analyze(&[], &[], &trace(&[], None, vec![]), None);
+        assert!(!format_report(&r).contains("Craft queue"));
+        r.headroom.craft_queue = Some(craft_queue_usage(
+            &[CraftEnqueue { task_index: 0, tick: 0, base_ticks: 60 }],
+            &[window(0, 0, 600, 300, true)],
+        ));
+        r.headroom.producer_stalls.push(ProducerStall {
+            producer: "iron smelter #0".into(),
+            fuel_out_ticks: 120,
+            output_cap_ticks: 60,
+            first_stall_tick: Some(3600),
+        });
+        let text = format_report(&r);
+        assert!(
+            text.contains("Craft queue (sim, 1 crafts): busy 5.0s (50.0%), idle 5.0s (50.0%), idle while holding plates 5.0s (50.0%)"),
+            "{text}"
+        );
+        assert!(text.contains("   0 Task0"), "{text}");
+        assert!(text.contains("Producer stalls"), "{text}");
+        assert!(text.contains("  iron smelter #0                       2.0s        1.0s   1:00.0"), "{text}");
+        let v = r.to_json();
+        assert_eq!(v["headroom"]["craft_queue"]["idle_with_plates_ticks"], json!(300));
+        assert_eq!(v["headroom"]["producer_stalls"][0]["output_cap_ticks"], json!(60));
+    }
+
     /// Replays a searched schedule on a corpus seed and checks it against golden values.
     #[test]
     fn replay_predictions_on_corpus_seed() {
@@ -1087,5 +1568,10 @@ mod tests {
         let report = analyze_run(&result, p, &parse_trace(vec![json!({"event": "start", "tick": 0})])).unwrap();
         assert_eq!(report.sim_final_tick, final_tick);
         assert_eq!(report.tasks.len(), result.tasks.len());
+        let q = report.headroom.craft_queue.as_ref().unwrap();
+        assert_eq!(q.crafts, preds.iter().filter(|p| p.kind == Craft).count());
+        assert_eq!(q.busy_ticks + q.idle_ticks, q.run_ticks);
+        assert!(q.busy_ticks > 0 && q.idle_with_plates_ticks <= q.idle_ticks);
+        assert!(report.headroom.waits.sim_ticks > 0 && report.headroom.waits.sim_fraction < 1.0);
     }
 }
