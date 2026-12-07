@@ -49,9 +49,9 @@ fly sprites exec -- bash -c 'cd ~/tastorio && git fetch -q && git status -sb && 
   ```
 - **Delegate a coding task to Claude Code on the Sprite:**
   ```sh
-  fly sprites exec -- bash -c 'export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"; cd ~/tastorio && claude -p --permission-mode auto "<prompt>"'
+  fly sprites exec -- bash -c 'export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"; cd ~/tastorio && claude -p --permission-mode auto --settings '\''{"env":{"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS":"0"}}'\'' "<prompt>"'
   ```
-  See `.agents/skills/cli-delegation/SKILL.md` for `--model`, `--effort ultracode`, `--output-format json`, and read-only `--tools`.
+  Always include `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0` in `-p` mode so background subagents/workflows aren't killed at 10 minutes. See `.agents/skills/cli-delegation/SKILL.md` for `--model`, `--effort ultracode`, `--output-format json`, and read-only `--tools`.
 
 ## Installing a Sprite plan in Windows Factorio
 

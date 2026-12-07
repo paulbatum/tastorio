@@ -11,11 +11,11 @@ description: >-
 ## Claude Code (`claude -p`)
 
 - **Standard task:**
-  `claude -p --model <alias> --permission-mode auto --output-format json "<prompt>"`
+  `claude -p --model <alias> --permission-mode auto --settings '{"env":{"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS":"0"}}' --output-format json "<prompt>"`
+- **Background wait ceiling:** Always pass `--settings '{"env":{"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS":"0"}}'` in `-p` mode (both standard tasks and `ultracode`); otherwise Claude stops any background subagent/workflow it spawns after 10 minutes.
 - **Read-only task:** add `--tools Read,Glob,Grep`.
 - **Dynamic workflows (`ultracode`):**
   - Enable with `--effort ultracode` (accepted by the CLI even if omitted from `--help`).
-  - Always pass `--settings '{"env":{"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS":"0"}}'` in `-p` mode; otherwise background workflows are stopped after 10 minutes.
 - **Non-interactive lifecycle:** `-p` mode does not accept mid-run follow-up messages—stopping a run requires killing the process. Live transcripts are written under `~/.claude/projects/<repo-slug>/*.jsonl`.
 
 ## Codex (`codex exec`)
