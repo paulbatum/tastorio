@@ -17,6 +17,19 @@ Split work cleanly between local and the Fly.io Sprite:
 
 Sprites auto-sleep when idle ($0 idle burn) and wake in under a second on any `fly sprites exec` call.
 
+## Session start: sync check
+
+Before running builds, benchmarks, or delegating work on the Sprite, check whether local and Sprite are on the same commit:
+
+```sh
+git status -sb && git rev-parse --short HEAD
+fly sprites exec -- bash -c 'cd ~/tastorio && git fetch -q && git status -sb && git rev-parse --short HEAD'
+```
+
+- If the Sprite is clean and behind `origin/main`, fast-forward it (`git -C /home/sprite/tastorio pull --ff-only`) and rebuild (`cargo build --release`) if Rust sources changed.
+- If local has unpushed commits that the Sprite needs, ask the user before pushing (or transfer specific files if they don't want to push yet).
+- If the Sprite has uncommitted changes or unpushed commits, report them before pulling or overwriting.
+
 ## Invocation basics
 
 - **Sandbox:** run `fly` and `./scripts/sprite-install.py` with `BypassSandbox: true` (they need network access, `~/.fly`, `/mnt/c/...`, or `powershell.exe`).
