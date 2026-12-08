@@ -69,12 +69,13 @@ When hand-crafting saturates (e.g., 25+ minutes of gears, circuits, inserters, a
 ### Macro layout sizing from the same model
 `src/goals/gotlap/sizing.rs` evaluates the flow model at the post-power handoff for every capacity mix the seed's `Sites` (ore slots) and the steam engine's power allow: labs, red / green / engine assembler quotas, free-pool assemblers, iron and copper smelters. Each mix is installed at the handoff with its build costs paid, and each science or engine assembler starts once its recipe unlocks, gated both on lab time and on the packs the machines before it can make. The macro candidates are the mix with the best `h_flow` estimate and its best trade-offs along every axis: the best mix for each other value of each capacity axis, each axis's best alternative first, up to a fixed candidate budget. Coal loops follow from the burners' average fuel draw.
 
-## 6. Incremental Implementation Plan
+## 6. Open Gaps (Hand-Fed Planner)
 
-1. **Flow model (`src/flow.rs`):** Implement the prototype-driven BOM/tech graph and `h_flow(sim)` in pure Rust (no external solver dependencies). Validate accuracy and runtime (<50 µs/eval) against recorded `trace-diff` traces.
-2. **Anonymous assembler pool + `SetRecipe`:** Refactor `GotlapLayout` to provide anonymous assembler pads alongside labs and steel furnaces; add `SetRecipe` (including re-reciping empty crafters) and canonical multiset keys to the post-power micro domain.
-3. **On-demand `PlaceMachine`:** Replace `build_list` with capacity-bounded `PlaceMachine` guided by `h_flow`, keeping the previous planner as an incumbent during rollout.
-4. **Flow-derived sizing:** Derive the macro candidates' capacity bounds from the flow model (`src/goals/gotlap/sizing.rs`) and verify across `showcase`, `default`, and `stress50` with strict headless checks (`0` warnings, `0` errors).
+The four core layers (`src/flow.rs`, anonymous assembler pads + `SetRecipe`/re-reciping, on-demand `Invest`/`PlaceMachine`, and flow-derived sizing in `src/goals/gotlap/sizing.rs`) are live in GOTLAP. Remaining gaps before retiring the legacy macro layer:
+
+1. **Remove per-recipe assembler quotas:** Sharpen `h_flow`'s science-chain and unlock-gate modeling so every assembler pad can operate as pure free-pool rather than reserving `red`/`green`/`engine` quotas.
+2. **Retire the legacy macro incumbent:** Drop `service.rs` and `build_list` once Split 2 strictly dominates across the full corpus.
+3. **Full corpus verification:** Run `stress50` validation and archive a new GOTLAP snapshot in `history/gotlap/`.
 
 ## 7. Scaling Beyond Hand-Fed (Belts, Inserters & Cell Synthesis)
 
