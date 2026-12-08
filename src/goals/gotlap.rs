@@ -5,15 +5,13 @@ use super::{
 };
 use crate::{
     bench::{self, BenchConfig, SeedRun},
-    blocks::find_coal_loops,
     headless,
     search::{self, ScheduleDomain, SearchResult},
     sim::*,
-    sites::{extract_sites_with, footprint},
+    sites::extract_sites_with,
     types::*,
 };
 use anyhow::{Result, anyhow};
-use rustc_hash::FxHashSet;
 use serde_json::Value;
 use std::{collections::BTreeSet, fmt, sync::Arc};
 mod layout;
@@ -22,6 +20,7 @@ pub use service::Role;
 pub mod micro;
 pub mod post_micro;
 mod service;
+mod sizing;
 
 pub const VERIFY_TICKS: i64 = 216_000;
 pub const VERIFY_STALL_TICKS: i64 = 1200;
@@ -65,6 +64,8 @@ pub struct GotlapConfig {
     pub engine: usize,
     pub gear: usize,
     pub cable: usize,
+    /// Anonymous assembler pads: the per-recipe quotas above plus a free pool for any other assembler recipe.
+    pub assemblers: usize,
     pub steel_furnaces: usize,
     pub order: BuildOrder,
 }
@@ -77,6 +78,10 @@ impl fmt::Display for GotlapConfig {
         )?;
         if self.gear > 0 {
             write!(f, " gear={}", self.gear)?;
+        }
+        let quotas = self.red + self.green + self.engine + self.gear + self.cable;
+        if self.assemblers > quotas {
+            write!(f, " pool={}", self.assemblers - quotas)?;
         }
         Ok(())
     }
@@ -219,69 +224,6 @@ impl Progress {
         }
     }
 }
-fn candidates(sites: &Sites, map: &SeedMap, p: &Prototypes) -> Vec<GotlapConfig> {
-    let stone = sites.huge_rocks.iter().take(3).filter(|r| r.dist(sites.spawn) <= 65.).count() * 24
-        + map
-            .rocks
-            .iter()
-            .filter(|r| {
-                matches!(r.name.as_str(), "big-rock" | "big-sand-rock") && Point::new(r.x, r.y).dist(sites.spawn) <= 65.
-            })
-            .count()
-            .min(10)
-            * 19;
-    let mut result = vec![];
-    for (labs, green, red, iron, copper, loops) in [
-        (8, 4, 5, 12, 4, 2),
-        (10, 4, 5, 12, 4, 2),
-        (10, 5, 6, 14, 4, 3),
-        (12, 5, 5, 14, 4, 3),
-        (12, 5, 5, 16, 5, 3),
-    ] {
-        let iron = iron.min(sites.iron_slots.len());
-        let copper = copper.min(sites.copper_slots.len());
-        if iron < 4 || copper < 2 {
-            continue;
-        }
-        let stone_drills = if stone >= 220 { 0 } else { 2.min(sites.stone_slots.len()) };
-        let mut reserved = FxHashSet::default();
-        for s in sites.iron_slots[..iron]
-            .iter()
-            .chain(&sites.copper_slots[..copper])
-            .chain(&sites.stone_slots[..stone_drills])
-        {
-            reserved.extend(footprint(s.drill));
-            reserved.extend(footprint(s.furnace));
-        }
-        let loops = find_coal_loops(sites, map, p, 4, loops, &reserved).len();
-        if loops == 0 {
-            continue;
-        }
-        assert!(60. * labs as f64 + 77.5 * (red + green + 1) as f64 <= LOAD_LIMIT * 1800.);
-        for order in [BuildOrder::AmsFirst, BuildOrder::LabsFirst] {
-            let cfg = GotlapConfig {
-                iron,
-                copper,
-                loops,
-                stone_drills,
-                labs,
-                labs0: 2,
-                red,
-                green,
-                engine: 1,
-                gear: 0,
-                cable: 0,
-                steel_furnaces: 6,
-                order,
-            };
-            if !result.contains(&cfg) {
-                result.push(cfg);
-            }
-        }
-    }
-    result
-}
-
 fn execute_task<'a>(
     sim: &mut SimState<'a>,
     p: &Progress,
@@ -648,7 +590,7 @@ impl ScheduleDomain for Gotlap<'_> {
     }
 
     fn candidates(&self) -> Vec<GotlapConfig> {
-        candidates(&self.sites, self.seed_map, self.prototypes)
+        sizing::candidates(&self.sites, self.seed_map, self.prototypes)
     }
 
     fn build_layout(&self, cfg: &GotlapConfig) -> Result<GotlapLayout> {

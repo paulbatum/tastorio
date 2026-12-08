@@ -57,8 +57,8 @@ const INSERTER_COAL: i64 = 1;
 pub const MIN_CHEST_COAL: i64 = 20;
 const MAX_CHEST_COAL: i64 = 60;
 /// Iron smelters the opening builds at most; larger fields finish in their later Iron expansions.
-const OPENING_IRON: usize = 6;
-const OPENING_COPPER: usize = 2;
+pub(super) const OPENING_IRON: usize = 6;
+pub(super) const OPENING_COPPER: usize = 2;
 /// Trigger technologies Split 1 meets; their unlock ticks gate the post-power search's scheduled crafting.
 const TRIGGER_TECHS: [&str; 3] = ["steam-power", "electronics", RED];
 

@@ -133,7 +133,7 @@ fn try_layout(
     let source = power.first_pole(sites, p, &avoid)?;
     avoid.insert(Tile::containing(source.position));
     let builds = build_list(cfg);
-    let assemblers: usize = builds.iter().filter_map(|&b| super::assembler_count(b)).sum();
+    let assemblers = cfg.assemblers.max(builds.iter().filter_map(|&b| super::assembler_count(b)).sum());
     let mut kinds = vec![PadKind::Lab; cfg.labs];
     kinds.extend(std::iter::repeat_n(PadKind::Assembler, assemblers));
     let mut cell_avoid = avoid.clone();

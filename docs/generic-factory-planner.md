@@ -6,7 +6,7 @@ This document specifies how to generalize Tastorio's micro-action planner beyond
 
 The micro search engine in `src/micro.rs` is already goal-agnostic, but goal domains still constrain what it can discover in three places:
 
-1. **Permanent machine roles at layout time:** `FieldMachine` in `src/goals/gotlap/layout.rs` tags each assembler pad with a fixed `Role`, and `candidates()` in `src/goals/gotlap.rs` fixes how many of each role exist. The search cannot assign an assembler to an unconfigured intermediate (e.g., electronic circuits or inserters) or repurpose an idle assembler later in the run.
+1. **Permanent machine roles at layout time:** The legacy macro schedule tags each assembler it installs with a fixed `Role` from its config. The search cannot assign such an assembler to an unconfigured intermediate (e.g., electronic circuits or inserters) or repurpose it later in the run.
 2. **Hardcoded build order and recipe lists:** `build_list` in `src/goals/gotlap.rs` imposes the legacy macro planner's fixed expansion sequence (Split 2 only uses it to break ties between investments), and craft lists hardcode which items are hand-crafted vs. machine-crafted.
 3. **Investment-payoff horizon in beam search:** Building an assembler, lab, or smelter spends plates and crafting time immediately while paying back over the next 5–15 minutes. Without a heuristic that prices future throughput gains, a time-bucketed beam prunes investment branches before their payoff arrives.
 
@@ -42,7 +42,7 @@ The `MicroDomain` (`src/micro.rs`) action vocabulary is derived from the goal's 
 Because anonymous assemblers in the same cell are interchangeable, treating per-slot recipe permutations as distinct structural keys would explode the beam:
 
 - **Canonical placement order:** Always fill open slots of a given `kind` in layout order.
-- **Canonical recipe assignment:** Only offer `SetRecipe` on the first unassigned (or first empty) assembler in a cell. While `h_flow` is too coarse to tell science recipes apart, the config's per-recipe assembler counts act as capacity bounds: an idle assembler is set at once to the most critical unlocked recipe under its bound, with recipes `h_flow` rates better offered beside it.
+- **Canonical recipe assignment:** Only offer `SetRecipe` on the first unassigned (or first empty) assembler in a cell. While `h_flow` is too coarse to tell science recipes apart, the config's per-recipe assembler quotas act as capacity bounds: an idle assembler is set at once to the most critical unlocked recipe under its quota, with recipes `h_flow` rates better offered beside it. Assemblers beyond the quotas form a free pool that takes the recipe `h_flow` rates best (ranked by the total, then by its crafting term, so intermediates that relieve hand-crafting win even while research is the bottleneck).
 - **Multiset key:** In `MicroDomain::Key`, represent active assemblers by sorted recipe counts `(recipe_id, count)` rather than slot-indexed vectors.
 
 ## 5. Prototype-Driven Flow Lower Bound (`h_flow`)
@@ -67,14 +67,14 @@ For a given `SimState`, estimate the minimum remaining ticks across coupled bott
 When hand-crafting saturates (e.g., 25+ minutes of gears, circuits, inserters, and belts in a GOTLAP run), adding an assembler (or re-reciping an idle one) immediately reduces the `crafting` makespan term by far more than its ~7s craft + 22 iron cost. Investment branches therefore rank ahead of myopic non-investment branches inside the very next time bucket, so the beam discovers both *which* recipes to offload and *when* to pivot machines.
 
 ### Macro layout sizing from the same model
-Evaluating the flow model at `t = 0` for a seed's `Sites` (ore slots, power capacity, walk distances) produces a small set of Pareto-optimal layout capacity bounds (max labs, assemblers, smelters, coal loops, power chains), replacing static `candidates()` tables.
+`src/goals/gotlap/sizing.rs` evaluates the flow model at the post-power handoff for every capacity mix the seed's `Sites` (ore slots) and the steam engine's power allow: labs, red / green / engine assembler quotas, free-pool assemblers, iron and copper smelters. Each mix is installed at the handoff with its build costs paid, and each science or engine assembler starts once its recipe unlocks, gated both on lab time and on the packs the machines before it can make. The macro candidates are the mix with the best `h_flow` estimate and its best trade-offs along every axis: the best mix for each other value of each capacity axis, each axis's best alternative first, up to a fixed candidate budget. Coal loops follow from the burners' average fuel draw.
 
 ## 6. Incremental Implementation Plan
 
 1. **Flow model (`src/flow.rs`):** Implement the prototype-driven BOM/tech graph and `h_flow(sim)` in pure Rust (no external solver dependencies). Validate accuracy and runtime (<50 µs/eval) against recorded `trace-diff` traces.
 2. **Anonymous assembler pool + `SetRecipe`:** Refactor `GotlapLayout` to provide anonymous assembler pads alongside labs and steel furnaces; add `SetRecipe` (including re-reciping empty crafters) and canonical multiset keys to the post-power micro domain.
 3. **On-demand `PlaceMachine`:** Replace `build_list` with capacity-bounded `PlaceMachine` guided by `h_flow`, keeping the previous planner as an incumbent during rollout.
-4. **Flow-derived sizing:** Replace hardcoded `candidates()` tuples with flow-derived capacity bounds and verify across `showcase`, `default`, and `stress50` with strict headless checks (`0` warnings, `0` errors).
+4. **Flow-derived sizing:** Derive the macro candidates' capacity bounds from the flow model (`src/goals/gotlap/sizing.rs`) and verify across `showcase`, `default`, and `stress50` with strict headless checks (`0` warnings, `0` errors).
 
 ## 7. Scaling Beyond Hand-Fed (Belts, Inserters & Cell Synthesis)
 

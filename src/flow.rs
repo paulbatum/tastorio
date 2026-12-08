@@ -799,6 +799,11 @@ fn research_done(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams, labs: u16, ex
     done
 }
 
+/// Predicted completion tick of each technology (in [`FlowGraph::techs`] order) on `s`'s labs, with no labs added.
+pub fn tech_done(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> Vec<i64> {
+    research_done(g, s, p, s.labs, 0, 0)
+}
+
 struct CraftCtx<'a> {
     /// (recipe, free tick, runs/tick) of machines set to a recipe with work left.
     dedicated: &'a [(RecipeId, i64, f64)],

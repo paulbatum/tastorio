@@ -18,12 +18,22 @@ fn fixture() -> Option<&'static Fixture> {
             let p = Prototypes::shared().ok()?;
             let map = crate::sites::test_support::seed_map(346705522)?;
             let domain = Gotlap::new(&map, p);
-            let cfg =
-                domain.candidates().into_iter().find(|c| c.labs == 10 && c.red == 6 && c.order == BuildOrder::AmsFirst).expect("preset C");
+            let cfg = preset_c(domain.candidates()[0]);
             let layout = domain.build_layout(&cfg).expect("preset C layout");
             Some(Fixture { p, map, cfg, layout })
         })
         .as_ref()
+}
+
+/// A fixed mid-size factory ("preset C"): 10 labs, 6 red, 5 green and 1 engine assembler, 14 iron and 4 copper
+/// smelters, 3 coal loops, assemblers first.
+fn preset_c(base: GotlapConfig) -> GotlapConfig {
+    GotlapConfig { labs: 10, red: 6, green: 5, engine: 1, gear: 0, cable: 0, assemblers: 12, iron: 14, copper: 4, loops: 3, order: BuildOrder::AmsFirst, ..base }
+}
+
+/// The smallest factory of the same family: 8 labs, 5 red, 4 green, 12 iron, 4 copper, 2 loops, assemblers first.
+fn preset_a(base: GotlapConfig) -> GotlapConfig {
+    GotlapConfig { labs: 8, red: 5, green: 4, engine: 1, gear: 0, cable: 0, assemblers: 10, iron: 12, copper: 4, loops: 2, order: BuildOrder::AmsFirst, ..base }
 }
 
 impl Fixture {
@@ -66,30 +76,34 @@ fn candidates_and_build_orders() {
     let Some(f) = fixture() else { return };
     let domain = Gotlap::new(&f.map, f.p);
     let candidates = domain.candidates();
-    assert_eq!(candidates.len(), 10);
-    for pair in candidates.chunks_exact(2) {
-        assert_eq!((pair[0].order, pair[1].order), (BuildOrder::AmsFirst, BuildOrder::LabsFirst));
-        assert_eq!(build_list(&pair[0])[0], Build::Red(pair[0].red as u8));
-        assert_eq!(build_list(&pair[1])[0], Build::Labs(4));
-        for c in pair {
-            let mut counts = [c.labs0, 0, 0, 0, 6, 2, 1, 0];
-            for item in build_list(c) {
-                let (i, n) = match item {
-                    Build::Labs(n) => (0, n),
-                    Build::Red(n) => (1, n),
-                    Build::Green(n) => (2, n),
-                    Build::Engine(n) => (3, n),
-                    Build::Iron(n) => (4, n),
-                    Build::Copper(n) => (5, n),
-                    Build::Loop => (6, 1),
-                    Build::SteelRow => (7, 1),
-                    _ => panic!("unexpected expansion {item:?}"),
-                };
-                assert_ne!(n, 0);
-                counts[i] += n as usize;
-            }
-            assert_eq!(counts, [c.labs, c.red, c.green, c.engine, c.iron, c.copper, c.loops, 1]);
+    assert!((2..=10).contains(&candidates.len()), "{}", candidates.len());
+    // The flow model's best mix is searched with both build orders.
+    assert_eq!((candidates[0].order, candidates[1].order), (BuildOrder::LabsFirst, BuildOrder::AmsFirst));
+    assert_eq!(GotlapConfig { order: BuildOrder::LabsFirst, ..candidates[1] }, candidates[0]);
+    for c in &candidates {
+        assert!(domain.build_layout(c).is_ok(), "{c}");
+        assert!(c.assemblers >= c.red + c.green + c.engine, "{c}");
+        assert!(60. * c.labs as f64 + 77.5 * c.assemblers as f64 <= LOAD_LIMIT * 1800., "{c}");
+        assert!(c.iron <= f.layout.sites.iron_slots.len() && c.copper <= f.layout.sites.copper_slots.len());
+        let first = build_list(c)[0];
+        assert_eq!(first, if c.order == BuildOrder::AmsFirst { Build::Red(c.red as u8) } else { Build::Labs(4) });
+        let mut counts = [c.labs0, 0, 0, 0, 6, 2, 1, 0];
+        for item in build_list(c) {
+            let (i, n) = match item {
+                Build::Labs(n) => (0, n),
+                Build::Red(n) => (1, n),
+                Build::Green(n) => (2, n),
+                Build::Engine(n) => (3, n),
+                Build::Iron(n) => (4, n),
+                Build::Copper(n) => (5, n),
+                Build::Loop => (6, 1),
+                Build::SteelRow => (7, 1),
+                _ => panic!("unexpected expansion {item:?}"),
+            };
+            assert_ne!(n, 0);
+            counts[i] += n as usize;
         }
+        assert_eq!(counts, [c.labs, c.red, c.green, c.engine, c.iron, c.copper, c.loops, 1]);
     }
 }
 
@@ -123,7 +137,7 @@ fn opening_chops_remote_dead_trees_outside_poi_grid() {
     let Ok(p) = Prototypes::shared() else { return };
     let Some(map) = crate::sites::test_support::seed_map(1897342061) else { return };
     let domain = Gotlap::new(&map, p);
-    let cfg = domain.candidates()[0];
+    let cfg = preset_a(domain.candidates()[0]);
     let layout = domain.build_layout(&cfg).unwrap();
     let mut sim = SimState::new(&layout.route_cache, p, true, false);
     Gotlap::init_sim(&mut sim, &layout, &cfg);
@@ -298,7 +312,7 @@ fn search_estimate_matches_exact_replay() {
     let Some(f) = fixture() else { return };
     let domain = Gotlap::new(&f.map, f.p);
     let opts = SearchOptions { max_depth: 150, ..SearchOptions::new(4) };
-    let result = search::search_config(&domain, f.p, &domain.candidates()[0], &opts).expect("feasible schedule");
+    let result = search::search_config(&domain, f.p, &preset_a(f.cfg), &opts).expect("feasible schedule");
     let exact = search::exact_replay_ticks(&result, f.p).expect("exact replay");
     assert!((exact - result.est_ticks).abs() * 100 <= 2 * exact, "est {} vs exact {exact}", result.est_ticks);
 }
@@ -324,7 +338,7 @@ fn preset_c_service_layout_sweep() {
             continue;
         };
         let domain = Gotlap::new(&map, p);
-        let cfg = domain.candidates().into_iter().find(|c| c.red == 6 && c.order == BuildOrder::AmsFirst).unwrap();
+        let cfg = preset_c(domain.candidates()[0]);
         let layout = domain.build_layout(&cfg);
         println!("{seed}: {:?}", layout.as_ref().map(|_| ()));
         assert!(layout.is_ok(), "seed {seed}: {:?}", layout.err());

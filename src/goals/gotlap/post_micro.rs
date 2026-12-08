@@ -1876,8 +1876,12 @@ fn flow_state(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, g: &Flow
 /// Recipes [`GotlapPostAction::SetRecipe`] offers for one assembler.
 const SET_RECIPE_CHOICES: usize = 2;
 
-/// `candidates` (indices into [`PostData::assembler_recipes`]) for crafter `idx` with the flow estimate after each
-/// switch, best first (ties: most machine work left per assembler), and the estimate before.
+/// A flow estimate as `(total, crafting)`: the bottleneck first, then the hand + machine crafting term, so a recipe
+/// that relieves crafting ranks ahead even while another term (say, research) is the bottleneck.
+type FlowScore = (i64, i64);
+
+/// `candidates` (indices into [`PostData::assembler_recipes`]) for crafter `idx` with the flow score after each
+/// switch, best first (ties: most machine work left per assembler), and the score before.
 fn rank_recipes(
     sim: &SimState<'_>,
     l: &GotlapLayout,
@@ -1886,20 +1890,24 @@ fn rank_recipes(
     demand: &MachineDemand<'_>,
     idx: usize,
     candidates: &[usize],
-) -> (Vec<(i64, usize)>, i64) {
-    let Some(g) = d.flow.as_ref() else { return (Vec::new(), 0) };
+) -> (Vec<(FlowScore, usize)>, FlowScore) {
+    let Some(g) = d.flow.as_ref() else { return (Vec::new(), (0, 0)) };
     let base = flow_state(sim, l, cfg, g);
     if idx >= base.machines.len() || candidates.is_empty() {
-        return (Vec::new(), 0);
+        return (Vec::new(), (0, 0));
     }
     let params = crate::flow::FlowParams::default();
-    let before = crate::flow::h_flow(g, &base, &params).total;
-    let mut scored: Vec<(i64, i64, usize)> = candidates
+    let score = |s: &FlowState| {
+        let e = crate::flow::h_flow(g, s, &params);
+        (e.total, e.crafting)
+    };
+    let before = score(&base);
+    let mut scored: Vec<(FlowScore, i64, usize)> = candidates
         .iter()
         .map(|&k| {
             let mut s = base.clone();
             s.machines[idx].recipe = Some(d.assembler_recipes[k]);
-            (crate::flow::h_flow(g, &s, &params).total, -demand.work[k] / (assigned(sim, demand.names[k]) + 1), k)
+            (score(&s), -demand.work[k] / (assigned(sim, demand.names[k]) + 1), k)
         })
         .collect();
     scored.sort_unstable();
@@ -1928,10 +1936,11 @@ fn quota(cfg: &GotlapConfig, recipe: &str) -> i64 {
 
 /// [`GotlapPostAction::SetRecipe`] choices for the nearest cell's [`recipe_target`], among the assembler recipes that
 /// are unlocked on arrival and still have [`MIN_MACHINE_WORK`] of demand. The default is the most critical recipe
-/// still under its [`quota`]; recipes the flow estimate rates better than both the default and the assembler as it is
-/// are offered beside it (at most [`SET_RECIPE_CHOICES`] in all). With a default the choices are forced: an idle
-/// assembler never waits for its recipe. Without one, an assembler whose quota recipe is still locked keeps its pad;
-/// any other is offered only the recipes that lower the flow estimate.
+/// still under its [`quota`], or for a free-pool assembler (unassigned beyond those waiting for a locked quota
+/// recipe) the recipe the flow score rates best; recipes the flow score rates better than both the default and the
+/// assembler as it is are offered beside it (at most [`SET_RECIPE_CHOICES`] in all). With a default the choices are
+/// forced: an idle assembler never waits for its recipe. Without one, an unassigned assembler waits for its locked
+/// quota recipe, and an emptied one is offered only the recipes that improve its flow score.
 fn set_recipe_actions(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, d: &PostData<'_>, demand: &MachineDemand<'_>) -> (Vec<GotlapPostAction>, bool) {
     let pos = sim.pos;
     let Some((cell, idx)) = (0..l.cells.len())
@@ -1953,14 +1962,22 @@ fn set_recipe_actions(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, 
         .iter()
         .filter(|&&r| assigned(sim, r) < quota(cfg, r))
         .find_map(|&r| candidates.iter().copied().find(|&k| demand.names[k] == r));
-    let reserved = default.is_none()
-        && current.is_none()
-        && QUOTA_ORDER.iter().any(|&r| assigned(sim, r) < quota(cfg, r) && demand.names.iter().position(|&n| n == r).is_some_and(|k| demand.work[k] > 0));
-    if reserved {
+    // Unassigned assemblers wait for quota recipes that are still locked, one per missing quota assembler; any beyond
+    // those form the free pool.
+    let outstanding: i64 = QUOTA_ORDER
+        .iter()
+        .filter(|&&r| demand.names.iter().position(|&n| n == r).is_some_and(|k| demand.work[k] > 0))
+        .map(|&r| (quota(cfg, r) - assigned(sim, r)).max(0))
+        .sum();
+    let unassigned = factory(sim).crafters.iter().filter(|c| c.electric && c.recipe.is_none()).count() as i64;
+    let pool = current.is_none() && unassigned > outstanding;
+    if default.is_none() && current.is_none() && !pool {
         return (Vec::new(), false);
     }
     let (ranked, before) = rank_recipes(sim, l, cfg, d, demand, idx, &candidates);
-    let bar = default.and_then(|k| ranked.iter().find(|e| e.1 == k).map(|e| e.0)).unwrap_or(i64::MAX).min(before);
+    // A free-pool assembler takes the recipe the flow estimate rates best: it never idles for want of a recipe.
+    let default = default.or_else(|| if pool { ranked.first().map(|e| e.1) } else { None });
+    let bar = default.and_then(|k| ranked.iter().find(|e| e.1 == k).map(|e| e.0)).unwrap_or((i64::MAX, i64::MAX)).min(before);
     let mut picks: Vec<usize> = default.into_iter().collect();
     picks.extend(ranked.iter().filter(|e| e.0 < bar && Some(e.1) != default).map(|e| e.1));
     picks.truncate(SET_RECIPE_CHOICES);
@@ -2028,7 +2045,7 @@ fn remaining_build_items(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfi
     let smelters = cfg.iron.saturating_sub(sim.iron_smelters.len()) + cfg.copper.saturating_sub(sim.copper_smelters.len());
     let loops: usize = l.coal_loops.iter().skip(1 + f.extra_coal_loops.len()).map(|c| c.drills.len()).sum();
     let steel = if steel_crafters(sim).next().is_none() { l.steel_row.furnaces.len() } else { 0 };
-    let ams = (cfg.red + cfg.green + cfg.engine + cfg.gear + cfg.cable).saturating_sub(f.crafters.iter().filter(|c| c.electric).count());
+    let ams = l.pads(PadKind::Assembler).count().saturating_sub(f.crafters.iter().filter(|c| c.electric).count());
     let labs_left = cfg.labs.saturating_sub(labs(sim) as usize);
     let poles = (0..l.cells.len())
         .flat_map(|i| l.link_poles[i].iter().chain(&l.cells[i].poles))
@@ -2307,15 +2324,7 @@ impl<'p> MicroDomain for GotlapSplit2<'p> {
         layout: &'a PostLayout<'p>,
         cfg: &GotlapConfig,
     ) -> SimResult<Progress> {
-        let mut next = match execute(sim, state, *action, &layout.base, cfg, Some(&layout.data)) {
-            Ok(n) => n,
-            Err(e) => {
-                if std::env::var_os("GOTLAP_TRACE_FAIL").is_some() && matches!(action, GotlapPostAction::ServiceSmelters { .. }) {
-                    println!("FAIL {action} at {}: {e}", sim.tick);
-                }
-                return Err(e);
-            }
-        };
+        let mut next = execute(sim, state, *action, &layout.base, cfg, Some(&layout.data))?;
         super::finish_task(sim, &mut next);
         // Exact routing shifts timings slightly, so keep inventory slots spare for the replay.
         if let Some(limit) = sim.cfg.slot_limit
