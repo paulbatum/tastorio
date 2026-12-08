@@ -1372,11 +1372,30 @@ pub fn search_config<'d>(
     let expanded1: usize = runs.iter().map(|r| r.stats.expanded).sum();
     let mut seeds: Vec<_> = runs.into_iter().flat_map(|r| r.completions.into_iter().take(opts.frontier.max(1))).collect();
     seeds.sort_by_key(SeedState::tick);
-    // The post-power search is cheap but chaotic: search it from every frontier seed on its own.
-    let mut schedules: Vec<(i64, SearchResult<Gotlap<'d>>)> = seeds
+    // Split 1's exact replay can drift far from its search estimate, so everything after the handoff is searched from
+    // the exactly replayed handoff (seeds whose Split 1 does not replay are dropped): otherwise post-power plans are
+    // made for a state the joined schedule never reaches.
+    let handoffs: Vec<_> = seeds
         .par_iter()
-        .filter_map(|seed| {
-            let start = vec![(seed.sim.clone_with(Some(false)), seed.state.clone())];
+        .enumerate()
+        .filter_map(|(i, seed)| {
+            let (sim, mut state) = exact_handoff(&ml.base, cfg, prototypes, &seed.history)?;
+            if std::env::var_os("GOTLAP_DEBUG").is_some() {
+                let held = |s: &SimState<'_>| ["iron-plate", "copper-plate", "coal", "stone"].map(|i| s.inv.get(i));
+                println!("    handoff {cfg}: search {} {:?} exact {} {:?}", seed.tick(), held(&seed.sim), sim.tick, held(&sim));
+            }
+            state.post.seed = i as u8;
+            Some(SeedState::new(sim, state))
+        })
+        .collect();
+    // The legacy post-power search is cheap but chaotic: search it from every frontier seed on its own.
+    let mut schedules: Vec<(i64, SearchResult<Gotlap<'d>>)> = handoffs
+        .par_iter()
+        .filter_map(|h| {
+            let seed = &seeds[h.state.post.seed as usize];
+            let mut state = h.state.clone();
+            state.post = Default::default();
+            let start = vec![(h.sim.clone_with(Some(false)), state)];
             let (_, tasks, est_ticks, expanded) = search::beam_search_from_indexed::<Gotlap>(start, &ml.base, cfg, &opts.post)?;
             let mut all: Vec<super::Task> = seed.history.iter().map(|&a| super::Task::Micro(a)).collect();
             all.extend(tasks);
@@ -1392,18 +1411,8 @@ pub fn search_config<'d>(
         })
         .collect();
     // Split 2 on the micro engine from the whole frontier; each completion remembers its Split-1 seed.
-    // Split 1's exact replay can drift far from its search estimate, so Split 2 starts from the exactly replayed
-    // handoff (seeds whose Split 1 does not replay are dropped).
     let pl = PostLayout::new(layout.clone(), prototypes);
-    let post_seeds: Vec<_> = seeds
-        .par_iter()
-        .enumerate()
-        .filter_map(|(i, seed)| {
-            let (sim, mut state) = exact_handoff(&ml.base, cfg, prototypes, &seed.history)?;
-            state.post.seed = i as u8;
-            Some(SeedState::new(sim, state))
-        })
-        .collect();
+    let post_seeds = handoffs;
     // Seeds crowd each other out of a shared beam, so each gets its own.
     let started2 = std::time::Instant::now();
     let runs2: Vec<_> = post_seeds.into_par_iter().map(|seed| post_micro::search(vec![seed], &pl, cfg, &opts.split2, shared2)).collect();
