@@ -562,9 +562,17 @@ impl<'a> SimState<'a> {
     /// them up (`refuel_coal` per drill, 3/5 of it per furnace). Takes plates at reach entry. Never fetches coal or
     /// waits. Returns (plates taken, smelters refuelled).
     pub fn service_smelters_now(&mut self, metal: Metal, refuel_coal: i64, reserve_coal: i64) -> SimResult<(i64, usize)> {
+        self.service_smelters_within(metal, refuel_coal, reserve_coal, LOW_FUEL_TICKS, 1)
+    }
+
+    /// [`Self::service_smelters_now`] that tops up burners with less than `low_ticks` of fuel left and visits a smelter
+    /// for plates only once at least `min_take` are ready. Never fetches coal or waits.
+    pub fn service_smelters_within(
+        &mut self, metal: Metal, refuel_coal: i64, reserve_coal: i64, low_ticks: i64, min_take: i64,
+    ) -> SimResult<(i64, usize)> {
         let (mut plates, mut refuelled) = (0, 0);
         for i in 0..self.smelters(metal).len() {
-            let (taken, fuelled) = self.service_smelter_now(metal, i, refuel_coal, reserve_coal)?;
+            let (taken, fuelled) = self.service_smelter_now(metal, i, refuel_coal, reserve_coal, low_ticks, min_take)?;
             plates += taken;
             refuelled += fuelled as usize;
         }
@@ -590,20 +598,20 @@ impl<'a> SimState<'a> {
     }
 
     /// Coal (drill, furnace) a service visit would put into smelter `i` now.
-    pub(super) fn service_refuel_plan(&self, metal: Metal, i: usize, refuel_coal: i64, reserve_coal: i64) -> (i64, i64) {
+    pub(super) fn service_refuel_plan(&self, metal: Metal, i: usize, refuel_coal: i64, reserve_coal: i64, low_ticks: i64) -> (i64, i64) {
         if refuel_coal <= 0 {
             return (0, 0);
         }
         let (sm, tick) = (&self.smelters(metal)[i], self.tick);
         let mut drill = 0;
-        if sm.has_drill && sm.drill_fuel_until - tick < LOW_FUEL_TICKS {
+        if sm.has_drill && sm.drill_fuel_until - tick < low_ticks {
             drill = refuel_coal.min(sm.fuel_room(Burner::Drill));
             if sm.check_fuel_put(Burner::Drill, tick, "coal", drill).is_err() {
                 drill = 0;
             }
         }
         let mut furnace = 0;
-        if sm.furnace_fuel_until - tick < LOW_FUEL_TICKS {
+        if sm.furnace_fuel_until - tick < low_ticks {
             furnace = ((3 * refuel_coal + 4) / 5).min(sm.fuel_room(Burner::Furnace));
             if sm.check_fuel_put(Burner::Furnace, tick, "coal", furnace).is_err() {
                 furnace = 0;
@@ -612,12 +620,14 @@ impl<'a> SimState<'a> {
         if self.inv.get("coal") - reserve_coal < drill + furnace { (0, 0) } else { (drill, furnace) }
     }
 
-    pub(super) fn service_smelter_now(&mut self, metal: Metal, i: usize, refuel_coal: i64, reserve_coal: i64) -> SimResult<(i64, bool)> {
+    pub(super) fn service_smelter_now(
+        &mut self, metal: Metal, i: usize, refuel_coal: i64, reserve_coal: i64, low_ticks: i64, min_take: i64,
+    ) -> SimResult<(i64, bool)> {
         let item = metal.plate();
         let tick = self.tick;
         let ready = self.smelters_mut(metal)[i].available(tick);
-        let (drill_coal, furnace_coal) = self.service_refuel_plan(metal, i, refuel_coal, reserve_coal);
-        if ready < 1 && drill_coal + furnace_coal == 0 {
+        let (drill_coal, furnace_coal) = self.service_refuel_plan(metal, i, refuel_coal, reserve_coal, low_ticks);
+        if ready < min_take.max(1) && drill_coal + furnace_coal == 0 {
             return Ok((0, false));
         }
         let slot = self.smelters(metal)[i].slot.clone();
@@ -680,6 +690,22 @@ impl<'a> SimState<'a> {
             }
             sat[l] = stock;
         }
+    }
+
+    /// Coal loops built so far (the primary loop and any extra ones).
+    pub fn coal_loops_built(&self) -> usize {
+        if self.coal_state.is_none() { 0 } else { 1 + self.extra_loop_count() }
+    }
+
+    /// Coal ready to take from coal loop `loop_idx` (0 = the primary loop) now.
+    pub fn coal_loop_stock(&self, loop_idx: usize) -> i64 {
+        self.coal_loop_stock_at(loop_idx, self.tick)
+    }
+
+    /// Coal coal loop `loop_idx` (0 = the primary loop) will hold at tick `t` if nothing is taken before then.
+    pub fn coal_loop_stock_at(&self, loop_idx: usize, t: i64) -> i64 {
+        let Some(cs) = self.coal_loop_state(loop_idx) else { return 0 };
+        (0..cs.coal_loop.drills.len()).map(|i| self.loop_stock_at(loop_idx, i, t)).sum()
     }
 
     /// Take ready coal from coal loop `loop_idx` (0 = the primary loop) if it holds a batch; never waits.

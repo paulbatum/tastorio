@@ -6,7 +6,7 @@ use crate::sites::dist;
 use crate::types::Tile;
 
 pub(super) const RED: &str = "automation-science-pack";
-const GREEN: &str = "logistic-science-pack";
+pub(super) const GREEN: &str = "logistic-science-pack";
 pub(super) const RESEARCH: [&str; 7] = ["automation", GREEN, "steel-processing", "logistics", "engine", "logistics-2", "railway"];
 
 fn factory<'s, 'a>(sim: &'s SimState<'a>) -> &'s Factory<'a> {
@@ -32,7 +32,7 @@ pub(super) fn pole_built(sim: &SimState, pos: crate::types::Point) -> bool {
     sim.built.binary_search(&Tile::containing(pos)).is_ok()
 }
 
-fn pole_count(sim: &SimState, l: &GotlapLayout, cells: &[usize]) -> i64 {
+pub(super) fn pole_count(sim: &SimState, l: &GotlapLayout, cells: &[usize]) -> i64 {
     cells.iter().flat_map(|&i| l.link_poles[i].iter().chain(&l.cells[i].poles)).filter(|p| !pole_built(sim, p.position)).count() as i64
 }
 
@@ -146,7 +146,7 @@ fn build_power(sim: &mut SimState, p: &mut Progress, l: &GotlapLayout, cfg: &Got
     Ok(())
 }
 
-fn recipe(role: Role) -> &'static str {
+pub(super) fn recipe(role: Role) -> &'static str {
     match role {
         Role::Red => RED,
         Role::Green => GREEN,
@@ -360,7 +360,7 @@ fn finish(sim: &mut SimState, p: &mut Progress, l: &GotlapLayout) -> SimResult<(
     Ok(())
 }
 
-fn top_up_goal(sim: &SimState, h: i64) -> i64 {
+pub(super) fn top_up_goal(sim: &SimState, h: i64) -> i64 {
     let power = factory(sim).power.as_ref().unwrap();
     (((h + 7200) as f64 * power.load_kw / 60. - power.power_margin_kj()) / COAL_KJ_LO).ceil().max(0.) as i64
 }
@@ -476,7 +476,7 @@ fn service_queue(sim: &mut SimState, p: &mut Progress, h: i64) -> SimResult<()> 
 
 // Bound unfinished science work by a short service horizon. Take-all may collect
 // early output from the entire previous load, delaying the next guaranteed take.
-fn service_room(c: &crate::sim::Crafter, now: i64) -> i64 {
+pub(super) fn service_room(c: &crate::sim::Crafter, now: i64) -> i64 {
     let room = c.max_load(now);
     if matches!(c.role, "red" | "green") && c.craft_ticks > 0 {
         room.min((5400 / c.craft_ticks + 1 - (c.loaded - c.done(now))).max(0))
@@ -647,7 +647,7 @@ fn cycle(sim: &mut SimState, p: &mut Progress, l: &GotlapLayout, h: i64) -> SimR
 
 pub(super) fn execute<'a>(sim: &mut SimState<'a>, p: &mut Progress, task: Task, l: &'a GotlapLayout, cfg: &GotlapConfig) -> SimResult<()> {
     match task {
-        Task::Open(_) | Task::Micro(_) => unreachable!(),
+        Task::Open(_) | Task::Micro(_) | Task::PostMicro(_) => unreachable!(),
         Task::BuildPower => build_power(sim, p, l, cfg),
         Task::LoadAutomation => {
             sim.wait_for_item(RED, 10)?;

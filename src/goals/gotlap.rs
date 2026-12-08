@@ -19,6 +19,7 @@ use std::{collections::BTreeSet, fmt, sync::Arc};
 mod layout;
 pub use layout::{FieldMachine, GotlapLayout, Role, TourStop, build_layout};
 pub mod micro;
+pub mod post_micro;
 mod service;
 
 pub const VERIFY_TICKS: i64 = 216_000;
@@ -130,6 +131,8 @@ pub enum Task {
     Open(OpeningTask),
     /// A Split-1 micro action (`micro::GotlapSplit1`).
     Micro(micro::GotlapMicroAction),
+    /// A Split-2 (post-power) micro action (`post_micro::GotlapSplit2`).
+    PostMicro(post_micro::GotlapPostAction),
     BuildPower,
     LoadAutomation,
     HandRed { batch: i64 },
@@ -143,6 +146,7 @@ impl fmt::Display for Task {
         match self {
             Self::Open(t) => write!(f, "{t}"),
             Self::Micro(a) => write!(f, "{a}"),
+            Self::PostMicro(a) => write!(f, "{a}"),
             Self::HandRed { batch } => write!(f, "HandRed(batch={batch})"),
             Self::Cycle { h } => write!(f, "Cycle(h={h:?})"),
             _ => write!(f, "{self:?}()"),
@@ -153,6 +157,7 @@ impl fmt::Display for Task {
 pub struct Progress {
     pub open: OpeningProgress,
     pub micro: micro::MicroProgress,
+    pub post: post_micro::PostProgress,
     pub power: bool,
     pub automation_loaded: bool,
     pub next_build: usize,
@@ -280,6 +285,7 @@ fn execute_task<'a>(
     match task {
         Task::Open(t) => opening::execute_open(sim, &mut next.open, t, &layout.base, &layout.coal_loops[0])?,
         Task::Micro(a) => next = micro::execute(sim, p, a, layout, cfg, None)?,
+        Task::PostMicro(a) => next = post_micro::execute(sim, p, a, layout, cfg, None)?,
         _ => service::execute(sim, &mut next, task, layout, cfg)?,
     }
     finish_task(sim, &mut next);
@@ -295,7 +301,7 @@ fn finish_task(sim: &mut SimState, next: &mut Progress) {
     }
 }
 /// Plate and hand-crafting cost of an expansion, excluding the poles shared by a cell.
-fn build_cost(b: Build, l: &GotlapLayout) -> (i64, i64, i64) {
+pub(super) fn build_cost(b: Build, l: &GotlapLayout) -> (i64, i64, i64) {
     let (i, c, t, n) = match b {
         Build::Labs(n) => (36, 15, 1330, n),
         Build::Red(n) | Build::Green(n) | Build::Engine(n) | Build::Gear(n) | Build::Cable(n) => (22, 5, 419, n),
