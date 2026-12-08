@@ -333,6 +333,11 @@ impl Smelter {
             self.hand_hi_since = now - SAFETY;
         }
         self.hand_hi_left += count;
+        if self.extra_ore == 0 {
+            // `acc` was drill-limited progress, but the real furnace may still be waiting for the drill's ore. Its next
+            // plate is surely done by the earlier of a full smelt of this ore and the drill-limited plate.
+            self.acc = (self.acc - (SMELT_TICKS_DRILL - SMELT_TICKS_ORE)).max(0);
+        }
         self.extra_ore += count;
         self.hand_ore_put += count;
         self.refresh_buffer();

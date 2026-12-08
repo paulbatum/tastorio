@@ -1909,7 +1909,7 @@ mod tests {
         cfg: &ScheduleConfig,
         n: usize,
     ) -> Vec<SeedState<'static, MicroProgress, SteelAxeMicroAction>> {
-        let mut opts = HybridOptions::new(5).split1;
+        let mut opts = HybridOptions::new(6).split1;
         opts.max_completions = n;
         let seed = SeedState::new(init_sim(layout, p, false, true), MicroProgress::default());
         time_beam_search::<SteelAxeSplit1>(vec![seed], layout, cfg, &opts).completions
@@ -2014,7 +2014,7 @@ mod tests {
         let (cfg, layout) = first_layout(p, &map, &sites);
         let layout = leak(layout);
         let seeds = split1_completions(p, layout, &cfg, 2);
-        let mut opts = HybridOptions::new(5).split2;
+        let mut opts = HybridOptions::new(6).split2;
         opts.max_completions = 1;
         let res = time_beam_search::<SteelAxeSplit2>(seeds, layout, &cfg, &opts);
         let Some(best) = res.completions.first() else { panic!("no Split-2 completion: {:?}", res.stats) };
@@ -2043,7 +2043,7 @@ mod tests {
         let Some((p, map, _)) = corpus(seed) else { return };
         let steel = SteelAxe::new(&map, p);
         let cfg = steel.candidates()[0];
-        let mut opts = HybridOptions::new(5);
+        let mut opts = HybridOptions::new(6);
         opts.frontier = 2;
         opts.split2.max_completions = 1;
         let (schedules, runs) = search_config_micro(&steel, p, &cfg, &opts, None).unwrap();

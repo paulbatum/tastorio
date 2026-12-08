@@ -1694,7 +1694,7 @@ mod tests {
         let (Ok(p), true) = (Prototypes::shared(), path.exists()) else { return };
         let seed_map = crate::bench::cached_seed_map(seed, None).unwrap();
         let steel = SteelAxe::new(&seed_map, p);
-        let mut opts = HybridOptions::new(5);
+        let mut opts = HybridOptions::new(6);
         opts.frontier = 2;
         opts.split2.max_completions = 1;
         let (schedules, _) = search_config_micro(&steel, p, &steel.candidates()[0], &opts, None).unwrap();

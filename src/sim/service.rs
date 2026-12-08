@@ -655,6 +655,11 @@ impl<'a> SimState<'a> {
         self.put(slot.furnace, "coal", furnace_coal, "fuel", "Refuel furnace")?;
         let (tick, restart, margin) = (self.tick, self.cfg.runner_bounds, self.restart_margin());
         let sm = &mut self.smelters_mut(metal)[i];
+        if drill_coal + furnace_coal > 0 {
+            // Each burner gets its own coal here, so a furnace that mirrored the drill's clock keeps its own from now
+            // on: otherwise the drill's refuel would also extend the furnace's clock.
+            sm.furnace_tracked = true;
+        }
         if drill_coal > 0 {
             if restart {
                 sm.restart_drill_if_dry(tick, margin);

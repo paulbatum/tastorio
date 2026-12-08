@@ -133,6 +133,20 @@ fn smelter_hand_fed_ore_smelts_faster_then_falls_back() {
 }
 
 #[test]
+fn hand_fed_ore_does_not_inherit_drill_progress() {
+    // Drill-limited progress is not ore in the furnace: the next plate comes after a full smelt of the hand-fed ore
+    // or at the drill-limited plate, whichever is first.
+    for put in [30, 100] {
+        let mut sm = smelter(100_000);
+        assert_eq!(sm.available(put), 0);
+        sm.put_ore(put, 1);
+        let first = put + SMELT_TICKS_ORE.min(SMELT_TICKS_DRILL - put);
+        assert_eq!(sm.available(first - 1), 0, "put at {put}");
+        assert_eq!(sm.available(first), 1, "put at {put}");
+    }
+}
+
+#[test]
 fn drain_keeps_only_hand_ore_that_is_surely_unsmelted() {
     // The conservative fuel clock says this furnace ran dry before the ore went in, but a real furnace burns only
     // while working and may have smelted it: taking every plate drops ore that could already be plates.
@@ -689,6 +703,24 @@ fn split_refuel_walks_when_only_the_furnace_is_in_reach() {
     assert_eq!(s.pos, slot.stand);
     assert_eq!(s.steps[0].kind, StepKind::Walk);
     assert!(s.steps.iter().any(|step| step.kind == StepKind::Put && step.x == Some(slot.drill.x)));
+}
+
+#[test]
+fn service_refuel_does_not_credit_drill_coal_to_a_mirrored_furnace() {
+    // A paired smelter's furnace mirrors the drill's fuel clock until a service visit fuels the two burners apart.
+    let Some(f) = fixture() else { return };
+    let mut s = f.reach_state(&[]);
+    s.cfg = SimConfig::GOTLAP;
+    let slot = DrillFurnaceSlot { drill: pt(40.5, -1.5), furnace: pt(40.5, 0.5), direction: Direction::South, stand: pt(40.5, 2.5), distance: 0.0 };
+    s.iron_smelters.push(Smelter::new(slot, "iron-plate", 0, 3000));
+    s.wait(1000, "");
+    s.inv.set("coal", 20);
+    assert_eq!(s.service_smelters_within(Metal::Iron, 10, 0, LOW_FUEL_TICKS, 1).unwrap().1, 1);
+    let sm = &s.iron_smelters[0];
+    assert!(sm.furnace_tracked);
+    assert_eq!(sm.drill_fuel_until, 3000 + 10 * FUEL_TICKS_COAL);
+    assert_eq!(sm.furnace_fuel_until, 3000 + 6 * FUEL_TICKS_FURNACE_COAL);
+    assert_eq!(sm.fuel_until, sm.furnace_fuel_until);
 }
 
 #[test]
