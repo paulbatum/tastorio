@@ -1,0 +1,77 @@
+# Generic Factory Planner (Prototype-Driven Machine Pool + Flow Heuristic)
+
+This document specifies how to generalize Tastorio's micro-action planner beyond fixed machine roles, hardcoded build orders, and static factory-sizing tables. The objective is for machine counts, recipe assignments (including gears, cables, circuits, inserters, belts, science, and re-reciping idle assemblers), and build ordering to emerge directly from Factorio's `Prototypes` and the goal's Bill of Materials.
+
+## 1. Current Structural Limits
+
+The micro search engine in `src/micro.rs` is already goal-agnostic, but goal domains still constrain what it can discover in three places:
+
+1. **Permanent machine roles at layout time:** `FieldMachine` in `src/goals/gotlap/layout.rs` tags each assembler pad with a fixed `Role`, and `candidates()` in `src/goals/gotlap.rs` fixes how many of each role exist. The search cannot assign an assembler to an unconfigured intermediate (e.g., electronic circuits or inserters) or repurpose an idle assembler later in the run.
+2. **Hardcoded build order and recipe lists:** `build_list` in `src/goals/gotlap.rs` imposes a fixed expansion sequence, and craft lists hardcode which items are hand-crafted vs. machine-crafted.
+3. **Investment-payoff horizon in beam search:** Building an assembler, lab, or smelter spends plates and crafting time immediately while paying back over the next 5–15 minutes. Without a heuristic that prices future throughput gains, a time-bucketed beam prunes investment branches before their payoff arrives.
+
+## 2. Prototype-Driven Goal & BOM Graph
+
+A goal is specified declaratively by its terminal requirements (items to craft/place, technologies to research, entities to build) rather than an imperative build script.
+
+- **Recursive BOM + tech graph:** Extend `BillOfMaterials` (`src/micro.rs`) with a goal-scoped graph builder over `Prototypes` (`src/prototypes.rs`) that computes:
+  - The closed set of reachable items and recipes required by the goal and its prerequisite technologies.
+  - For each recipe: ingredients, product yield, nominal energy, unlock technology, and eligible crafters (character hand-craft, `stone-furnace`, `assembling-machine-1`).
+  - Technology dependency DAG and science-pack bills.
+- **No hand-authored recipe split:** Every unlocked recipe in the graph is eligible for hand-crafting (if hand-craftable) and/or machine-crafting (if its category matches an unlocked machine).
+
+## 3. Anonymous Machine-Pool Layout
+
+Decouple physical siting from recipe assignment:
+
+- **Anonymous powered slots:** Layout reserves pools of generic pads by entity class — assembler pads, lab pads, stone-furnace pads, ore smelter slots, and coal loops — wired into reachable `MachineCell`s without binding a `Role` to each pad.
+- **Capacity-bounded siting:** Site up to a seed-feasible upper bound per entity class (constrained by steam power capacity, ore patch slots, and walkable routing). Unused pads cost nothing during execution; the planner builds only as many machines as it chooses to place.
+- **Preserved simulator invariants:** All placements continue to use `SimState::place_crafter`, `SimState::set_crafter_recipe`, `SimState::load_crafter`, `SimState::place_lab`, and `PowerState` (`src/sim/factory.rs`), keeping invariants I1–I6 intact.
+
+## 4. Generic Micro Actions & Symmetry Breaking
+
+The `MicroDomain` (`src/micro.rs`) action vocabulary is derived from the goal's BOM graph and anonymous layout pools:
+
+- **`Craft { recipe, count }`:** Zero-time non-blocking hand-craft for any unlocked hand-craftable BOM recipe, using canonical craft-before-act ordering and a horizon-bounded craft queue.
+- **`PlaceMachine { kind }`:** Non-blocking placement of the next open slot of `kind` (`Assembler`, `Lab`, `Furnace`, `IronSmelter`, `CopperSmelter`, `CoalLoop`, `StoneDrill`) once required items, poles, and fuel are ready by reach entry.
+- **`SetRecipe { machine_idx, recipe }`:** Assigns or switches an empty electric crafter (`loaded * product.1 == credited`) to any unlocked BOM recipe via `SimState::set_crafter_recipe`. This naturally allows idle assemblers (e.g., red science assemblers after red demand is met) to pivot to gears, circuits, inserters, belts, or engines without building extra machines.
+- **Targeted non-blocking servicing:** `ServiceCrafters`, `LoadLabs`, `ServiceSmelters`, `HarvestCoalLoop`, `HarvestStoneDrills`, `RefuelPower`, and `WaitNextEvent` — zero hidden waits, event-relative wait recomputation during exact replay.
+
+### Canonicalization (Symmetry Breaking)
+
+Because anonymous assemblers in the same cell are interchangeable, treating per-slot recipe permutations as distinct structural keys would explode the beam:
+
+- **Canonical placement order:** Always fill open slots of a given `kind` in layout order.
+- **Canonical recipe assignment:** Only offer `SetRecipe` on the first unassigned (or first empty) assembler in a cell.
+- **Multiset key:** In `MicroDomain::Key`, represent active assemblers by sorted recipe counts `(recipe_id, count)` rather than slot-indexed vectors.
+
+## 5. Prototype-Driven Flow Lower Bound (`h_flow`)
+
+To guide the beam across multi-minute investment horizons without hand-tuned priority rules, introduce a pure-Rust continuous flow / makespan estimator (`src/flow.rs`) evaluated inside `MicroDomain::heuristic`:
+
+### Model inputs (read directly from `SimState` + `Prototypes`)
+- Remaining item and science-pack demand (subtracting held inventory, pending hand-crafts, in-flight crafter runs, and lab stocks).
+- Current installed capacity: 1× character hand-craft rate, active assemblers by recipe (plus idle/re-recipable assemblers), active labs, active iron/copper smelters, coal loops, and remaining power headroom.
+- Per-entity build costs (plates + hand-craft ticks) and a calibrated logistics/service tax per active machine (bootstrapped from `trace-diff` measurements).
+
+### Makespan estimation
+For a given `SimState`, estimate the minimum remaining ticks across coupled bottlenecks:
+
+1. **Research chain:** Remaining tech-tree pack durations divided by lab capacity (accounting for tech-unlock precedence and mixed-pack gates).
+2. **Crafting throughput (hand + machines):** Total remaining craft-seconds across all BOM recipes. Assign machine-only recipes to machines; split dual-eligible recipes (gears, cables, circuits, inserters, belts, science) optimally between the character's 1× queue and installed + optionally built assemblers (charging each added assembler its plate/craft build cost and service tax).
+3. **Resource supply (iron, copper, steel, coal):** Smooth ramp lower bound from current smelter counts and remaining layout slot capacity, including fuel debt up to each machine's `fuel_until`.
+
+`h_flow` returns the bottleneck makespan `max(research, crafting, iron, copper, steel)` plus any mandatory unlock-gate latencies.
+
+### Why this discovers assemblers automatically
+When hand-crafting saturates (e.g., 25+ minutes of gears, circuits, inserters, and belts in a GOTLAP run), adding an assembler (or re-reciping an idle one) immediately reduces the `crafting` makespan term by far more than its ~7s craft + 22 iron cost. Investment branches therefore rank ahead of myopic non-investment branches inside the very next time bucket, so the beam discovers both *which* recipes to offload and *when* to pivot machines.
+
+### Macro layout sizing from the same model
+Evaluating the flow model at `t = 0` for a seed's `Sites` (ore slots, power capacity, walk distances) produces a small set of Pareto-optimal layout capacity bounds (max labs, assemblers, smelters, coal loops, power chains), replacing static `candidates()` tables.
+
+## 6. Incremental Implementation Plan
+
+1. **Flow model (`src/flow.rs`):** Implement the prototype-driven BOM/tech graph and `h_flow(sim)` in pure Rust (no external solver dependencies). Validate accuracy and runtime (<50 µs/eval) against recorded `trace-diff` traces.
+2. **Anonymous assembler pool + `SetRecipe`:** Refactor `GotlapLayout` to provide anonymous assembler pads alongside labs and steel furnaces; add `SetRecipe` (including re-reciping empty crafters) and canonical multiset keys to the post-power micro domain.
+3. **On-demand `PlaceMachine`:** Replace `build_list` with capacity-bounded `PlaceMachine` guided by `h_flow`, keeping the previous planner as an incumbent during rollout.
+4. **Flow-derived sizing:** Replace hardcoded `candidates()` tuples with flow-derived capacity bounds and verify across `showcase`, `default`, and `stress50` with strict headless checks (`0` warnings, `0` errors).

@@ -6,6 +6,7 @@ A single Rust crate (`src/`, one `tastorio` binary; `./target/release/tastorio -
 - [docs/headless.md](docs/headless.md) — The locked Factorio resources (`tastorio resources`), running headless Factorio, the seed inspector, and how to control a character with no player. Read before writing mods or code that runs the game.
 - [docs/tastorio.md](docs/tastorio.md) — The crate's modules: prototype lookups, the TAS plan IR, the offline validator, sites and blocks, the goal-agnostic sim and schedule search, goals such as Steel Axe%, exporting plans to runner mods, benchmarking by goal, and trace diffs. Read before writing, checking, or running plans.
 - [docs/gotlap.md](docs/gotlap.md) — Read before working on the GOTLAP goal. Covers the production model, simulation margins, rail geometry, and headless calibration.
+- [docs/generic-factory-planner.md](docs/generic-factory-planner.md) — Design for generalizing the micro planner with anonymous machine pools, `SetRecipe` / re-reciping, and a prototype-driven flow heuristic (`h_flow`) to replace hardcoded roles, build orders, and sizing tables.
 
 ## Workflow notes
 
