@@ -99,6 +99,16 @@ const CIRCUIT: usize = 9;
 const RAIL: usize = 10;
 const LOCO: usize = 11;
 
+/// GOTLAP for [`crate::flow`]: the locomotive and its two rails, plates and gathered items as raw supply, and the
+/// entities the factory is built from.
+pub const FLOW_GOAL: crate::flow::FlowGoal<'static> = crate::flow::FlowGoal {
+    items: &[("locomotive", 1), ("rail", 2)],
+    techs: &[],
+    raw: &["iron-plate", "copper-plate", "stone", "coal", "wood"],
+    machines: &["assembling-machine-1", "stone-furnace"],
+    investments: &["assembling-machine-1", "lab", "stone-furnace", "burner-mining-drill", "small-electric-pole"],
+};
+
 /// Recipes whose research unlock is a decision point.
 const UNLOCKS: [&str; 5] = ["assembling-machine-1", GREEN, "steel-plate", "engine-unit", "rail"];
 

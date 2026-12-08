@@ -5,6 +5,7 @@ pub mod types;
 pub mod bench;
 pub mod blocks;
 pub mod exporter;
+pub mod flow;
 pub mod goals;
 pub mod headless;
 pub mod history;
