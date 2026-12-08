@@ -1315,7 +1315,7 @@ impl HybridOptions {
         split1.max_tick = 90_000;
         split1.max_expansions = 400_000;
         let post = SearchOptions { max_depth: 150, finalists: 8, log_layouts: true, verbose, ..SearchOptions::new(beam_width) };
-        let split2 = super::post_micro::options(beam_width.max(4) * 2);
+        let split2 = super::post_micro::options(beam_width.max(4) * 3 / 5);
         Self { split1, split2, post, frontier: 4 }
     }
 }
@@ -1327,6 +1327,8 @@ pub struct ConfigRun<'d> {
     pub schedules: Vec<(i64, SearchResult<Gotlap<'d>>)>,
     pub split1_expanded: usize,
     pub split2_expanded: usize,
+    /// Wall-clock seconds of the Split-2 micro searches.
+    pub split2_secs: f64,
 }
 
 /// Iron-goal variants of Split 1 (0: the opening's default iron), each searched with its own frontier: more iron
@@ -1403,7 +1405,9 @@ pub fn search_config<'d>(
         })
         .collect();
     // Seeds crowd each other out of a shared beam, so each gets its own.
+    let started2 = std::time::Instant::now();
     let runs2: Vec<_> = post_seeds.into_par_iter().map(|seed| post_micro::search(vec![seed], &pl, cfg, &opts.split2, shared2)).collect();
+    let split2_secs = started2.elapsed().as_secs_f64();
     let expanded2: usize = runs2.iter().map(|r| r.1).sum();
     for c in runs2.into_iter().flat_map(|r| r.0) {
         let seed = &seeds[c.state.post.seed as usize];
@@ -1430,7 +1434,7 @@ pub fn search_config<'d>(
         anyhow::bail!("no schedule (Split-1 frontier {frontier:?}, {expanded1} expanded)");
     }
     schedules.sort_by_key(|s| s.1.est_ticks);
-    Ok(ConfigRun { schedules, split1_expanded: expanded1, split2_expanded: expanded2 })
+    Ok(ConfigRun { schedules, split1_expanded: expanded1, split2_expanded: expanded2, split2_secs })
 }
 
 /// The Split-1 `history` replayed with exact routing, as a fast-routing search sim at the power handoff.
@@ -1471,11 +1475,12 @@ pub fn optimize<'d>(domain: &Gotlap<'d>, prototypes: &Prototypes, opts: &HybridO
                     if opts.post.verbose {
                         let full: Vec<(i64, i64)> = run.schedules.iter().map(|(t, r)| (*t, r.est_ticks)).collect();
                         println!(
-                            "  [{}/{n}] {} -> (split1, full) {full:?} ({} split-1, {} split-2 states, {:.1}s)",
+                            "  [{}/{n}] {} -> (split1, full) {full:?} ({} split-1 states, split-2 {} states in {:.1}s, {:.1}s)",
                             i + 1,
                             domain.config_label(cfg),
                             run.split1_expanded,
                             run.split2_expanded,
+                            run.split2_secs,
                             started.elapsed().as_secs_f64()
                         );
                     }

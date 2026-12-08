@@ -44,7 +44,7 @@ fn probe_split2() {
         }
         println!("split1 {t} -> est {} exact {exact:?} micro2={micro}", r.est_ticks);
     }
-    println!("{:.1}s", started.elapsed().as_secs_f64());
+    println!("split-2 {} states in {:.1}s; config {:.1}s", run.split2_expanded, run.split2_secs, started.elapsed().as_secs_f64());
 }
 
 /// Development probe: greedy (lowest `tick + heuristic`) rollout of Split 2 from the best Split-1 completion.
@@ -258,6 +258,10 @@ fn probe_beam() {
             if matches!(a, GotlapPostAction::PlaceNextBuild) {
                 println!("   {} placed build {}", sim.tick, st.next_build);
             }
+            if matches!(a, GotlapPostAction::SetRecipe { .. }) {
+                let r = research(&sim).unwrap();
+                println!("   {} {a} (delivered {:?} head {})", sim.tick, r.delivered, r.head);
+            }
             if sim.tick >= mark {
                 println!("   {}", summary(&sim, &st));
                 mark = sim.tick / 10_000 * 10_000 + 10_000;
@@ -270,7 +274,7 @@ fn probe_beam() {
             println!("   action {k}: n={} ticks={} hand idle={}", v.0, v.1, v.2);
         }
         if let Some(r) = research(&sim) {
-            println!("   research {:?}", r.techs.iter().zip(&r.done).map(|(t, d)| (t.name, *d)).collect::<Vec<_>>());
+            println!("   research {:?} stock {:?} progress {} last {}", r.techs.iter().zip(&r.done).map(|(t, d)| (t.name, *d)).collect::<Vec<_>>(), r.stock, r.progress, r.last_tick);
         }
     }
     let tail: usize = std::env::var("GOTLAP_TAIL").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
@@ -439,7 +443,7 @@ fn assembler_recipes_come_from_the_flow_graph() {
 }
 
 #[test]
-fn placed_assemblers_get_recipes_one_canonical_set_recipe_at_a_time() {
+fn placed_assemblers_get_their_quota_recipe_first() {
     let Some((mut sim, st, l, cfg, p)) = powered() else { return };
     let d = PostData::new(p);
     let st = place_assemblers(&mut sim, &st, l, &cfg);
@@ -447,19 +451,58 @@ fn placed_assemblers_get_recipes_one_canonical_set_recipe_at_a_time() {
     assert!(electric.len() >= 2);
     assert!(electric.iter().all(|&i| factory(&sim).crafters[i].recipe.is_none() && factory(&sim).crafters[i].role == ASSEMBLER));
 
-    let offered = set_recipes(&legal(&mut sim, &st, l, &d, &cfg));
+    // An idle assembler with an unlocked quota recipe gets it before anything else.
+    let legal_now = legal(&mut sim, &st, l, &d, &cfg);
+    let offered = set_recipes(&legal_now);
+    assert_eq!(offered.len(), legal_now.len(), "a quota recipe is forced: {legal_now:?}");
     let names: Vec<&str> = offered.iter().map(|&(_, r)| d.assembler_recipe(r).unwrap()).collect();
     let machine = offered[0].0;
     assert!(offered.iter().all(|&(m, _)| m == machine), "only one canonical target: {offered:?}");
-    assert!(names.contains(&RED) && names.contains(&"iron-gear-wheel"), "{names:?}");
+    assert_eq!(names[0], RED, "red science is the default: {names:?}");
+    assert!(names.len() <= SET_RECIPE_CHOICES);
     assert!(!names.contains(&GREEN) && !names.contains(&ENGINE), "locked recipes are not offered: {names:?}");
 
-    let red = d.assembler_recipes.iter().position(|&r| d.flow.as_ref().unwrap().recipes[r as usize].name == RED).unwrap() as u8;
-    let st = execute(&mut sim, &st, GotlapPostAction::SetRecipe { machine, recipe: red }, l, &cfg, Some(&d)).unwrap();
+    let st = execute(&mut sim, &st, GotlapPostAction::SetRecipe { machine, recipe: offered[0].1 }, l, &cfg, Some(&d)).unwrap();
     assert_eq!(factory(&sim).crafters[machine as usize].recipe, Some(RED));
     assert!(sim.steps.iter().any(|s| s.kind == crate::types::StepKind::Recipe && s.recipe.as_deref() == Some(RED)));
     let next = set_recipes(&legal(&mut sim, &st, l, &d, &cfg));
     assert!(!next.is_empty() && next.iter().all(|&(m, _)| m != machine), "the next unassigned assembler is offered: {next:?}");
+}
+
+#[test]
+fn pads_wait_for_a_locked_quota_recipe() {
+    let Some((mut sim, st, l, cfg, p)) = powered() else { return };
+    let d = PostData::new(p);
+    place_assemblers(&mut sim, &st, l, &cfg);
+    let electric: Vec<usize> = (0..factory(&sim).crafters.len()).filter(|&i| factory(&sim).crafters[i].electric).collect();
+    // Red's quota is filled; green (still locked) has assemblers to come.
+    let (last, filled) = electric.split_last().unwrap();
+    for &i in filled {
+        sim.set_crafter_recipe(i, RED, "test").unwrap();
+    }
+    let reds = filled.len();
+    let cfg = GotlapConfig { red: reds, ..cfg };
+    assert!(factory(&sim).crafters[*last].recipe.is_none());
+    let demand = MachineDemand::new(&sim, &d);
+    let (set, forced) = set_recipe_actions(&sim, l, &cfg, &d, &demand);
+    assert!(set.is_empty() && !forced, "the pad is kept for green science: {set:?}");
+
+    // With no quota left to wait for, only recipes that lower the flow estimate are offered, and none is forced.
+    let free = GotlapConfig { red: reds, green: 0, engine: 0, ..cfg };
+    let (set, forced) = set_recipe_actions(&sim, l, &free, &d, &demand);
+    assert!(!forced, "{set:?}");
+    assert!(set.len() <= SET_RECIPE_CHOICES);
+}
+
+#[test]
+fn pool_finish_spreads_work_over_staggered_machines() {
+    assert_eq!(pool_finish(0, vec![]), 0);
+    assert_eq!(pool_finish(10, vec![]), crate::flow::INFEASIBLE);
+    assert_eq!(pool_finish(100, vec![0]), 100);
+    assert_eq!(pool_finish(100, vec![0, 0]), 50);
+    // The late machine joins only once it starts: 0..60 alone covers 60, then both share the remaining 40.
+    assert_eq!(pool_finish(100, vec![60, 0]), 80);
+    assert_eq!(pool_finish(50, vec![0, 60]), 50, "work done before the late machine starts");
 }
 
 #[test]
