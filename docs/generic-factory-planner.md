@@ -75,3 +75,17 @@ Evaluating the flow model at `t = 0` for a seed's `Sites` (ore slots, power capa
 2. **Anonymous assembler pool + `SetRecipe`:** Refactor `GotlapLayout` to provide anonymous assembler pads alongside labs and steel furnaces; add `SetRecipe` (including re-reciping empty crafters) and canonical multiset keys to the post-power micro domain.
 3. **On-demand `PlaceMachine`:** Replace `build_list` with capacity-bounded `PlaceMachine` guided by `h_flow`, keeping the previous planner as an incumbent during rollout.
 4. **Flow-derived sizing:** Replace hardcoded `candidates()` tuples with flow-derived capacity bounds and verify across `showcase`, `default`, and `stress50` with strict headless checks (`0` warnings, `0` errors).
+
+## 7. Scaling Beyond Hand-Fed (Belts, Inserters & Cell Synthesis)
+
+In the hand-fed era, the character is the logistics network, so 2D layout reduces to packing reachable cells. Extending the same generic approach to belted factories, direct insertion, pipes, trains, and bots requires two architectural boundaries:
+
+### Simulator vs. Headless Factorio boundary
+Add exploitable game mechanics (belts, machine-to-machine inserters, pipes, trains, bots) to `SimState` strictly as **closed-form, conservative, event-driven flow/buffer abstractions** (for example, modeling a belt as throughput cap + travel latency rather than simulating individual item positions tick-by-tick). Keep `SimState` small and microsecond-cloneable for search, while using headless Factorio (`trace-diff`) as the exact ground-truth verifier and margin calibrator.
+
+### Decoupling logical flow from 2D place-and-route
+Searching raw tile-level `PlaceBelt` / `PlaceInserter` actions directly inside a full-run micro beam fails because multi-entity setups form a reward desert and 2D placement explodes combinatorially. Instead, separate the problem into three generic layers:
+
+1. **Logical synthesis (`src/flow.rs`):** Derives what to automate, machine counts, and recipe transitions purely from `Prototypes` and the goal BOM.
+2. **Local cell synthesis:** Synthesizes compact `belt + inserter + assembler` cells (including direct insertion and power coverage) from prototype footprints and inserter pickup/drop rules using a spatial constraint solver (e.g., CP-SAT) rather than hand-authored blueprints.
+3. **Global routing & micro scheduling:** Places synthesized cells on the seed terrain, routes belts/pipes/rails between cell ports, and schedules character build and service actions on the micro engine.
