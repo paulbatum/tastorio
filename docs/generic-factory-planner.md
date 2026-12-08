@@ -7,7 +7,7 @@ This document specifies how to generalize Tastorio's micro-action planner beyond
 The micro search engine in `src/micro.rs` is already goal-agnostic, but goal domains still constrain what it can discover in three places:
 
 1. **Permanent machine roles at layout time:** `FieldMachine` in `src/goals/gotlap/layout.rs` tags each assembler pad with a fixed `Role`, and `candidates()` in `src/goals/gotlap.rs` fixes how many of each role exist. The search cannot assign an assembler to an unconfigured intermediate (e.g., electronic circuits or inserters) or repurpose an idle assembler later in the run.
-2. **Hardcoded build order and recipe lists:** `build_list` in `src/goals/gotlap.rs` imposes a fixed expansion sequence, and craft lists hardcode which items are hand-crafted vs. machine-crafted.
+2. **Hardcoded build order and recipe lists:** `build_list` in `src/goals/gotlap.rs` imposes the legacy macro planner's fixed expansion sequence (Split 2 only uses it to break ties between investments), and craft lists hardcode which items are hand-crafted vs. machine-crafted.
 3. **Investment-payoff horizon in beam search:** Building an assembler, lab, or smelter spends plates and crafting time immediately while paying back over the next 5–15 minutes. Without a heuristic that prices future throughput gains, a time-bucketed beam prunes investment branches before their payoff arrives.
 
 ## 2. Prototype-Driven Goal & BOM Graph
@@ -33,7 +33,7 @@ Decouple physical siting from recipe assignment:
 The `MicroDomain` (`src/micro.rs`) action vocabulary is derived from the goal's BOM graph and anonymous layout pools:
 
 - **`Craft { recipe, count }`:** Zero-time non-blocking hand-craft for any unlocked hand-craftable BOM recipe, using canonical craft-before-act ordering and a horizon-bounded craft queue.
-- **`PlaceMachine { kind }`:** Non-blocking placement of the next open slot of `kind` (`Assembler`, `Lab`, `Furnace`, `IronSmelter`, `CopperSmelter`, `CoalLoop`, `StoneDrill`) once required items, poles, and fuel are ready by reach entry.
+- **`Invest { kind }` + `PlaceMachine { kind }`:** With no investment planned, `Invest` (zero-time, so replays reproduce it) picks the next kind (`Assembler`, `Lab`, `Iron`, `Copper`, `CoalLoop`, `SteelRow`) among those with capacity left whose placement `h_flow` (without the optional builds it would otherwise assume) does not rate a loss; hand-crafting then works towards it. `PlaceMachine` places its next batch of open slots once required items, poles, and fuel are ready by reach entry.
 - **`SetRecipe { machine_idx, recipe }`:** Assigns or switches an empty electric crafter (`loaded * product.1 == credited`) to any unlocked BOM recipe via `SimState::set_crafter_recipe`. This naturally allows idle assemblers (e.g., red science assemblers after red demand is met) to pivot to gears, circuits, inserters, belts, or engines without building extra machines.
 - **Targeted non-blocking servicing:** `ServiceCrafters`, `LoadLabs`, `ServiceSmelters`, `HarvestCoalLoop`, `HarvestStoneDrills`, `RefuelPower`, and `WaitNextEvent` — zero hidden waits, event-relative wait recomputation during exact replay.
 
@@ -42,7 +42,7 @@ The `MicroDomain` (`src/micro.rs`) action vocabulary is derived from the goal's 
 Because anonymous assemblers in the same cell are interchangeable, treating per-slot recipe permutations as distinct structural keys would explode the beam:
 
 - **Canonical placement order:** Always fill open slots of a given `kind` in layout order.
-- **Canonical recipe assignment:** Only offer `SetRecipe` on the first unassigned (or first empty) assembler in a cell.
+- **Canonical recipe assignment:** Only offer `SetRecipe` on the first unassigned (or first empty) assembler in a cell. While `h_flow` is too coarse to tell science recipes apart, the config's per-recipe assembler counts act as capacity bounds: an idle assembler is set at once to the most critical unlocked recipe under its bound, with recipes `h_flow` rates better offered beside it.
 - **Multiset key:** In `MicroDomain::Key`, represent active assemblers by sorted recipe counts `(recipe_id, count)` rather than slot-indexed vectors.
 
 ## 5. Prototype-Driven Flow Lower Bound (`h_flow`)

@@ -1,8 +1,9 @@
 //! GOTLAP Split 2 (post-power) on the micro-action engine (`docs/macro-micro-planner.md`, Section 8).
 //!
 //! [`GotlapSplit2`] continues from a Split-1 handoff (steam power, cell 0, the starting labs and automation's red
-//! science in place, research queued) until the locomotive stands on its rails. It expands the factory along
-//! `layout.builds` onto the layout's anonymous assembler pads, picks (and re-picks) each assembler's recipe with
+//! science in place, research queued) until the locomotive stands on its rails. It expands the factory on demand
+//! ([`GotlapPostAction::Invest`] plans the next [`Machine`] within the layout's capacity, guided by the flow model, and
+//! [`GotlapPostAction::PlaceMachine`] places it), picks (and re-picks) each anonymous assembler's recipe with
 //! [`GotlapPostAction::SetRecipe`], and runs research, steel and the locomotive kit with non-blocking [`SimState`] operations only:
 //! every action may walk or take a 1-tick dispatch, but items it builds, loads or puts must be held or queued to land
 //! by reach entry, and waiting goes through an explicit [`GotlapPostAction::WaitNextEvent`]. Service visits go only
@@ -187,8 +188,11 @@ pub enum GotlapPostAction {
     HarvestStoneDrills { refuel: i64 },
     /// Stock the boiler's fuel chest with `coal` held coal.
     RefuelPower { coal: i64 },
-    /// Place `layout.builds[next_build]` from held (or arriving) items.
-    PlaceNextBuild,
+    /// Plan the next investment: crafting then works towards one placement of `kind`.
+    Invest { kind: Machine },
+    /// Place the planned `kind` (its next free pads, ore slots, coal loop or the steel row) from held (or arriving)
+    /// items.
+    PlaceMachine { kind: Machine },
     /// Visit only assembler cells with output to take or ingredients to load.
     ServiceCrafters,
     /// Set crafter `machine` (the first unassigned, or idle and empty, assembler of the nearest such cell) to
@@ -227,13 +231,16 @@ pub struct PostProgress {
     pub last_craft: u8,
     /// Index of the Split-1 frontier seed this state grew from.
     pub seed: u8,
+    /// The planned investment: 1 + its [`Machine::ALL`] index (0: none).
+    pub target: u8,
 }
 
 /// Structural key: expansion progress, steel/engine/locomotive stages, coarse research progress, position, and the
 /// assemblers as a sorted multiset of (recipe hash, count), so permuted recipe assignments share a key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PostKey {
-    build: u8,
+    /// Placed machines per [`Machine`] kind, and the planned investment.
+    build: [u8; 7],
     assemblers: Vec<(u64, u8)>,
     loops: u8,
     stages: [u8; 4],
@@ -529,41 +536,92 @@ fn min_fuel_until(sim: &SimState<'_>, metal: Metal) -> Option<i64> {
 // Expansion builds
 // ---------------------------------------------------------------------------------------------------------------
 
-fn build_metal(b: Build) -> Option<Metal> {
-    match b {
-        Build::Iron(_) => Some(Metal::Iron),
-        Build::Copper(_) => Some(Metal::Copper),
-        _ => None,
+/// A kind of machine [`GotlapPostAction::PlaceMachine`] places on demand, up to the layout's capacity for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Machine {
+    Assembler,
+    Lab,
+    Iron,
+    Copper,
+    CoalLoop,
+    SteelRow,
+}
+
+impl Machine {
+    pub const ALL: [Machine; 6] = [Machine::Assembler, Machine::Lab, Machine::Iron, Machine::Copper, Machine::CoalLoop, Machine::SteelRow];
+
+    fn metal(self) -> Option<Metal> {
+        match self {
+            Machine::Iron => Some(Metal::Iron),
+            Machine::Copper => Some(Metal::Copper),
+            _ => None,
+        }
+    }
+
+    fn pad(self) -> Option<PadKind> {
+        match self {
+            Machine::Assembler => Some(PadKind::Assembler),
+            Machine::Lab => Some(PadKind::Lab),
+            _ => None,
+        }
+    }
+
+    /// The machine kind a legacy build-list entry adds and how many.
+    fn of_build(b: Build) -> (Machine, usize) {
+        match b {
+            Build::Labs(n) => (Machine::Lab, n as usize),
+            Build::Iron(n) => (Machine::Iron, n as usize),
+            Build::Copper(n) => (Machine::Copper, n as usize),
+            Build::Loop => (Machine::CoalLoop, 1),
+            Build::SteelRow => (Machine::SteelRow, 1),
+            _ => (Machine::Assembler, super::assembler_count(b).unwrap_or(0)),
+        }
     }
 }
 
-/// The field pads `b` fills and how many: labs, or anonymous assemblers whatever the build's legacy role.
-fn build_pads(b: Build) -> Option<(PadKind, usize)> {
-    match b {
-        Build::Labs(n) => Some((PadKind::Lab, n as usize)),
-        _ => super::assembler_count(b).map(|n| (PadKind::Assembler, n)),
+/// Smelter pairs one [`Machine::Iron`] or [`Machine::Copper`] placement adds.
+const SMELTER_BATCH: usize = 2;
+/// Most pads one assembler or lab placement fills (all in one cell).
+const PAD_BATCH: usize = 4;
+
+/// How many `kind` the layout and config allow in all: their pads, ore slots, coal loops, or the one steel row.
+fn capacity(l: &GotlapLayout, cfg: &GotlapConfig, kind: Machine) -> usize {
+    match kind {
+        Machine::Assembler | Machine::Lab => l.pads(kind.pad().unwrap()).count(),
+        Machine::Iron => cfg.iron.min(l.iron_slots.len()),
+        Machine::Copper => cfg.copper.min(l.copper_slots.len()),
+        Machine::CoalLoop => l.coal_loops.len(),
+        Machine::SteelRow => 1,
     }
 }
 
-/// Smelter pairs `l.builds[idx]` places: its count, or every remaining slot when no later build adds that metal.
-fn smelter_count(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, idx: usize, metal: Metal, n: u8) -> usize {
-    let total = match metal {
-        Metal::Iron => cfg.iron.min(l.iron_slots.len()),
-        Metal::Copper => cfg.copper.min(l.copper_slots.len()),
-    };
-    let start = sim.smelters(metal).len();
-    let another = l.builds[idx + 1..].iter().any(|&b| build_metal(b) == Some(metal));
-    let left = total.saturating_sub(start);
-    if another { (n as usize).min(left) } else { left }
+/// How many `kind` are placed.
+fn placed(sim: &SimState<'_>, kind: Machine) -> usize {
+    match kind {
+        Machine::Assembler => factory(sim).crafters.iter().filter(|c| c.electric).count(),
+        Machine::Lab => labs(sim) as usize,
+        Machine::Iron | Machine::Copper => sim.smelters(kind.metal().unwrap()).len(),
+        Machine::CoalLoop => 1 + factory(sim).extra_coal_loops.len(),
+        Machine::SteelRow => usize::from(steel_crafters(sim).next().is_some()),
+    }
 }
 
-/// Machine placements `l.builds[idx]` installs: the next free pads of its kind, in layout order.
-fn machine_targets<'l>(sim: &SimState<'_>, l: &'l GotlapLayout, kind: PadKind, n: usize) -> Vec<&'l super::FieldMachine> {
-    let installed = match kind {
-        PadKind::Lab => labs(sim) as usize,
-        PadKind::Assembler => factory(sim).crafters.iter().filter(|c| c.electric).count(),
-    };
-    l.pads(kind).skip(installed).take(n).collect()
+/// Free pads one `kind` placement fills: the free pads of the first cell that has any, in layout order.
+fn pad_targets<'l>(sim: &SimState<'_>, l: &'l GotlapLayout, kind: Machine) -> Vec<&'l super::FieldMachine> {
+    let Some(pad) = kind.pad() else { return Vec::new() };
+    let mut free = l.pads(pad).skip(placed(sim, kind));
+    let Some(first) = free.next() else { return Vec::new() };
+    std::iter::once(first).chain(free.filter(|m| m.cell == first.cell)).take(PAD_BATCH).collect()
+}
+
+/// Units one `kind` placement adds now (0 once its capacity is reached).
+fn batch(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, kind: Machine) -> usize {
+    let left = capacity(l, cfg, kind).saturating_sub(placed(sim, kind));
+    match kind {
+        Machine::Assembler | Machine::Lab => pad_targets(sim, l, kind).len(),
+        Machine::Iron | Machine::Copper => left.min(SMELTER_BATCH),
+        Machine::CoalLoop | Machine::SteelRow => left.min(1),
+    }
 }
 
 fn target_cells(targets: &[&super::FieldMachine]) -> Vec<usize> {
@@ -573,46 +631,47 @@ fn target_cells(targets: &[&super::FieldMachine]) -> Vec<usize> {
     cells
 }
 
-/// Items `l.builds[idx]` places (with poles for its cells) and the coal it fuels them with.
-fn build_items(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, idx: usize) -> (Vec<(&'static str, i64)>, Vec<usize>, i64) {
-    let Some(&b) = l.builds.get(idx) else { return (Vec::new(), Vec::new(), 0) };
-    match b {
-        Build::Iron(n) | Build::Copper(n) => {
-            let k = smelter_count(sim, l, cfg, idx, build_metal(b).unwrap(), n) as i64;
-            let coal = (BUILD_SMELTER_COAL + sim.initial_furnace_fuel(BUILD_SMELTER_COAL)) * k;
-            (vec![("burner-mining-drill", k), ("stone-furnace", k)], Vec::new(), coal)
+/// Items one `kind` placement places (with poles for its cells) and the coal it fuels them with.
+fn machine_items(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, kind: Machine) -> (Vec<(&'static str, i64)>, Vec<usize>, i64) {
+    let n = batch(sim, l, cfg, kind) as i64;
+    if n == 0 {
+        return (Vec::new(), Vec::new(), 0);
+    }
+    match kind {
+        Machine::Iron | Machine::Copper => {
+            let coal = (BUILD_SMELTER_COAL + sim.initial_furnace_fuel(BUILD_SMELTER_COAL)) * n;
+            (vec![("burner-mining-drill", n), ("stone-furnace", n)], Vec::new(), coal)
         }
-        Build::Loop => {
-            let i = 1 + factory(sim).extra_coal_loops.len();
-            let n = l.coal_loops.get(i).map_or(0, |c| c.drills.len() as i64);
-            (vec![("burner-mining-drill", n)], Vec::new(), n)
+        Machine::CoalLoop => {
+            let drills = l.coal_loops.get(placed(sim, kind)).map_or(0, |c| c.drills.len() as i64);
+            (vec![("burner-mining-drill", drills)], Vec::new(), drills)
         }
-        Build::SteelRow => (vec![("stone-furnace", l.steel_row.furnaces.len() as i64)], Vec::new(), 0),
-        _ => {
-            let (kind, n) = build_pads(b).unwrap();
-            let targets = machine_targets(sim, l, kind, n);
-            let cells = target_cells(&targets);
-            let item = if kind == PadKind::Lab { "lab" } else { "assembling-machine-1" };
-            (vec![(item, targets.len() as i64)], cells, 0)
+        Machine::SteelRow => (vec![("stone-furnace", l.steel_row.furnaces.len() as i64)], Vec::new(), 0),
+        Machine::Assembler | Machine::Lab => {
+            let targets = pad_targets(sim, l, kind);
+            let item = if kind == Machine::Lab { "lab" } else { "assembling-machine-1" };
+            (vec![(item, targets.len() as i64)], target_cells(&targets), 0)
         }
     }
 }
 
-/// The stand where the current build is placed first.
+/// The planned investment ([`GotlapPostAction::Invest`]), if any.
+fn target(st: &Progress) -> Option<Machine> {
+    st.post.target.checked_sub(1).and_then(|k| Machine::ALL.get(k as usize).copied())
+}
+
+/// The stand where the planned investment is placed first.
 fn build_stand(sim: &SimState<'_>, l: &GotlapLayout, st: &Progress) -> Option<Point> {
-    let b = *l.builds.get(st.next_build)?;
-    match b {
-        Build::Iron(_) | Build::Copper(_) => {
-            let metal = build_metal(b).unwrap();
-            let slots = if metal == Metal::Iron { &l.iron_slots } else { &l.copper_slots };
-            slots.get(sim.smelters(metal).len()).map(|s| s.stand)
+    let kind = target(st)?;
+    match kind {
+        Machine::Iron | Machine::Copper => {
+            let slots = if kind == Machine::Iron { &l.iron_slots } else { &l.copper_slots };
+            slots.get(placed(sim, kind)).map(|s| s.stand)
         }
-        Build::Loop => l.coal_loops.get(1 + factory(sim).extra_coal_loops.len()).map(|c| c.stand),
-        Build::SteelRow => Some(l.steel_row.stand),
-        _ => {
-            let (kind, n) = build_pads(b).unwrap();
-            let targets = machine_targets(sim, l, kind, n);
-            let cell = *target_cells(&targets).first()?;
+        Machine::CoalLoop => l.coal_loops.get(placed(sim, kind)).map(|c| c.stand),
+        Machine::SteelRow => Some(l.steel_row.stand),
+        Machine::Assembler | Machine::Lab => {
+            let cell = *target_cells(&pad_targets(sim, l, kind)).first()?;
             Some(if l.link_poles[cell].iter().any(|p| !super::service::pole_built(sim, p.position)) {
                 l.power.stand
             } else {
@@ -622,16 +681,77 @@ fn build_stand(sim: &SimState<'_>, l: &GotlapLayout, st: &Progress) -> Option<Po
     }
 }
 
-/// Items, poles and coal the current build still lacks in stock (held + queued), and whether it needs nothing more.
+/// Whether held and queued stock covers the planned investment's items, poles and coal.
 fn build_ready(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, st: &Progress) -> bool {
-    if st.next_build >= l.builds.len() {
-        return false;
-    }
-    let (items, cells, coal) = build_items(sim, l, cfg, st.next_build);
+    let Some(kind) = target(st) else { return false };
+    let (items, cells, coal) = machine_items(sim, l, cfg, kind);
     let poles = pole_count(sim, l, &cells);
-    items.iter().all(|&(item, n)| stock(sim, item) >= n)
+    !items.is_empty()
+        && items.iter().all(|&(item, n)| stock(sim, item) >= n)
         && stock(sim, "small-electric-pole") >= poles
         && sim.inv.get("coal") >= coal
+}
+
+/// Position of `kind`'s next expansion in the config's build order (ties among investments the flow estimate rates
+/// alike go to the earliest), or the list's length when the order has no more of it.
+fn build_order_rank(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, kind: Machine) -> usize {
+    let listed: usize = l.builds.iter().map(|&b| Machine::of_build(b)).filter(|e| e.0 == kind).map(|e| e.1).sum();
+    let mut cum = capacity(l, cfg, kind).saturating_sub(listed);
+    let have = placed(sim, kind);
+    for (i, &b) in l.builds.iter().enumerate() {
+        let (k, n) = Machine::of_build(b);
+        if k == kind {
+            cum += n;
+            if cum > have {
+                return i;
+            }
+        }
+    }
+    l.builds.len()
+}
+
+/// Investments [`GotlapPostAction::Invest`] offers when nothing is planned: kinds with capacity left whose placement
+/// the flow estimate (without the builds it would otherwise assume) does not rate a loss, best first (ties: the
+/// config's build order). The two best are offered, and any further one the estimate rates a gain, up to
+/// [`INVEST_CHOICES`].
+fn invest_options(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, d: &PostData<'_>) -> Vec<Machine> {
+    let open: Vec<Machine> = Machine::ALL.into_iter().filter(|&k| batch(sim, l, cfg, k) > 0).collect();
+    if open.len() <= 1 {
+        return open;
+    }
+    let mut scored: Vec<(i64, usize, Machine)> = match d.flow.as_ref() {
+        Some(g) => {
+            let s = flow_state(sim, l, cfg, g);
+            let params = crate::flow::FlowParams { max_optional: 0, ..Default::default() };
+            let before = crate::flow::h_flow(g, &s, &params).total;
+            open.iter()
+                .map(|&k| {
+                    let delta = investment(g, k).and_then(|inv| crate::flow::h_flow_after(g, &s, &params, inv)).map_or(0, |e| e.total - before);
+                    (delta, build_order_rank(sim, l, cfg, k), k)
+                })
+                .filter(|e| e.0 <= 0)
+                .collect()
+        }
+        None => open.iter().map(|&k| (0, build_order_rank(sim, l, cfg, k), k)).collect(),
+    };
+    scored.sort_unstable_by_key(|e| (e.0, e.1));
+    scored.iter().enumerate().filter(|&(i, e)| i < 2 || e.0 < 0).take(INVEST_CHOICES).map(|(_, e)| e.2).collect()
+}
+
+/// Investments offered at one decision point.
+const INVEST_CHOICES: usize = 3;
+
+/// The flow model's what-if for placing one `kind` (None for coal loops, which it does not model).
+fn investment(g: &FlowGraph<'_>, kind: Machine) -> Option<crate::flow::Investment> {
+    use crate::flow::Investment;
+    let (drill, furnace) = (g.item("burner-mining-drill"), g.item("stone-furnace"));
+    match kind {
+        Machine::Assembler => Some(Investment::Machine { kind: g.kind("assembling-machine-1")?, recipe: None }),
+        Machine::Lab => Some(Investment::Lab),
+        Machine::Iron | Machine::Copper => Some(Investment::Smelter { item: g.item(kind.metal()?.plate())?, drill, furnace }),
+        Machine::SteelRow => Some(Investment::Machine { kind: g.kind("stone-furnace")?, recipe: g.recipe("steel-plate") }),
+        Machine::CoalLoop => None,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -673,27 +793,16 @@ fn craft_unlocked_by(sim: &SimState<'_>, craft: usize, tick: i64) -> bool {
 fn wanted(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, st: &Progress) -> [i64; CRAFTS.len()] {
     let mut want = [0i64; CRAFTS.len()];
     let tick = sim.tick;
-    // The current build, plus the next one once the current build is stocked (a different kind only, so their
-    // placements cannot overlap).
+    // The planned investment's items.
     let mut cells = Vec::new();
-    let add_build = |idx: usize, want: &mut [i64; CRAFTS.len()], cells: &mut Vec<usize>| {
-        let (items, c, _) = build_items(sim, l, cfg, idx);
+    if let Some(kind) = target(st) {
+        let (items, c, _) = machine_items(sim, l, cfg, kind);
         for (item, n) in items {
             if let Some(i) = CRAFTS.iter().position(|&x| x == item) {
                 want[i] += n;
             }
         }
         cells.extend(c);
-    };
-    if st.next_build < l.builds.len() {
-        add_build(st.next_build, &mut want, &mut cells);
-        let next = st.next_build + 1;
-        if build_ready(sim, l, cfg, st)
-            && let Some(&b) = l.builds.get(next)
-            && std::mem::discriminant(&b) != std::mem::discriminant(&l.builds[st.next_build])
-        {
-            add_build(next, &mut want, &mut cells);
-        }
     }
     cells.sort_unstable();
     cells.dedup();
@@ -706,8 +815,8 @@ fn wanted(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, st: &Progres
     if !reds.is_empty() {
         let room: i64 = reds.iter().map(|c| service_room(c, tick)).sum();
         want[GEAR] = left.min(room + RED_GEAR_BUFFER).min(red_room(sim) + RED_GEAR_BUFFER);
-    } else if let Some(Build::Red(n)) = l.builds.get(st.next_build) {
-        want[GEAR] = left.min(10 * *n as i64);
+    } else if target(st) == Some(Machine::Assembler) {
+        want[GEAR] = left.min(10 * batch(sim, l, cfg, Machine::Assembler) as i64);
     }
     want[GEAR] += reserve;
     if !reds.iter().any(|c| c.loaded > 0) {
@@ -817,7 +926,9 @@ type LoadSlots<'a> = Vec<(&'a str, i64)>;
 /// Crafts to load into assembler `i`, spreading held ingredients over the `remaining` assemblers of its recipe.
 /// Science packs and engines follow the research and locomotive plan; any other recipe takes what held ingredients
 /// allow (leaving [`PLATE_FLOOR`] plates and the reserves to hand-crafting), up to its remaining flow demand.
-fn assembler_load(sim: &SimState<'_>, i: usize, remaining: i64, reserve: LoadReserve, demand: &MachineDemand<'_>) -> i64 {
+fn assembler_load(
+    sim: &SimState<'_>, i: usize, remaining: i64, reserve: LoadReserve, demand: &MachineDemand<'_>,
+) -> i64 {
     let c = &factory(sim).crafters[i];
     let Some(recipe) = c.recipe else { return 0 };
     let inv = |name: &str| sim.inv.get(name);
@@ -842,6 +953,43 @@ fn assembler_load(sim: &SimState<'_>, i: usize, remaining: i64, reserve: LoadRes
     let affordable = (sim.power_margin_kj() * 60. / (77.5 * c.craft_ticks as f64)).floor() as i64;
     let amount = amount.min(service_room(c, sim.tick)).min(affordable);
     if recipe == ENGINE && amount < ENGINES { 0 } else { amount.max(0) }
+}
+
+/// Ticks after landing before a service trip loads a hand-craft queued when the trip started. A hand-crafting queue
+/// that never empties keeps the runner's drift from when it started, so once the run has caught up since, its
+/// products reach the character later than the sim's readiness margin covers.
+const QUEUE_LAG: i64 = 45;
+
+/// Hand-crafts still queued when a service trip starts.
+struct InFlight<'a>(Vec<(i64, &'a str, i64)>);
+
+impl<'a> InFlight<'a> {
+    fn new(sim: &SimState<'a>) -> Self {
+        Self(sim.pending.iter().filter(|e| e.0 > sim.tick).copied().collect())
+    }
+
+    /// Wait until `crafts` loads of assembler `idx` need none of these that landed within [`QUEUE_LAG`].
+    fn settle(&self, sim: &mut SimState<'_>, idx: usize, crafts: i64) {
+        let tick = sim.tick;
+        let mut until = tick;
+        for &(item, per) in &factory(sim).crafters[idx].ingredients {
+            let mut spare = sim.inv.get(item) - crafts * per;
+            let mut recent: Vec<_> = self.0.iter().filter(|e| e.1 == item && e.0 <= tick && e.0 > tick - QUEUE_LAG).collect();
+            recent.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
+            // The latest arrivals are the ones a late queue may not have delivered yet.
+            for e in recent {
+                if spare >= e.2 {
+                    spare -= e.2;
+                    continue;
+                }
+                until = until.max(e.0 + QUEUE_LAG);
+                break;
+            }
+        }
+        if until > tick {
+            sim.wait_until(until, "Wait for queued crafts to settle");
+        }
+    }
 }
 
 /// Assemblers per recipe that can still take a load.
@@ -1244,7 +1392,19 @@ pub(super) fn execute<'a>(
             sim.walk_to(l.power.stand, "Walk to boiler fuel chest")?;
             sim.refuel_power(coal, "Refuel steam power")?;
         }
-        A::PlaceNextBuild => place_next_build(sim, &mut next, l, cfg)?,
+        A::Invest { kind } => {
+            if target(st).is_some() || batch(sim, l, cfg, kind) == 0 {
+                sim_bail!("cannot plan {kind:?}");
+            }
+            next.post.target = 1 + Machine::ALL.iter().position(|&k| k == kind).unwrap() as u8;
+        }
+        A::PlaceMachine { kind } => {
+            if target(st) != Some(kind) {
+                sim_bail!("{kind:?} is not the planned investment");
+            }
+            place_machine(sim, l, cfg, kind)?;
+            next.post.target = 0;
+        }
         A::ServiceCrafters | A::SetRecipe { .. } => {
             let owned;
             let d = match data {
@@ -1332,19 +1492,21 @@ pub(super) fn execute<'a>(
     Ok(next)
 }
 
-fn place_next_build<'a>(sim: &mut SimState<'a>, next: &mut Progress, l: &'a GotlapLayout, cfg: &GotlapConfig) -> SimResult<()> {
-    let Some(&b) = l.builds.get(next.next_build) else { sim_bail!("every expansion is built") };
-    let (items, cells, coal) = build_items(sim, l, cfg, next.next_build);
+/// Place one batch of `kind` (see [`machine_items`]).
+fn place_machine<'a>(sim: &mut SimState<'a>, l: &'a GotlapLayout, cfg: &GotlapConfig, kind: Machine) -> SimResult<()> {
+    let (items, cells, coal) = machine_items(sim, l, cfg, kind);
+    if items.is_empty() {
+        sim_bail!("no {kind:?} left to place");
+    }
     if sim.inv.get("coal") < coal {
         sim_bail!("need {coal} coal to fuel the expansion");
     }
-    match b {
-        Build::Iron(n) | Build::Copper(n) => {
-            let metal = build_metal(b).unwrap();
+    match kind {
+        Machine::Iron | Machine::Copper => {
+            let metal = kind.metal().unwrap();
             let slots = if metal == Metal::Iron { &l.iron_slots } else { &l.copper_slots };
             let start = sim.smelters(metal).len();
-            let k = smelter_count(sim, l, cfg, next.next_build, metal, n);
-            for idx in start..start + k {
+            for idx in start..start + batch(sim, l, cfg, kind) {
                 let slot = &slots[idx];
                 if idx == start {
                     sim.ensure_stand(slot.stand, slot.drill, &note!(sim, "Walk to {} slot {}", metal_label(metal), idx + 1))?;
@@ -1353,8 +1515,8 @@ fn place_next_build<'a>(sim: &mut SimState<'a>, next: &mut Progress, l: &'a Gotl
                 sim.place_smelter(slot, metal, BUILD_SMELTER_COAL, &note!(sim, "{} {}", metal_label(metal), idx + 1), "coal")?;
             }
         }
-        Build::Loop => {
-            let i = 1 + factory(sim).extra_coal_loops.len();
+        Machine::CoalLoop => {
+            let i = placed(sim, kind);
             let Some(coal_loop) = l.coal_loops.get(i) else { sim_bail!("no coal loop {i} in the layout") };
             sim.walk_to(coal_loop.stand, "Walk to coal loop")?;
             ready_by_reach(sim, &items, coal_loop.drills[0].position)?;
@@ -1365,19 +1527,15 @@ fn place_next_build<'a>(sim: &mut SimState<'a>, next: &mut Progress, l: &'a Gotl
             let state = CoalLoopState { coal_loop, start_tick: sim.tick, taken: vec![0; coal_loop.drills.len()] };
             sim.factory.as_mut().unwrap().extra_coal_loops.push(state);
         }
-        Build::SteelRow => {
+        Machine::SteelRow => {
             sim.walk_to(l.steel_row.stand, "Walk to steel smelters")?;
             ready_by_reach(sim, &items, l.steel_row.furnaces[0].position)?;
             for f in &l.steel_row.furnaces {
                 sim.place_crafter(f, "steel", false)?;
             }
         }
-        _ => {
-            let (kind, n) = build_pads(b).unwrap();
-            let targets = machine_targets(sim, l, kind, n);
-            if targets.len() != n {
-                sim_bail!("missing {kind:?} placements");
-            }
+        Machine::Assembler | Machine::Lab => {
+            let targets = pad_targets(sim, l, kind);
             let mut needs = items.clone();
             needs.push(("small-electric-pole", pole_count(sim, l, &cells)));
             let mut checked = false;
@@ -1390,7 +1548,7 @@ fn place_next_build<'a>(sim: &mut SimState<'a>, next: &mut Progress, l: &'a Gotl
                     if !std::mem::replace(&mut checked, true) {
                         ready_by_reach(sim, &needs, m.placement.position)?;
                     }
-                    if kind == PadKind::Lab {
+                    if kind == Machine::Lab {
                         sim.place_lab(&m.placement, "Place lab")?;
                     } else {
                         sim.place_crafter(&m.placement, ASSEMBLER, true)?;
@@ -1399,7 +1557,6 @@ fn place_next_build<'a>(sim: &mut SimState<'a>, next: &mut Progress, l: &'a Gotl
             }
         }
     }
-    next.next_build += 1;
     Ok(())
 }
 
@@ -1422,6 +1579,7 @@ fn service_cell(
     slots: &mut LoadSlots<'_>,
     reserve: LoadReserve,
     demand: &MachineDemand<'_>,
+    fresh: &InFlight<'_>,
 ) -> SimResult<i64> {
     let mut work = 0;
     for i in cell_assemblers(sim, l, cell) {
@@ -1439,6 +1597,9 @@ fn service_cell(
             work += sim.take_crafter(i, "Take assembler output")?;
         }
         let load = assembler_load(sim, i, slots_left(slots, recipe), reserve, demand);
+        if load > 0 {
+            fresh.settle(sim, i, load);
+        }
         if load > 0 && sim.load_crafter(i, load, "Load assembler ingredients").is_ok() {
             work += load;
         }
@@ -1454,6 +1615,7 @@ fn service_crafters(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, cfg
     let reserve = load_reserve(sim, l, cfg, st, d);
     let demand = MachineDemand::new(sim, d);
     let mut slots = load_slots(sim);
+    let fresh = InFlight::new(sim);
     let mut visited = vec![false; l.cells.len()];
     let mut work = 0;
     loop {
@@ -1468,7 +1630,7 @@ fn service_crafters(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, cfg
         visited[cell] = true;
         sim.walk_to(l.cells[cell].stand, "Service machine cell")?;
         sim.sync_crafts();
-        work += service_cell(sim, l, cell, &mut slots, reserve, &demand)?;
+        work += service_cell(sim, l, cell, &mut slots, reserve, &demand, &fresh)?;
     }
     Ok(work)
 }
@@ -1480,6 +1642,7 @@ fn set_recipe(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, cfg: &Got
         sim_bail!("assembler {idx} already makes {recipe}");
     }
     let Some(cell) = l.pad_at(c.pos).filter(|m| m.kind == PadKind::Assembler).map(|m| m.cell) else { sim_bail!("assembler {idx} is off the field") };
+    let fresh = InFlight::new(sim);
     sim.walk_to(l.cells[cell].stand, "Walk to set an assembler recipe")?;
     sim.sync_crafts();
     let c = &factory(sim).crafters[idx];
@@ -1496,7 +1659,7 @@ fn set_recipe(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, cfg: &Got
     let reserve = load_reserve(sim, l, cfg, st, d);
     let demand = MachineDemand::new(sim, d);
     let mut slots = load_slots(sim);
-    service_cell(sim, l, cell, &mut slots, reserve, &demand)?;
+    service_cell(sim, l, cell, &mut slots, reserve, &demand, &fresh)?;
     Ok(())
 }
 
@@ -1557,6 +1720,7 @@ fn legal(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'
     let coal = sim.inv.get("coal");
     let mut out = Vec::new();
 
+
     // Crafts first (canonical craft-before-act), horizon-bounded and deduplicated.
     let queue = (sim.craft_end - tick).max(0);
     let runs = craft_runs_needed(sim, l, cfg, st);
@@ -1602,7 +1766,7 @@ fn legal(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'
             out.push(A::HarvestCoalLoop { idx });
         }
     }
-    if !sim.stone_drills.is_empty() && stone_short(sim, l, cfg, st) {
+    if !sim.stone_drills.is_empty() && stone_short(sim, l, cfg) {
         let avail: i64 = sim.stone_drills.iter().map(|sd| sd.available(tick)).sum();
         let low = sim.stone_drills.iter().any(|sd| sd.fuel_until - tick < 2000);
         if low && coal >= 4 {
@@ -1623,9 +1787,11 @@ fn legal(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'
         }
     }
 
-    // The next expansion.
-    if build_ready(sim, l, cfg, st) {
-        out.push(A::PlaceNextBuild);
+    // The planned investment.
+    if build_ready(sim, l, cfg, st)
+        && let Some(kind) = target(st)
+    {
+        out.push(A::PlaceMachine { kind });
     }
 
     // Assemblers, labs and steel.
@@ -1646,6 +1812,13 @@ fn legal(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'
     if forced {
         // An idle assembler gets its recipe before anything else, as the legacy roles did on placement.
         return set;
+    }
+    // With nothing planned, plan the next investment before anything else.
+    if target(st).is_none() {
+        let options = invest_options(sim, l, cfg, d);
+        if !options.is_empty() {
+            return options.into_iter().map(|kind| A::Invest { kind }).collect();
+        }
     }
     out.extend(set);
     let (packs, dry) = lab_trip(sim);
@@ -1796,13 +1969,12 @@ fn set_recipe_actions(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, 
 }
 
 /// Whether held stone falls short of the remaining expansions and the rails.
-fn stone_short(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, st: &Progress) -> bool {
-    let furnaces: i64 = (st.next_build..l.builds.len())
-        .map(|idx| build_items(sim, l, cfg, idx).0.iter().filter(|e| e.0 == "stone-furnace").map(|e| e.1).sum::<i64>())
-        .sum::<i64>();
-    let drills: i64 = (st.next_build..l.builds.len())
-        .map(|idx| build_items(sim, l, cfg, idx).0.iter().filter(|e| e.0 == "burner-mining-drill").map(|e| e.1).sum::<i64>())
-        .sum::<i64>();
+fn stone_short(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig) -> bool {
+    let left = |k: Machine| capacity(l, cfg, k).saturating_sub(placed(sim, k)) as i64;
+    let smelters = left(Machine::Iron) + left(Machine::Copper);
+    let loops: i64 = l.coal_loops.iter().skip(placed(sim, Machine::CoalLoop)).map(|c| c.drills.len() as i64).sum();
+    let furnaces = smelters + left(Machine::SteelRow) * l.steel_row.furnaces.len() as i64;
+    let drills = smelters + loops;
     let need = 5 * (furnaces - stock(sim, "stone-furnace")).max(0) + 5 * (drills - stock(sim, "burner-mining-drill")).max(0) + 1;
     sim.inv.get("stone") < need
 }
@@ -1863,6 +2035,24 @@ fn remaining_build_items(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfi
         .filter(|p| !super::service::pole_built(sim, p.position))
         .count();
     [(smelters + loops) as i64, (smelters + steel) as i64, poles as i64, ams as i64, labs_left as i64]
+}
+
+/// Hand-crafting ticks of every machine still to place, plus [`BUILD_SETUP`] per placement.
+fn setup_ticks(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig) -> i64 {
+    Machine::ALL
+        .into_iter()
+        .map(|k| {
+            let left = capacity(l, cfg, k).saturating_sub(placed(sim, k)) as i64;
+            let (unit, per) = match k {
+                Machine::Lab => (super::build_cost(Build::Labs(1), l).2, PAD_BATCH),
+                Machine::Assembler => (super::build_cost(Build::Red(1), l).2, PAD_BATCH),
+                Machine::Iron | Machine::Copper => (super::build_cost(Build::Iron(1), l).2, SMELTER_BATCH),
+                Machine::CoalLoop => (super::build_cost(Build::Loop, l).2, 1),
+                Machine::SteelRow => (super::build_cost(Build::SteelRow, l).2, 1),
+            };
+            left * unit + (left + per as i64 - 1) / per as i64 * BUILD_SETUP
+        })
+        .sum()
 }
 
 /// Ticks before an unassigned assembler starts working (a visit to set its recipe) and before an unbuilt pad does.
@@ -1942,7 +2132,10 @@ fn h_split2(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'_
         }
     }
     let last = r.and_then(|r| r.techs.iter().rev().find_map(|t| r.predict_done(t.name))).unwrap_or(tick);
-    let t_research = (last - tick).max(0) + unfunded / (cfg.labs as i64).max(n_labs).max(1) + unfunded / (8 * n_labs.max(1));
+    // Unfunded work runs on the labs placed now and, once built, on the rest of the layout's lab pads.
+    let mut lab_starts = vec![0; n_labs as usize];
+    lab_starts.extend(std::iter::repeat_n(BUILD_DELAY, capacity(l, cfg, Machine::Lab).saturating_sub(n_labs as usize)));
+    let t_research = (last - tick).max(0) + pool_finish(unfunded, lab_starts) + unfunded / (8 * n_labs.max(1));
 
     // Science assemblers as a pool: assemblers set to the pack work from now (green ones once green unlocks), free
     // ones (unassigned or out of demand) once a visit sets their recipe, and unbuilt pads once built. Assemblers on
@@ -2014,7 +2207,7 @@ fn h_split2(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'_
     };
 
     // Every expansion still to place delays the pipelines it feeds by at least its own hand-crafting.
-    let setup: i64 = l.builds[st.next_build.min(l.builds.len())..].iter().map(|&b| super::build_cost(b, l).2 + BUILD_SETUP).sum();
+    let setup = setup_ticks(sim, l, cfg);
 
     let terms = [t_research, t_red, t_green, t_science, t_hand, t_iron, t_copper, t_engine];
     let worst = terms.iter().copied().max().unwrap_or(0);
@@ -2052,7 +2245,7 @@ fn assembler_multiset(sim: &SimState<'_>) -> Vec<(u64, u8)> {
 fn post_key(sim: &SimState<'_>, st: &Progress) -> PostKey {
     let delivered = research(sim).map_or([0, 0], |r| r.delivered);
     PostKey {
-        build: st.next_build as u8,
+        build: std::array::from_fn(|k| if k < Machine::ALL.len() { placed(sim, Machine::ALL[k]) as u8 } else { st.post.target }),
         assemblers: assembler_multiset(sim),
         loops: sim.coal_loops_built() as u8,
         stages: [st.steel, st.engines, u8::from(st.loco_kit), u8::from(st.done)],

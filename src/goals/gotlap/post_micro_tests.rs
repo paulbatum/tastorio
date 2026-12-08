@@ -255,8 +255,8 @@ fn probe_beam() {
             e.0 += 1;
             e.2 += gap;
             e.1 += sim.tick - t0;
-            if matches!(a, GotlapPostAction::PlaceNextBuild) {
-                println!("   {} placed build {}", sim.tick, st.next_build);
+            if let GotlapPostAction::PlaceMachine { kind } = a {
+                println!("   {} placed {kind:?}", sim.tick);
             }
             if matches!(a, GotlapPostAction::SetRecipe { .. }) {
                 let r = research(&sim).unwrap();
@@ -281,11 +281,11 @@ fn probe_beam() {
     for c in &res.completions {
         println!("{}", summary(&c.sim, &c.state));
         let l = &pl.base;
-        let (items, cells, coal) = build_items(&c.sim, l, &cfg, c.state.next_build);
+        let (items, cells, coal) = target(&c.state).map_or_else(Default::default, |k| machine_items(&c.sim, l, &cfg, k));
         let runs = craft_runs_needed(&c.sim, l, &cfg, &c.state);
         println!(
             "   build {:?}: items {items:?} cells {cells:?} coal {coal} poles {} pole stock {} wood {} lab stock {} runs {runs:?} reserve {:?} ready {}",
-            l.builds.get(c.state.next_build),
+            target(&c.state),
             pole_count(&c.sim, l, &cells),
             stock(&c.sim, "small-electric-pole"),
             c.sim.inv.get("wood"),
@@ -398,11 +398,14 @@ fn powered() -> Option<(SimState<'static>, Progress, &'static GotlapLayout, Gotl
     Some((sim, st, layout, cfg, p))
 }
 
-/// Place the first assembler expansion of the build list (anonymous assemblers, no recipes).
+/// Plan and place assembler batches until at least three assemblers stand (anonymous, no recipes).
 fn place_assemblers(sim: &mut SimState<'static>, st: &Progress, l: &'static GotlapLayout, cfg: &GotlapConfig) -> Progress {
     let mut st = st.clone();
-    st.next_build = l.builds.iter().position(|&b| super::super::assembler_count(b).is_some()).unwrap();
-    execute(sim, &st, GotlapPostAction::PlaceNextBuild, l, cfg, None).unwrap()
+    while placed(sim, Machine::Assembler) < 3 {
+        st = execute(sim, &st, GotlapPostAction::Invest { kind: Machine::Assembler }, l, cfg, None).unwrap();
+        st = execute(sim, &st, GotlapPostAction::PlaceMachine { kind: Machine::Assembler }, l, cfg, None).unwrap();
+    }
+    st
 }
 
 fn set_recipes(actions: &[GotlapPostAction]) -> Vec<(u8, u8)> {
@@ -495,6 +498,24 @@ fn pads_wait_for_a_locked_quota_recipe() {
 }
 
 #[test]
+fn loads_wait_for_freshly_landed_queue_crafts_to_settle() {
+    let Some((mut sim, st, l, cfg, _)) = powered() else { return };
+    place_assemblers(&mut sim, &st, l, &cfg);
+    let idx = (0..factory(&sim).crafters.len()).find(|&i| factory(&sim).crafters[i].electric).unwrap();
+    sim.set_crafter_recipe(idx, RED, "").unwrap();
+    let t = sim.tick;
+    let fresh = InFlight(vec![(t - 5, "iron-gear-wheel", 1), (t - 30, "iron-gear-wheel", 1)]);
+    // Spare stock covers the newest arrival, so nothing waits.
+    sim.inv.set("iron-gear-wheel", 3);
+    fresh.settle(&mut sim, idx, 1);
+    assert_eq!(sim.tick, t);
+    // Both arrivals are needed: wait until the newest has settled.
+    sim.inv.set("iron-gear-wheel", 2);
+    fresh.settle(&mut sim, idx, 2);
+    assert_eq!(sim.tick, t - 5 + QUEUE_LAG);
+}
+
+#[test]
 fn pool_finish_spreads_work_over_staggered_machines() {
     assert_eq!(pool_finish(0, vec![]), 0);
     assert_eq!(pool_finish(10, vec![]), crate::flow::INFEASIBLE);
@@ -554,4 +575,105 @@ fn only_emptied_assemblers_without_demand_are_rerecipe_targets() {
     let at = factory(&sim).crafters[first].pos;
     let recipes: Vec<_> = sim.steps.iter().filter(|s| s.kind == crate::types::StepKind::Recipe && s.x == Some(at.x) && s.y == Some(at.y)).collect();
     assert_eq!(recipes.len(), 2, "the plan sets, then changes, the recipe");
+}
+
+/// Development probe: h_flow investment what-ifs along the best Split-2 path.
+#[test]
+#[ignore]
+fn probe_invest() {
+    use crate::flow::{FlowParams, Investment, h_flow, h_flow_after};
+    use crate::goals::gotlap::micro::{GotlapSplit1, MicroLayout, init_sim};
+    use crate::micro::time_beam_search;
+    let Some((p, map)) = map() else { return };
+    let domain = Gotlap::new(map, p);
+    let cfg = domain.candidates()[3];
+    let base = Arc::new(domain.build_layout(&cfg).unwrap());
+    let ml = MicroLayout::new(base.clone(), &cfg, p);
+    let mut opts = HybridOptions::new(20, false).split1;
+    opts.max_completions = 1;
+    let seed = SeedState::new(init_sim(&base, &cfg, p, false, true), Progress::default());
+    let c = time_beam_search::<GotlapSplit1>(vec![seed], &ml, &cfg, &opts).completions.into_iter().next().unwrap();
+    let pl: &'static PostLayout<'static> = Box::leak(Box::new(PostLayout::new(base.clone(), p)));
+    let o = HybridOptions::new(20, false).split2;
+    let (mut sim, mut st) = (c.sim.clone_with(Some(false)), c.state.clone());
+    let res = time_beam_search::<GotlapSplit2>(vec![SeedState::new(c.sim, c.state)], pl, &cfg, &o);
+    let best = res.completions.first().unwrap();
+    let g = pl.data.flow.as_ref().unwrap();
+    let fp = FlowParams::default();
+    let am = g.kind("assembling-machine-1").unwrap();
+    let furnace = g.kind("stone-furnace").unwrap();
+    let iron = g.item("iron-plate").unwrap();
+    let copper = g.item("copper-plate").unwrap();
+    let drill = g.item("burner-mining-drill");
+    let sf = g.item("stone-furnace");
+    let mut mark = 0;
+    for a in &best.history {
+        if sim.tick >= mark || matches!(a, GotlapPostAction::PlaceMachine { .. }) {
+            let s = flow_state(&sim, &pl.base, &cfg, g);
+            let e = h_flow(g, &s, &fp);
+            let after = |inv| h_flow_after(g, &s, &fp, inv).map(|x| x.total - e.total);
+            println!(
+                "t={} next={:?} h={} (res {} craft {} crit {} sup {:?} mo {:?}) am {:?} am+red {:?} lab {:?} fe {:?} cu {:?} steel {:?}",
+                sim.tick,
+                target(&st),
+                e.total, e.research, e.crafting, e.critical, e.supply, e.machine_only,
+                after(Investment::Machine { kind: am, recipe: None }),
+                after(Investment::Machine { kind: am, recipe: g.recipe(RED) }),
+                after(Investment::Lab),
+                after(Investment::Smelter { item: iron, drill, furnace: sf }),
+                after(Investment::Smelter { item: copper, drill, furnace: sf }),
+                after(Investment::Machine { kind: furnace, recipe: g.recipe("steel-plate") }),
+            );
+            mark = sim.tick + 10_000;
+        }
+        st = GotlapSplit2::execute_action(&mut sim, &st, a, pl, &cfg).unwrap();
+    }
+}
+
+#[test]
+fn machines_are_planned_then_placed_within_capacity() {
+    let Some((mut sim, st, l, cfg, p)) = powered() else { return };
+    let d = PostData::new(p);
+    // Nothing planned: the only choices are investments with capacity left, and at most INVEST_CHOICES of them.
+    let options = legal(&mut sim, &st, l, &d, &cfg);
+    assert!(!options.is_empty() && options.len() <= INVEST_CHOICES, "{options:?}");
+    assert!(options.iter().all(|a| matches!(a, GotlapPostAction::Invest { .. })), "{options:?}");
+    let (expected, _, _) = machine_items(&sim, l, &cfg, Machine::Assembler);
+    assert!(expected.iter().all(|e| e.0 == "assembling-machine-1"));
+
+    // Placing fills the next free pads in layout order, clears the plan, and never exceeds capacity.
+    let mut st = st.clone();
+    let pads: Vec<Point> = l.pads(PadKind::Assembler).map(|m| m.placement.position).collect();
+    while batch(&sim, l, &cfg, Machine::Assembler) > 0 {
+        let n = batch(&sim, l, &cfg, Machine::Assembler);
+        assert!(n <= PAD_BATCH);
+        let before = placed(&sim, Machine::Assembler);
+        assert!(execute(&mut sim, &st, GotlapPostAction::PlaceMachine { kind: Machine::Assembler }, l, &cfg, None).is_err(), "only a planned kind is placed");
+        st = execute(&mut sim, &st, GotlapPostAction::Invest { kind: Machine::Assembler }, l, &cfg, None).unwrap();
+        assert_eq!(target(&st), Some(Machine::Assembler));
+        st = execute(&mut sim, &st, GotlapPostAction::PlaceMachine { kind: Machine::Assembler }, l, &cfg, None).unwrap();
+        assert_eq!(target(&st), None);
+        let electric: Vec<Point> = factory(&sim).crafters.iter().filter(|c| c.electric).map(|c| c.pos).collect();
+        assert_eq!(electric.len(), before + n);
+        assert_eq!(electric, pads[..before + n], "pads fill in layout order");
+    }
+    assert_eq!(placed(&sim, Machine::Assembler), capacity(l, &cfg, Machine::Assembler));
+    assert!(execute(&mut sim, &st, GotlapPostAction::Invest { kind: Machine::Assembler }, l, &cfg, None).is_err(), "capacity bound");
+    assert!(!invest_options(&sim, l, &cfg, &d).contains(&Machine::Assembler));
+}
+
+#[test]
+fn investments_follow_the_flow_estimate_then_the_build_order() {
+    let Some((sim, _, l, cfg, p)) = powered() else { return };
+    let d = PostData::new(p);
+    let options = invest_options(&sim, l, &cfg, &d);
+    // Every kind offered has capacity left, and ranks follow the build order among kinds the estimate rates alike.
+    assert!(options.iter().all(|&k| batch(&sim, l, &cfg, k) > 0));
+    let first = Machine::of_build(l.builds[0]).0;
+    assert!(options.contains(&first) || options.iter().any(|&k| build_order_rank(&sim, l, &cfg, k) < build_order_rank(&sim, l, &cfg, first)) || options.len() >= 2, "{options:?}");
+    assert_eq!(build_order_rank(&sim, l, &cfg, first), 0);
+    // A kind at capacity is never offered.
+    let full = GotlapConfig { iron: sim.iron_smelters.len(), copper: sim.copper_smelters.len(), ..cfg };
+    let options = invest_options(&sim, l, &full, &d);
+    assert!(!options.contains(&Machine::Iron) && !options.contains(&Machine::Copper), "{options:?}");
 }
