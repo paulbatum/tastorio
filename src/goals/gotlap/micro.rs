@@ -1,4 +1,4 @@
-//! GOTLAP Split 1 on the micro-action engine (`docs/macro-micro-planner.md`, Section 8).
+//! GOTLAP Split 1 on the micro-action engine (`src/micro.rs`).
 //!
 //! [`GotlapSplit1`] searches from spawn until steam power is online (offshore pump, boiler, two steam engines, the
 //! boiler's fuel chest and feed inserter), machine cell 0 is wired, the starting labs are placed, ten red science

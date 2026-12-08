@@ -1,4 +1,4 @@
-//! GOTLAP Split 2 (post-power) on the micro-action engine (`docs/macro-micro-planner.md`, Section 8).
+//! GOTLAP Split 2 (post-power) on the micro-action engine (`src/micro.rs`, `docs/generic-factory-planner.md`).
 //!
 //! [`GotlapSplit2`] continues from a Split-1 handoff (steam power, cell 0, the starting labs and automation's red
 //! science in place, research queued) until the locomotive stands on its rails. It expands the factory on demand
