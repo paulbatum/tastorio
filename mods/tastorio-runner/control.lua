@@ -245,7 +245,17 @@ function handlers.recipe(step, state, c)
   local name = step[4] ~= "none" and step[4] or nil
   if name and not c.force.recipes[name].enabled then return nil, name .. " is not unlocked" end
   if step.wait_for and entity.crafting_progress > 0 then return "busy" end
-  for _, item in pairs(entity.set_recipe(name)) do c.insert(item) end
+  -- Changing a recipe hands the machine's contents back. Let queued work finish first so none is cancelled.
+  local current = entity.get_recipe()
+  if current and current.name ~= name then
+    if entity.is_crafting() then return "busy" end
+    local input = entity.get_inventory(defines.inventory.crafter_input)
+    if input and not input.is_empty() then return nil, "machine still holds ingredients" end
+  end
+  for _, item in pairs(entity.set_recipe(name)) do
+    local inserted = c.insert(item)
+    if inserted < item.count then report("warning", storage.current, "recipe change spilled " .. (item.count - inserted) .. " " .. item.name) end
+  end
   return "done"
 end
 

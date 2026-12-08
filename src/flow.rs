@@ -725,6 +725,11 @@ fn expand(g: &FlowGraph<'_>, s: &FlowState) -> Demand {
     Demand { runs, raw: gross }
 }
 
+/// Runs of each recipe still needed to reach `s`'s goal and finish its research, net of its stock.
+pub fn remaining_runs(g: &FlowGraph<'_>, s: &FlowState) -> Vec<f64> {
+    expand(g, s).runs
+}
+
 /// Smallest `t` in `[lo, hi]` with monotone `ok(t)`, or None: a galloping search, so near answers cost few probes.
 fn first_ok(lo: i64, hi: i64, mut ok: impl FnMut(i64) -> bool) -> Option<i64> {
     if ok(lo) {

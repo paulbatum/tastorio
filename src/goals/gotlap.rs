@@ -17,7 +17,8 @@ use rustc_hash::FxHashSet;
 use serde_json::Value;
 use std::{collections::BTreeSet, fmt, sync::Arc};
 mod layout;
-pub use layout::{FieldMachine, GotlapLayout, Role, TourStop, build_layout};
+pub use layout::{FieldMachine, GotlapLayout, PadKind, TourStop, build_layout};
+pub use service::Role;
 pub mod micro;
 pub mod post_micro;
 mod service;
@@ -112,6 +113,13 @@ pub fn build_list(cfg: &GotlapConfig) -> Vec<Build> {
         )
     });
     v
+}
+/// Anonymous assemblers an expansion places, if it places assemblers.
+pub fn assembler_count(b: Build) -> Option<usize> {
+    match b {
+        Build::Red(n) | Build::Green(n) | Build::Engine(n) | Build::Gear(n) | Build::Cable(n) => Some(n as usize),
+        _ => None,
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Horizon {

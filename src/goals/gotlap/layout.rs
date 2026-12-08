@@ -10,31 +10,17 @@ use anyhow::{Result, anyhow, ensure};
 use rustc_hash::FxHashSet;
 use std::{ops::Deref, sync::Arc};
 
+/// What a powered field pad holds. Assembler pads are anonymous: the planner picks (and may change) each assembler's
+/// recipe after placing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Role {
+pub enum PadKind {
     Lab,
-    Red,
-    Green,
-    Engine,
-    Gear,
-    Cable,
-}
-impl Role {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Lab => "lab",
-            Self::Red => "red",
-            Self::Green => "green",
-            Self::Engine => "engine",
-            Self::Gear => "gear",
-            Self::Cable => "cable",
-        }
-    }
+    Assembler,
 }
 #[derive(Debug)]
 pub struct FieldMachine {
     pub placement: EntityPlacement,
-    pub role: Role,
+    pub kind: PadKind,
     pub cell: usize,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,6 +44,17 @@ pub struct GotlapLayout {
     pub power_pole_crafts: i64,
     pub need_wood: i64,
     pub builds: Vec<Build>,
+}
+impl GotlapLayout {
+    /// Pads of `kind` in layout order (the order expansions fill them).
+    pub fn pads(&self, kind: PadKind) -> impl Iterator<Item = &FieldMachine> + '_ {
+        self.machines.iter().filter(move |m| m.kind == kind)
+    }
+
+    /// The field pad at `pos`.
+    pub fn pad_at(&self, pos: Point) -> Option<&FieldMachine> {
+        self.machines.iter().find(|m| m.placement.position == pos)
+    }
 }
 impl Deref for GotlapLayout {
     type Target = BaseLayout;
@@ -136,21 +133,12 @@ fn try_layout(
     let source = power.first_pole(sites, p, &avoid)?;
     avoid.insert(Tile::containing(source.position));
     let builds = build_list(cfg);
-    let mut roles = vec![Role::Lab; cfg.labs];
-    for &b in &builds {
-        let (role, count) = match b {
-            Build::Red(n) => (Role::Red, n),
-            Build::Green(n) => (Role::Green, n),
-            Build::Engine(n) => (Role::Engine, n),
-            Build::Gear(n) => (Role::Gear, n),
-            Build::Cable(n) => (Role::Cable, n),
-            _ => continue,
-        };
-        roles.extend(std::iter::repeat_n(role, count as usize));
-    }
+    let assemblers: usize = builds.iter().filter_map(|&b| super::assembler_count(b)).sum();
+    let mut kinds = vec![PadKind::Lab; cfg.labs];
+    kinds.extend(std::iter::repeat_n(PadKind::Assembler, assemblers));
     let mut cell_avoid = avoid.clone();
     cell_avoid.extend(rejected.iter().copied());
-    let cells = find_machine_cells(sites, p, power.stand, roles.len(), &cell_avoid)?;
+    let cells = find_machine_cells(sites, p, power.stand, kinds.len(), &cell_avoid)?;
     for cell in &cells {
         avoid.extend(cell.reserved_tiles());
     }
@@ -169,22 +157,22 @@ fn try_layout(
         }
         link_poles.push(links);
         for &position in &cell.slots {
-            let Some(&role) = roles.get(machines.len()) else { break };
-            let item = if role == Role::Lab { "lab" } else { "assembling-machine-1" };
+            let Some(&kind) = kinds.get(machines.len()) else { break };
+            let item = if kind == PadKind::Lab { "lab" } else { "assembling-machine-1" };
             machines.push(FieldMachine {
                 placement: EntityPlacement {
                     item: item.into(),
                     position,
                     direction: None,
                 },
-                role,
+                kind,
                 cell: i,
             });
         }
     }
     let placements: Vec<_> = machines.iter().map(|m| m.placement.clone()).collect();
     ensure!(
-        machines.len() == roles.len() && check_power_network(&power, &placements, &poles, p),
+        machines.len() == kinds.len() && check_power_network(&power, &placements, &poles, p),
         "incomplete machine field or disconnected power"
     );
     let mut steel_row = find_furnace_row(sites, p, cells[0].stand, cfg.steel_furnaces, Some(&avoid))?;

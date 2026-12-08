@@ -1,9 +1,38 @@
 //! Building and servicing the hand-fed science and engine factory.
-use super::{Build, GotlapConfig, GotlapLayout, Progress, Role, Task, TourStop, VERIFY_TICKS};
+use super::{Build, GotlapConfig, GotlapLayout, PadKind, Progress, Task, TourStop, VERIFY_TICKS};
 use crate::goals::opening;
 use crate::sim::{COAL_KJ_LO, Factory, LAB_DUR, LAB_PACK_LIMIT, Metal, PowerState, SimError, SimResult, SimState, TAKE_MARGIN, sim_bail};
 use crate::sites::dist;
 use crate::types::Tile;
+
+/// The legacy macro schedule's fixed machine roles. Roles are assigned when an expansion installs its machines (the
+/// next free pads in layout order) and tag the placed crafters; the layout's assembler pads stay anonymous.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Role {
+    Lab,
+    Red,
+    Green,
+    Engine,
+    Gear,
+    Cable,
+}
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Lab => "lab",
+            Self::Red => "red",
+            Self::Green => "green",
+            Self::Engine => "engine",
+            Self::Gear => "gear",
+            Self::Cable => "cable",
+        }
+    }
+
+    /// The role a legacy-installed crafter was tagged with.
+    pub fn of_crafter(tag: &str) -> Option<Self> {
+        [Self::Red, Self::Green, Self::Engine, Self::Gear, Self::Cable].into_iter().find(|r| r.name() == tag)
+    }
+}
 
 pub(super) const RED: &str = "automation-science-pack";
 pub(super) const GREEN: &str = "logistic-science-pack";
@@ -136,7 +165,7 @@ fn build_power(sim: &mut SimState, p: &mut Progress, l: &GotlapLayout, cfg: &Got
         drain_horizon: VERIFY_TICKS,
     });
     wire_cell(sim, l, 0)?;
-    for m in l.machines.iter().filter(|m| m.role == Role::Lab).take(cfg.labs0) {
+    for m in l.pads(PadKind::Lab).take(cfg.labs0) {
         sim.place_lab(&m.placement, "Place starting lab")?;
     }
     wait_unlock(sim, RED)?;
@@ -158,12 +187,12 @@ pub(super) fn recipe(role: Role) -> &'static str {
 }
 
 fn install_machines(sim: &mut SimState, l: &GotlapLayout, role: Role, count: usize, progress: &mut Progress) -> SimResult<()> {
-    let installed = if role == Role::Lab {
-        factory(sim).research.as_ref().unwrap().labs.len()
+    let (kind, installed) = if role == Role::Lab {
+        (PadKind::Lab, factory(sim).research.as_ref().unwrap().labs.len())
     } else {
-        factory(sim).crafters.iter().filter(|c| c.role == role.name()).count()
+        (PadKind::Assembler, factory(sim).crafters.iter().filter(|c| c.electric).count())
     };
-    let targets: Vec<_> = l.machines.iter().filter(|m| m.role == role).skip(installed).take(count).collect();
+    let targets: Vec<_> = l.pads(kind).skip(installed).take(count).collect();
     if targets.len() != count {
         sim_bail!("missing {role:?} placements");
     }
@@ -249,15 +278,15 @@ fn build_next<'a>(sim: &mut SimState<'a>, p: &mut Progress, l: &'a GotlapLayout,
             };
             install_machines(sim, l, role, n as usize, p)?;
             if role == Role::Red {
-                let mut left = factory(sim).crafters.iter().filter(|c| c.role == role.name()).count() as i64;
-                for m in l.machines.iter().filter(|m| m.role == role) {
-                    if let Some(i) = factory(sim).crafters.iter().position(|c| c.pos == m.placement.position) {
-                        if sim.inv.get("iron-gear-wheel") > 0 && sim.inv.get("copper-plate") > 0 {
-                            sim.walk_to(l.cells[m.cell].stand, "Walk to red assemblers")?;
-                            feed_assembler(sim, p, i, role, left)?;
-                        }
-                        left -= 1;
+                let reds: Vec<usize> = (0..factory(sim).crafters.len()).filter(|&i| factory(sim).crafters[i].role == role.name()).collect();
+                let mut left = reds.len() as i64;
+                for i in reds {
+                    if sim.inv.get("iron-gear-wheel") > 0 && sim.inv.get("copper-plate") > 0 {
+                        let cell = l.pad_at(factory(sim).crafters[i].pos).ok_or_else(|| SimError("red assembler off the field".into()))?.cell;
+                        sim.walk_to(l.cells[cell].stand, "Walk to red assemblers")?;
+                        feed_assembler(sim, p, i, role, left)?;
                     }
+                    left -= 1;
                 }
             }
         }
@@ -314,14 +343,14 @@ fn collect_steel(sim: &mut SimState, p: &mut Progress, l: &GotlapLayout) -> SimR
 }
 
 fn finish(sim: &mut SimState, p: &mut Progress, l: &GotlapLayout) -> SimResult<()> {
-    let engine = l.machines.iter().find(|m| m.role == Role::Engine).unwrap();
     let idx = factory(sim)
         .crafters
         .iter()
-        .position(|c| c.pos == engine.placement.position)
+        .position(|c| c.role == Role::Engine.name())
         .ok_or_else(|| SimError("engine assembler missing".into()))?;
     if sim.inv.get("engine-unit") < 20 {
-        sim.walk_to(l.cells[engine.cell].stand, "Walk to engine assembler")?;
+        let cell = l.pad_at(factory(sim).crafters[idx].pos).ok_or_else(|| SimError("engine assembler off the field".into()))?.cell;
+        sim.walk_to(l.cells[cell].stand, "Walk to engine assembler")?;
         sim.wait_crafter(idx, 20 - sim.inv.get("engine-unit"), "Wait for engines")?;
         sim.take_crafter(idx, "Take locomotive engines")?;
     }
@@ -528,16 +557,17 @@ fn service_field(sim: &mut SimState, p: &mut Progress, l: &GotlapLayout) -> SimR
         counts(Role::Cable.name()),
     ];
     for (cell_idx, cell) in l.cells.iter().enumerate().rev() {
-        for m in l.machines.iter().filter(|m| m.cell == cell_idx && m.role != Role::Lab) {
+        for m in l.pads(PadKind::Assembler).filter(|m| m.cell == cell_idx) {
             let Some(i) = factory(sim).crafters.iter().position(|c| c.pos == m.placement.position) else {
                 continue;
             };
+            let Some(role) = Role::of_crafter(factory(sim).crafters[i].role) else { continue };
             sim.walk_to(cell.stand, "Service machine cell")?;
             sim.sync_crafts();
             let c = &factory(sim).crafters[i];
             // Wait for the entire final load; after take-all only a later load can certify another take.
             let full = c.loaded * c.product.1 - c.credited;
-            let j = match m.role {
+            let j = match role {
                 Role::Red => 0,
                 Role::Green => 1,
                 Role::Engine => 2,
@@ -545,18 +575,18 @@ fn service_field(sim: &mut SimState, p: &mut Progress, l: &GotlapLayout) -> SimR
                 Role::Cable => 4,
                 Role::Lab => unreachable!(),
             };
-            if c.credit(sim.tick) >= full || (m.role != Role::Engine && assembler_load(sim, p, i, m.role, remaining[j]) > 0) {
+            if c.credit(sim.tick) >= full || (role != Role::Engine && assembler_load(sim, p, i, role, remaining[j]) > 0) {
                 work += sim.take_crafter(i, "Take assembler output")?;
             }
-            if factory(sim).crafters[i].recipe.is_none() && sim.unlock_tick(recipe(m.role)).is_some_and(|t| t <= sim.tick) {
-                sim.set_crafter_recipe(i, recipe(m.role), "Set unlocked assembler recipe")?;
+            if factory(sim).crafters[i].recipe.is_none() && sim.unlock_tick(recipe(role)).is_some_and(|t| t <= sim.tick) {
+                sim.set_crafter_recipe(i, recipe(role), "Set unlocked assembler recipe")?;
                 work += 1;
             }
-            work += feed_assembler(sim, p, i, m.role, remaining[j])?;
+            work += feed_assembler(sim, p, i, role, remaining[j])?;
             remaining[j] -= 1;
         }
-        if l.machines.iter().any(|m| m.cell == cell_idx && m.role == Role::Lab) {
-            for m in l.machines.iter().filter(|m| m.cell == cell_idx && m.role == Role::Lab) {
+        if l.pads(PadKind::Lab).any(|m| m.cell == cell_idx) {
+            for m in l.pads(PadKind::Lab).filter(|m| m.cell == cell_idx) {
                 let model = factory(sim).research.as_ref().unwrap();
                 let Some(i) = model.labs.iter().position(|&pos| pos == m.placement.position) else {
                     continue;

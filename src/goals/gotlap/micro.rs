@@ -21,7 +21,7 @@ use rayon::prelude::*;
 
 use super::post_micro::{self, PostLayout};
 use super::service::{RED, RESEARCH, pole_built, wire_cell_checked};
-use super::{Gotlap, GotlapConfig, GotlapLayout, Progress, Role};
+use super::{Gotlap, GotlapConfig, GotlapLayout, PadKind, Progress};
 use crate::blocks::drill_output;
 use crate::goals::opening::{chop_tree, loot_point_after, mine_big_rock, mine_huge_rock};
 use crate::micro::{BillOfMaterials, MicroDomain, SeedState, SharedCutoff, TimeBeamOptions, time_beam_search_shared};
@@ -334,7 +334,7 @@ fn all_poles_left(sim: &SimState<'_>, l: &GotlapLayout) -> i64 {
 }
 
 fn starting_labs<'l>(l: &'l GotlapLayout, cfg: &GotlapConfig) -> impl Iterator<Item = &'l EntityPlacement> {
-    l.machines.iter().filter(|m| m.role == Role::Lab).take(cfg.labs0).map(|m| &m.placement)
+    l.pads(PadKind::Lab).take(cfg.labs0).map(|m| &m.placement)
 }
 
 /// Items still to be placed or stocked (held and queued items count as not yet placed), by [`CRAFTS`] index.

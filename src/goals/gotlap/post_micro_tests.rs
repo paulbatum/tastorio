@@ -374,3 +374,141 @@ fn probe_drift() {
     }
     println!("done exact {} fast {}", sims[0].tick, sims[1].tick);
 }
+
+/// A powered GOTLAP factory (steam power, cell 0, starting labs, automation loaded) with plenty of held items.
+fn powered() -> Option<(SimState<'static>, Progress, &'static GotlapLayout, GotlapConfig, &'static Prototypes)> {
+    let (p, map) = map()?;
+    let domain = Gotlap::new(map, p);
+    let cfg = domain.candidates()[0];
+    let layout: &'static GotlapLayout = Box::leak(Box::new(domain.build_layout(&cfg).ok()?));
+    let mut sim = SimState::new(&layout.route_cache, p, true, false);
+    Gotlap::init_sim(&mut sim, layout, &cfg);
+    for (item, amount) in [("iron-plate", 500), ("copper-plate", 300), ("stone", 80), ("coal", 400), ("wood", 80)] {
+        sim.inv.set(item, amount);
+    }
+    let st = Gotlap::execute_task(&mut sim, &Progress::default(), crate::goals::gotlap::Task::BuildPower, layout, &cfg).ok()?;
+    let st = Gotlap::execute_task(&mut sim, &st, crate::goals::gotlap::Task::LoadAutomation, layout, &cfg).ok()?;
+    for (item, amount) in [("assembling-machine-1", 10), ("small-electric-pole", 30), ("iron-gear-wheel", 40)] {
+        sim.inv.set(item, amount);
+    }
+    Some((sim, st, layout, cfg, p))
+}
+
+/// Place the first assembler expansion of the build list (anonymous assemblers, no recipes).
+fn place_assemblers(sim: &mut SimState<'static>, st: &Progress, l: &'static GotlapLayout, cfg: &GotlapConfig) -> Progress {
+    let mut st = st.clone();
+    st.next_build = l.builds.iter().position(|&b| super::super::assembler_count(b).is_some()).unwrap();
+    execute(sim, &st, GotlapPostAction::PlaceNextBuild, l, cfg, None).unwrap()
+}
+
+fn set_recipes(actions: &[GotlapPostAction]) -> Vec<(u8, u8)> {
+    actions
+        .iter()
+        .filter_map(|a| match *a {
+            GotlapPostAction::SetRecipe { machine, recipe } => Some((machine, recipe)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn layout_assembler_pads_are_anonymous() {
+    let Some((p, map)) = map() else { return };
+    let domain = Gotlap::new(map, p);
+    for cfg in domain.candidates() {
+        let l = domain.build_layout(&cfg).unwrap();
+        assert_eq!(l.pads(PadKind::Lab).count(), cfg.labs);
+        assert_eq!(l.pads(PadKind::Assembler).count(), cfg.red + cfg.green + cfg.engine + cfg.gear + cfg.cable);
+        let first_assembler = l.machines.iter().position(|m| m.kind == PadKind::Assembler).unwrap();
+        assert!(l.machines[first_assembler..].iter().all(|m| m.kind == PadKind::Assembler), "labs fill the field first");
+        for m in &l.machines {
+            assert_eq!(l.pad_at(m.placement.position).map(|x| x.cell), Some(m.cell));
+        }
+    }
+}
+
+#[test]
+fn assembler_recipes_come_from_the_flow_graph() {
+    let Some((p, _)) = map() else { return };
+    let names = PostData::new(p).assembler_recipe_names();
+    for r in [RED, GREEN, ENGINE, "iron-gear-wheel", "copper-cable", "electronic-circuit", "inserter", "transport-belt", "pipe"] {
+        assert!(names.contains(&r), "{r} missing from {names:?}");
+    }
+    assert!(!names.contains(&"steel-plate"), "steel smelts in furnaces");
+    assert_eq!(shared_recipe_name(names.iter().position(|&n| n == RED).unwrap() as u8), Some(RED));
+}
+
+#[test]
+fn placed_assemblers_get_recipes_one_canonical_set_recipe_at_a_time() {
+    let Some((mut sim, st, l, cfg, p)) = powered() else { return };
+    let d = PostData::new(p);
+    let st = place_assemblers(&mut sim, &st, l, &cfg);
+    let electric: Vec<usize> = (0..factory(&sim).crafters.len()).filter(|&i| factory(&sim).crafters[i].electric).collect();
+    assert!(electric.len() >= 2);
+    assert!(electric.iter().all(|&i| factory(&sim).crafters[i].recipe.is_none() && factory(&sim).crafters[i].role == ASSEMBLER));
+
+    let offered = set_recipes(&legal(&mut sim, &st, l, &d, &cfg));
+    let names: Vec<&str> = offered.iter().map(|&(_, r)| d.assembler_recipe(r).unwrap()).collect();
+    let machine = offered[0].0;
+    assert!(offered.iter().all(|&(m, _)| m == machine), "only one canonical target: {offered:?}");
+    assert!(names.contains(&RED) && names.contains(&"iron-gear-wheel"), "{names:?}");
+    assert!(!names.contains(&GREEN) && !names.contains(&ENGINE), "locked recipes are not offered: {names:?}");
+
+    let red = d.assembler_recipes.iter().position(|&r| d.flow.as_ref().unwrap().recipes[r as usize].name == RED).unwrap() as u8;
+    let st = execute(&mut sim, &st, GotlapPostAction::SetRecipe { machine, recipe: red }, l, &cfg, Some(&d)).unwrap();
+    assert_eq!(factory(&sim).crafters[machine as usize].recipe, Some(RED));
+    assert!(sim.steps.iter().any(|s| s.kind == crate::types::StepKind::Recipe && s.recipe.as_deref() == Some(RED)));
+    let next = set_recipes(&legal(&mut sim, &st, l, &d, &cfg));
+    assert!(!next.is_empty() && next.iter().all(|&(m, _)| m != machine), "the next unassigned assembler is offered: {next:?}");
+}
+
+#[test]
+fn assembler_key_is_a_recipe_multiset() {
+    let Some((mut sim, st, l, cfg, _)) = powered() else { return };
+    let st = place_assemblers(&mut sim, &st, l, &cfg);
+    let electric: Vec<usize> = (0..factory(&sim).crafters.len()).filter(|&i| factory(&sim).crafters[i].electric).collect();
+    let (a, b) = (electric[0], electric[1]);
+    let mut x = sim.clone_with(Some(false));
+    let mut y = sim.clone_with(Some(false));
+    x.set_crafter_recipe(a, RED, "x").unwrap();
+    x.set_crafter_recipe(b, "iron-gear-wheel", "x").unwrap();
+    y.set_crafter_recipe(a, "iron-gear-wheel", "y").unwrap();
+    y.set_crafter_recipe(b, RED, "y").unwrap();
+    assert_eq!(post_key(&x, &st), post_key(&y, &st));
+    assert_ne!(post_key(&x, &st), post_key(&sim, &st));
+    let counts: Vec<u8> = assembler_multiset(&x).iter().map(|e| e.1).collect();
+    assert_eq!(counts.iter().map(|&n| n as usize).sum::<usize>(), electric.len());
+}
+
+#[test]
+fn only_emptied_assemblers_without_demand_are_rerecipe_targets() {
+    let Some((mut sim, st, l, cfg, p)) = powered() else { return };
+    let d = PostData::new(p);
+    let st = place_assemblers(&mut sim, &st, l, &cfg);
+    let electric: Vec<usize> = (0..factory(&sim).crafters.len()).filter(|&i| factory(&sim).crafters[i].electric).collect();
+    for &i in &electric {
+        sim.set_crafter_recipe(i, "iron-gear-wheel", "test").unwrap();
+    }
+    let cell = l.pad_at(factory(&sim).crafters[electric[0]].pos).unwrap().cell;
+    let demand = |runs: i64| MachineDemand { names: vec!["iron-gear-wheel"], runs: vec![runs], work: vec![runs * 60] };
+    assert_eq!(recipe_target(&sim, l, cell, &demand(100)), None, "gears are still wanted");
+    assert_eq!(recipe_target(&sim, l, cell, &demand(0)), Some(electric[0]), "idle and empty: the first may switch");
+
+    // Loaded work keeps a crafter's recipe until its output is collected.
+    let first = electric[0];
+    sim.walk_to(l.cells[cell].stand, "test").unwrap();
+    sim.load_crafter(first, 2, "test").unwrap();
+    let target = recipe_target(&sim, l, cell, &demand(0));
+    assert_ne!(target, Some(first));
+    let mut search = sim.clone_with(Some(false));
+    search.fast_routing = true;
+    let red = d.assembler_recipe_names().iter().position(|&n| n == RED).unwrap() as u8;
+    let action = GotlapPostAction::SetRecipe { machine: first as u8, recipe: red };
+    assert!(execute(&mut search, &st, action, l, &cfg, Some(&d)).is_err(), "search never re-recipes a loaded assembler");
+    // An exact replay collects the finished output first, then switches.
+    execute(&mut sim, &st, action, l, &cfg, None).unwrap();
+    assert_eq!(factory(&sim).crafters[first].recipe, Some(RED));
+    let at = factory(&sim).crafters[first].pos;
+    let recipes: Vec<_> = sim.steps.iter().filter(|s| s.kind == crate::types::StepKind::Recipe && s.x == Some(at.x) && s.y == Some(at.y)).collect();
+    assert_eq!(recipes.len(), 2, "the plan sets, then changes, the recipe");
+}

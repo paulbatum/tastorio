@@ -2,7 +2,8 @@
 //!
 //! [`GotlapSplit2`] continues from a Split-1 handoff (steam power, cell 0, the starting labs and automation's red
 //! science in place, research queued) until the locomotive stands on its rails. It expands the factory along
-//! `layout.builds` and runs research, steel and the locomotive kit with non-blocking [`SimState`] operations only:
+//! `layout.builds` onto the layout's anonymous assembler pads, picks (and re-picks) each assembler's recipe with
+//! [`GotlapPostAction::SetRecipe`], and runs research, steel and the locomotive kit with non-blocking [`SimState`] operations only:
 //! every action may walk or take a 1-tick dispatch, but items it builds, loads or puts must be held or queued to land
 //! by reach entry, and waiting goes through an explicit [`GotlapPostAction::WaitNextEvent`]. Service visits go only
 //! where there is work (ready output, an unlocked recipe, a load, a low burner), so the character never tours the
@@ -16,8 +17,13 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use super::service::{GREEN, RED, pole_count, recipe, service_room, top_up_goal, wire_cell_checked};
-use super::{Build, GotlapConfig, GotlapLayout, Progress, Role};
+use rustc_hash::FxHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::OnceLock;
+
+use super::service::{GREEN, RED, pole_count, service_room, top_up_goal, wire_cell_checked};
+use super::{Build, GotlapConfig, GotlapLayout, PadKind, Progress};
+use crate::flow::{FlowGraph, FlowState, RecipeId};
 use crate::micro::{BillOfMaterials, MicroDomain, SeedState, SharedCutoff, TimeBeamOptions, time_beam_search_shared};
 use crate::sim::{
     ARRIVAL_MARGIN, CoalLoopState, Crafter, Factory, LAB_DUR, LAB_PACK_LIMIT, LOW_FUEL_TICKS, Metal, ResearchModel,
@@ -42,6 +48,13 @@ const RED_ONLY: i64 = 155;
 /// Steel for 20 engines, the locomotive's 30 plates and one rail craft.
 const STEEL_TOTAL: i64 = 51;
 const ENGINES: i64 = 20;
+const ENGINE: &str = "engine-unit";
+/// Crafter tag of an anonymous field assembler (its recipe says what it makes).
+const ASSEMBLER: &str = "assembler";
+/// Held iron and copper plates a generic assembler load leaves for hand-crafting.
+const PLATE_FLOOR: [i64; 2] = [60, 30];
+/// Fewest machine ticks of remaining demand worth setting an assembler to a recipe.
+const MIN_MACHINE_WORK: i64 = 1800;
 const LOCO_CIRCUITS: i64 = 10;
 /// Gears crafted for the red assemblers beyond the room they have now.
 const RED_GEAR_BUFFER: i64 = 15;
@@ -176,8 +189,11 @@ pub enum GotlapPostAction {
     RefuelPower { coal: i64 },
     /// Place `layout.builds[next_build]` from held (or arriving) items.
     PlaceNextBuild,
-    /// Visit only assembler cells with output to take, a recipe to set or ingredients to load.
+    /// Visit only assembler cells with output to take or ingredients to load.
     ServiceCrafters,
+    /// Set crafter `machine` (the first unassigned, or idle and empty, assembler of the nearest such cell) to
+    /// [`PostData`]'s assembler recipe `recipe`, then service its cell.
+    SetRecipe { machine: u8, recipe: u8 },
     /// Visit only labs that take held research packs.
     LoadLabs,
     /// Fuel the steel furnaces and load them with held iron.
@@ -194,6 +210,10 @@ impl fmt::Display for GotlapPostAction {
         match self {
             Self::Craft { craft, count } if *craft as usize == KIT => write!(f, "Craft(green kit x{count})"),
             Self::Craft { craft, count } => write!(f, "Craft({}x{count})", CRAFTS.get(*craft as usize).unwrap_or(&"?")),
+            Self::SetRecipe { machine, recipe } => match shared_recipe_name(*recipe) {
+                Some(name) => write!(f, "SetRecipe({name} on #{machine})"),
+                None => write!(f, "SetRecipe(#{recipe} on #{machine})"),
+            },
             _ => write!(f, "{self:?}"),
         }
     }
@@ -209,10 +229,12 @@ pub struct PostProgress {
     pub seed: u8,
 }
 
-/// Structural key: expansion progress, steel/engine/locomotive stages, coarse research progress, and position.
+/// Structural key: expansion progress, steel/engine/locomotive stages, coarse research progress, position, and the
+/// assemblers as a sorted multiset of (recipe hash, count), so permuted recipe assignments share a key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PostKey {
     build: u8,
+    assemblers: Vec<(u64, u8)>,
     loops: u8,
     stages: [u8; 4],
     research: [i64; 3],
@@ -228,6 +250,10 @@ pub struct PostData<'p> {
     bom: BillOfMaterials<'p>,
     /// Ideal hand-craft ticks of one run of each of [`CRAFTS`] from raw materials.
     unit_ticks: [i64; CRAFTS.len()],
+    /// The goal's flow graph ([`FLOW_GOAL`]), the source of assembler recipes and their remaining demand.
+    flow: Option<FlowGraph<'p>>,
+    /// Recipes an assembling machine may be set to: [`GotlapPostAction::SetRecipe`]'s `recipe` indexes this.
+    assembler_recipes: Vec<RecipeId>,
 }
 
 impl<'p> PostData<'p> {
@@ -236,7 +262,61 @@ impl<'p> PostData<'p> {
         let unit_ticks = std::array::from_fn(|c| {
             bom.expand(&craft_targets(prototypes, c, 1), |_| 0).map_or(30, |d| d.craft_ticks.max(1))
         });
-        Self { bom, unit_ticks }
+        let flow = FlowGraph::new(prototypes, &FLOW_GOAL).ok();
+        let assembler_recipes = flow.as_ref().map_or_else(Vec::new, assembler_recipes);
+        Self { bom, unit_ticks, flow, assembler_recipes }
+    }
+
+    /// Name of assembler recipe `k`.
+    pub fn assembler_recipe(&self, k: u8) -> Option<&'p str> {
+        let g = self.flow.as_ref()?;
+        self.assembler_recipes.get(k as usize).map(|&r| g.recipes[r as usize].name)
+    }
+
+    /// Assembler recipe names, in [`GotlapPostAction::SetRecipe`] index order.
+    pub fn assembler_recipe_names(&self) -> Vec<&'p str> {
+        (0..self.assembler_recipes.len() as u8).filter_map(|k| self.assembler_recipe(k)).collect()
+    }
+}
+
+/// Recipes of the flow graph an assembling machine 1 can craft, in the graph's (name) order.
+fn assembler_recipes(g: &FlowGraph<'_>) -> Vec<RecipeId> {
+    g.kind("assembling-machine-1").map_or_else(Vec::new, |k| g.machine_recipes(k).collect())
+}
+
+/// Assembler recipe `k`'s name under the shared prototypes (for display only).
+fn shared_recipe_name(k: u8) -> Option<&'static str> {
+    static NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+    NAMES.get_or_init(|| Prototypes::shared().map(|p| PostData::new(p).assembler_recipe_names()).unwrap_or_default()).get(k as usize).copied()
+}
+
+/// Remaining runs of each assembler recipe (indexed like [`PostData::assembler_recipes`]), from the flow model.
+struct MachineDemand<'p> {
+    names: Vec<&'p str>,
+    runs: Vec<i64>,
+    /// Machine ticks of the remaining runs.
+    work: Vec<i64>,
+}
+
+impl<'p> MachineDemand<'p> {
+    fn new(sim: &SimState<'_>, d: &PostData<'p>) -> Self {
+        let Some(g) = d.flow.as_ref() else { return Self { names: Vec::new(), runs: Vec::new(), work: Vec::new() } };
+        let all = crate::flow::remaining_runs(g, &FlowState::from_sim(g, sim));
+        let speed = g.kind("assembling-machine-1").map_or(0.5, |k| g.kinds[k as usize].speed);
+        let mut out = Self { names: Vec::new(), runs: Vec::new(), work: Vec::new() };
+        for &r in &d.assembler_recipes {
+            let rec = &g.recipes[r as usize];
+            let runs = all[r as usize].ceil() as i64;
+            out.names.push(rec.name);
+            out.runs.push(runs);
+            out.work.push((runs as f64 * rec.hand_ticks / speed).ceil() as i64);
+        }
+        out
+    }
+
+    /// Remaining runs of `recipe` (unbounded for recipes outside the flow graph).
+    fn runs(&self, recipe: &str) -> i64 {
+        self.names.iter().position(|&n| n == recipe).map_or(i64::MAX / 4, |k| self.runs[k])
     }
 }
 
@@ -272,17 +352,28 @@ fn stock(sim: &SimState<'_>, item: &str) -> i64 {
     sim.inv.get(item) + sim.pending.iter().filter(|e| e.1 == item).map(|e| e.2).sum::<i64>()
 }
 
-fn role_of(name: &str) -> Option<Role> {
-    [Role::Red, Role::Green, Role::Engine, Role::Gear, Role::Cable].into_iter().find(|r| r.name() == name)
-}
-
 fn crafters_of<'s, 'a>(sim: &'s SimState<'a>, role: &'s str) -> impl Iterator<Item = (usize, &'s Crafter<'a>)> + 's {
     factory(sim).crafters.iter().enumerate().filter(move |(_, c)| c.role == role)
 }
 
-/// Products loaded into `role` crafters and not yet taken.
-fn in_machines(sim: &SimState<'_>, role: &str) -> i64 {
-    crafters_of(sim, role).map(|(_, c)| c.loaded * c.product.1.max(1) - c.credited).sum()
+/// Field assemblers currently set to `recipe`.
+fn crafters_making<'s, 'a>(sim: &'s SimState<'a>, recipe: &'s str) -> impl Iterator<Item = (usize, &'s Crafter<'a>)> + 's {
+    factory(sim).crafters.iter().enumerate().filter(move |(_, c)| c.electric && c.recipe == Some(recipe))
+}
+
+/// `item` loaded into field assemblers as work and not yet taken.
+fn in_machines(sim: &SimState<'_>, item: &str) -> i64 {
+    factory(sim).crafters.iter().filter(|c| c.electric && c.recipe.is_some() && c.product.0 == item).map(|c| c.loaded * c.product.1 - c.credited).sum()
+}
+
+/// Held, queued and in-assembler count of `item`.
+fn stock_all(sim: &SimState<'_>, item: &str) -> i64 {
+    stock(sim, item) + in_machines(sim, item)
+}
+
+/// Whether a crafter has handed over everything loaded into it (so its recipe may change).
+fn emptied(c: &Crafter<'_>) -> bool {
+    c.loaded * c.product.1 == c.credited
 }
 
 fn labs(sim: &SimState<'_>) -> i64 {
@@ -291,15 +382,15 @@ fn labs(sim: &SimState<'_>) -> i64 {
 
 /// Red packs delivered, held, queued or inside red assemblers.
 fn red_secured(sim: &SimState<'_>) -> i64 {
-    research(sim).map_or(0, |r| r.delivered[0]) + stock(sim, RED) + in_machines(sim, Role::Red.name())
+    research(sim).map_or(0, |r| r.delivered[0]) + stock(sim, RED) + in_machines(sim, RED)
 }
 
 /// Green packs delivered, held, inside green assemblers, or held as kits.
 fn green_secured(sim: &SimState<'_>) -> i64 {
     research(sim).map_or(0, |r| r.delivered[1])
         + stock(sim, GREEN)
-        + in_machines(sim, Role::Green.name())
-        + stock(sim, "inserter").min(stock(sim, "transport-belt"))
+        + in_machines(sim, GREEN)
+        + stock_all(sim, "inserter").min(stock_all(sim, "transport-belt"))
 }
 
 /// Red packs worth securing now: once green science unlocks, mixed research pairs each red pack with a green one,
@@ -324,16 +415,16 @@ fn unlocked_by(sim: &SimState<'_>, recipe: &str, tick: i64) -> bool {
 }
 
 fn engine_crafter<'s, 'a>(sim: &'s SimState<'a>) -> Option<(usize, &'s Crafter<'a>)> {
-    crafters_of(sim, Role::Engine.name()).next()
+    crafters_making(sim, ENGINE).find(|(_, c)| c.loaded > 0).or_else(|| crafters_making(sim, ENGINE).next())
 }
 
-/// Whether the engine assembler is (or is about to be) waiting for its 20-engine kit.
-fn engine_kit_phase(sim: &SimState<'_>, l: &GotlapLayout, st: &Progress) -> bool {
-    let pending_build = l.builds[st.next_build.min(l.builds.len())..].iter().any(|b| matches!(b, Build::Engine(_)));
-    let placed = engine_crafter(sim).is_some();
-    (placed || pending_build)
+/// Whether the locomotive's engines still wait for their 20-engine assembler kit.
+fn engine_kit_phase(sim: &SimState<'_>, _l: &GotlapLayout, st: &Progress) -> bool {
+    !st.done
+        && stock(sim, "locomotive") == 0
+        && stock_all(sim, ENGINE) < ENGINES
         && engine_crafter(sim).is_none_or(|(_, c)| c.loaded == 0)
-        && unlocked_by(sim, "engine-unit", sim.tick + ENGINE_LEAD)
+        && unlocked_by(sim, ENGINE, sim.tick + ENGINE_LEAD)
 }
 
 /// Held items assembler loads leave alone: the engine kit's gears, and the plates the current build's crafts need.
@@ -442,15 +533,11 @@ fn build_metal(b: Build) -> Option<Metal> {
     }
 }
 
-fn build_role(b: Build) -> Option<(Role, usize)> {
+/// The field pads `b` fills and how many: labs, or anonymous assemblers whatever the build's legacy role.
+fn build_pads(b: Build) -> Option<(PadKind, usize)> {
     match b {
-        Build::Labs(n) => Some((Role::Lab, n as usize)),
-        Build::Red(n) => Some((Role::Red, n as usize)),
-        Build::Green(n) => Some((Role::Green, n as usize)),
-        Build::Engine(n) => Some((Role::Engine, n as usize)),
-        Build::Gear(n) => Some((Role::Gear, n as usize)),
-        Build::Cable(n) => Some((Role::Cable, n as usize)),
-        _ => None,
+        Build::Labs(n) => Some((PadKind::Lab, n as usize)),
+        _ => super::assembler_count(b).map(|n| (PadKind::Assembler, n)),
     }
 }
 
@@ -466,10 +553,13 @@ fn smelter_count(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, idx: 
     if another { (n as usize).min(left) } else { left }
 }
 
-/// Machine placements `l.builds[idx]` installs (the next uninstalled ones of its role).
-fn machine_targets<'l>(sim: &SimState<'_>, l: &'l GotlapLayout, role: Role, n: usize) -> Vec<&'l super::FieldMachine> {
-    let installed = if role == Role::Lab { labs(sim) as usize } else { crafters_of(sim, role.name()).count() };
-    l.machines.iter().filter(|m| m.role == role).skip(installed).take(n).collect()
+/// Machine placements `l.builds[idx]` installs: the next free pads of its kind, in layout order.
+fn machine_targets<'l>(sim: &SimState<'_>, l: &'l GotlapLayout, kind: PadKind, n: usize) -> Vec<&'l super::FieldMachine> {
+    let installed = match kind {
+        PadKind::Lab => labs(sim) as usize,
+        PadKind::Assembler => factory(sim).crafters.iter().filter(|c| c.electric).count(),
+    };
+    l.pads(kind).skip(installed).take(n).collect()
 }
 
 fn target_cells(targets: &[&super::FieldMachine]) -> Vec<usize> {
@@ -495,10 +585,10 @@ fn build_items(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, idx: us
         }
         Build::SteelRow => (vec![("stone-furnace", l.steel_row.furnaces.len() as i64)], Vec::new(), 0),
         _ => {
-            let (role, n) = build_role(b).unwrap();
-            let targets = machine_targets(sim, l, role, n);
+            let (kind, n) = build_pads(b).unwrap();
+            let targets = machine_targets(sim, l, kind, n);
             let cells = target_cells(&targets);
-            let item = if role == Role::Lab { "lab" } else { "assembling-machine-1" };
+            let item = if kind == PadKind::Lab { "lab" } else { "assembling-machine-1" };
             (vec![(item, targets.len() as i64)], cells, 0)
         }
     }
@@ -516,8 +606,8 @@ fn build_stand(sim: &SimState<'_>, l: &GotlapLayout, st: &Progress) -> Option<Po
         Build::Loop => l.coal_loops.get(1 + factory(sim).extra_coal_loops.len()).map(|c| c.stand),
         Build::SteelRow => Some(l.steel_row.stand),
         _ => {
-            let (role, n) = build_role(b).unwrap();
-            let targets = machine_targets(sim, l, role, n);
+            let (kind, n) = build_pads(b).unwrap();
+            let targets = machine_targets(sim, l, kind, n);
             let cell = *target_cells(&targets).first()?;
             Some(if l.link_poles[cell].iter().any(|p| !super::service::pole_built(sim, p.position)) {
                 l.power.stand
@@ -606,11 +696,11 @@ fn wanted(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, st: &Progres
     want[POLE] = pole_count(sim, l, &cells);
 
     // Red science: gears for the red assemblers' room, or hand-crafted packs before any red assembler runs.
-    let reds: Vec<&Crafter> = crafters_of(sim, Role::Red.name()).map(|(_, c)| c).collect();
+    let reds: Vec<&Crafter> = crafters_making(sim, RED).map(|(_, c)| c).collect();
     let left = red_left(sim);
     let reserve = gear_reserve(sim, l, st);
     if !reds.is_empty() {
-        let room: i64 = reds.iter().map(|c| if c.recipe.is_some() { service_room(c, tick) } else { 10 }).sum();
+        let room: i64 = reds.iter().map(|c| service_room(c, tick)).sum();
         want[GEAR] = left.min(room + RED_GEAR_BUFFER).min(red_room(sim) + RED_GEAR_BUFFER);
     } else if let Some(Build::Red(n)) = l.builds.get(st.next_build) {
         want[GEAR] = left.min(10 * *n as i64);
@@ -622,7 +712,7 @@ fn wanted(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, st: &Progres
 
     // Green science kits (pairs), the engine kit, the locomotive's circuits, rails and the locomotive.
     let kits_left = green_left(sim);
-    want[KIT] = (kits_left + 1) / 2 + stock(sim, "inserter").min(stock(sim, "transport-belt")) / 2;
+    want[KIT] = (kits_left + 1) / 2 + stock_all(sim, "inserter").min(stock_all(sim, "transport-belt")) / 2;
     if engine_kit_phase(sim, l, st) {
         want[PIPE] = 2 * ENGINES;
     }
@@ -641,7 +731,8 @@ fn wanted(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, st: &Progres
 fn craft_runs_needed(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, st: &Progress) -> [i64; CRAFTS.len()] {
     let want = wanted(sim, l, cfg, st);
     std::array::from_fn(|c| {
-        let have = if c == KIT { stock(sim, "inserter").min(stock(sim, "transport-belt")) / 2 } else { stock(sim, CRAFTS[c]) };
+        // Assemblers' unfinished output counts: it is collected before it is needed.
+        let have = if c == KIT { stock_all(sim, "inserter").min(stock_all(sim, "transport-belt")) / 2 } else { stock_all(sim, CRAFTS[c]) };
         let net = want[c] - have;
         if net <= 0 {
             0
@@ -716,53 +807,58 @@ fn follows_canonically(last: usize, next: usize) -> bool {
 // Assemblers, labs and steel
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Ingredients to load into assembler `i` of `role`, spreading held ingredients over `remaining` assemblers.
-fn assembler_load(sim: &SimState<'_>, i: usize, role: Role, remaining: i64, reserve: LoadReserve) -> i64 {
+/// Assemblers with room for a load, per recipe: held ingredients are spread over them.
+type LoadSlots<'a> = Vec<(&'a str, i64)>;
+
+/// Crafts to load into assembler `i`, spreading held ingredients over the `remaining` assemblers of its recipe.
+/// Science packs and engines follow the research and locomotive plan; any other recipe takes what held ingredients
+/// allow (leaving [`PLATE_FLOOR`] plates and the reserves to hand-crafting), up to its remaining flow demand.
+fn assembler_load(sim: &SimState<'_>, i: usize, remaining: i64, reserve: LoadReserve, demand: &MachineDemand<'_>) -> i64 {
     let c = &factory(sim).crafters[i];
-    if c.recipe.is_none() {
-        return 0;
-    }
-    let inv = |name| sim.inv.get(name);
+    let Some(recipe) = c.recipe else { return 0 };
+    let inv = |name: &str| sim.inv.get(name);
     let remaining = remaining.max(1);
     let distribute = |n: i64| (n.max(0) + remaining - 1) / remaining;
-    let amount = match role {
-        Role::Red => distribute((inv("copper-plate") - reserve.plates[1]).min(inv("iron-gear-wheel") - reserve.gears)).min(red_room(sim)),
-        Role::Green => distribute(inv("inserter").min(inv("transport-belt"))),
-        Role::Engine if c.loaded == 0 && inv("steel-plate") >= ENGINES && inv("iron-gear-wheel") >= ENGINES && inv("pipe") >= 2 * ENGINES => {
-            ENGINES
+    let amount = match recipe {
+        RED => distribute((inv("copper-plate") - reserve.plates[1]).min(inv("iron-gear-wheel") - reserve.gears)).min(red_room(sim)),
+        GREEN => distribute(inv("inserter").min(inv("transport-belt"))),
+        ENGINE if c.loaded == 0 && inv("steel-plate") >= ENGINES && inv("iron-gear-wheel") >= ENGINES && inv("pipe") >= 2 * ENGINES => ENGINES,
+        ENGINE => 0,
+        _ => {
+            let avail = |item: &str| match item {
+                "iron-plate" => inv(item) - reserve.plates[0] - PLATE_FLOOR[0],
+                "copper-plate" => inv(item) - reserve.plates[1] - PLATE_FLOOR[1],
+                "iron-gear-wheel" => inv(item) - reserve.gears,
+                _ => inv(item),
+            };
+            let runs = c.ingredients.iter().map(|&(item, per)| avail(item) / per).min().unwrap_or(0);
+            distribute(runs).min(demand.runs(recipe))
         }
-        Role::Gear => distribute((inv("iron-plate") - 60 - reserve.plates[0]) / 2),
-        Role::Cable => distribute(inv("copper-plate") - 30 - reserve.plates[1]),
-        _ => 0,
     };
     let affordable = (sim.power_margin_kj() * 60. / (77.5 * c.craft_ticks as f64)).floor() as i64;
     let amount = amount.min(service_room(c, sim.tick)).min(affordable);
-    if role == Role::Engine && amount < ENGINES { 0 } else { amount.max(0) }
+    if recipe == ENGINE && amount < ENGINES { 0 } else { amount.max(0) }
 }
 
-/// Assemblers per role (red, green, engine, gear, cable) that can still take a load.
-fn load_slots(sim: &SimState<'_>) -> [i64; 5] {
+/// Assemblers per recipe that can still take a load.
+fn load_slots<'a>(sim: &SimState<'a>) -> LoadSlots<'a> {
     let tick = sim.tick;
-    let mut out = [0; 5];
-    for c in &factory(sim).crafters {
-        if let Some(role) = role_of(c.role)
-            && (c.recipe.is_none() || service_room(c, tick) > 0)
+    let mut out: LoadSlots<'a> = Vec::new();
+    for c in factory(sim).crafters.iter().filter(|c| c.electric) {
+        if let Some(recipe) = c.recipe
+            && service_room(c, tick) > 0
         {
-            out[role_index(role)] += 1;
+            match out.iter_mut().find(|e| e.0 == recipe) {
+                Some(e) => e.1 += 1,
+                None => out.push((recipe, 1)),
+            }
         }
     }
     out
 }
 
-fn role_index(role: Role) -> usize {
-    match role {
-        Role::Red => 0,
-        Role::Green => 1,
-        Role::Engine => 2,
-        Role::Gear => 3,
-        Role::Cable => 4,
-        Role::Lab => unreachable!(),
-    }
+fn slots_left(slots: &LoadSlots<'_>, recipe: Option<&str>) -> i64 {
+    recipe.and_then(|r| slots.iter().find(|e| e.0 == r)).map_or(0, |e| e.1)
 }
 
 /// Whether assembler `i` has finished everything loaded into it (a take-all collects it all).
@@ -771,31 +867,43 @@ fn output_full(c: &Crafter<'_>, tick: i64) -> bool {
     full > 0 && c.credit(tick) >= full
 }
 
-/// Work assembler `i` offers a visit now: (take, set recipe, load).
-fn assembler_work(sim: &SimState<'_>, i: usize, remaining: &[i64; 5], reserve: LoadReserve) -> (bool, bool, i64) {
+/// Work assembler `i` offers a visit now: (take, load).
+fn assembler_work(sim: &SimState<'_>, i: usize, slots: &LoadSlots<'_>, reserve: LoadReserve, demand: &MachineDemand<'_>) -> (bool, i64) {
     let c = &factory(sim).crafters[i];
-    let Some(role) = role_of(c.role) else { return (false, false, 0) };
-    let set = c.recipe.is_none() && unlocked_by(sim, recipe(role), sim.tick);
-    let load = assembler_load(sim, i, role, remaining[role_index(role)], reserve);
-    let take = output_full(c, sim.tick) || (load > 0 && role != Role::Engine && c.credit(sim.tick) > 0);
-    (take, set, load)
+    if !c.electric || c.recipe.is_none() {
+        return (false, 0);
+    }
+    let load = assembler_load(sim, i, slots_left(slots, c.recipe), reserve, demand);
+    let take = output_full(c, sim.tick) || (load > 0 && c.recipe != Some(ENGINE) && c.credit(sim.tick) > 0);
+    (take, load)
 }
 
-/// Assemblers in cell `cell`, by crafter index.
-fn cell_assemblers(sim: &SimState<'_>, l: &GotlapLayout, cell: usize) -> Vec<(usize, Role)> {
-    l.machines
-        .iter()
-        .filter(|m| m.cell == cell && m.role != Role::Lab)
-        .filter_map(|m| factory(sim).crafters.iter().position(|c| c.pos == m.placement.position).map(|i| (i, m.role)))
+/// Assemblers in cell `cell`, by crafter index, in pad order.
+fn cell_assemblers(sim: &SimState<'_>, l: &GotlapLayout, cell: usize) -> Vec<usize> {
+    l.pads(PadKind::Assembler)
+        .filter(|m| m.cell == cell)
+        .filter_map(|m| factory(sim).crafters.iter().position(|c| c.pos == m.placement.position))
         .collect()
+}
+
+/// The assembler [`GotlapPostAction::SetRecipe`] may set in cell `cell`: its first one without a recipe, else its
+/// first emptied one whose recipe has no demand left.
+fn recipe_target(sim: &SimState<'_>, l: &GotlapLayout, cell: usize, demand: &MachineDemand<'_>) -> Option<usize> {
+    let ams = cell_assemblers(sim, l, cell);
+    let crafters = &factory(sim).crafters;
+    ams.iter().copied().find(|&i| crafters[i].recipe.is_none()).or_else(|| {
+        ams.iter().copied().find(|&i| {
+            let c = &crafters[i];
+            c.recipe.is_some_and(|r| demand.runs(r) <= 0) && emptied(c) && c.run_end <= sim.tick
+        })
+    })
 }
 
 /// Labs in cell `cell`, by research-model index.
 fn cell_labs(sim: &SimState<'_>, l: &GotlapLayout, cell: usize) -> Vec<usize> {
     let Some(r) = research(sim) else { return Vec::new() };
-    l.machines
-        .iter()
-        .filter(|m| m.cell == cell && m.role == Role::Lab)
+    l.pads(PadKind::Lab)
+        .filter(|m| m.cell == cell)
         .filter_map(|m| r.labs.iter().position(|&p| p == m.placement.position))
         .collect()
 }
@@ -1129,7 +1237,7 @@ pub(super) fn execute<'a>(
             sim.refuel_power(coal, "Refuel steam power")?;
         }
         A::PlaceNextBuild => place_next_build(sim, &mut next, l, cfg)?,
-        A::ServiceCrafters => {
+        A::ServiceCrafters | A::SetRecipe { .. } => {
             let owned;
             let d = match data {
                 Some(d) => d,
@@ -1138,7 +1246,10 @@ pub(super) fn execute<'a>(
                     &owned
                 }
             };
-            if service_crafters(sim, st, l, cfg, d)? == 0 && searching(sim) {
+            if let A::SetRecipe { machine, recipe } = action {
+                let Some(name) = d.assembler_recipe(recipe) else { sim_bail!("unknown assembler recipe {recipe}") };
+                set_recipe(sim, st, l, cfg, d, machine as usize, name)?;
+            } else if service_crafters(sim, st, l, cfg, d)? == 0 && searching(sim) {
                 sim_bail!("no assembler work");
             }
         }
@@ -1254,10 +1365,10 @@ fn place_next_build<'a>(sim: &mut SimState<'a>, next: &mut Progress, l: &'a Gotl
             }
         }
         _ => {
-            let (role, n) = build_role(b).unwrap();
-            let targets = machine_targets(sim, l, role, n);
+            let (kind, n) = build_pads(b).unwrap();
+            let targets = machine_targets(sim, l, kind, n);
             if targets.len() != n {
-                sim_bail!("missing {role:?} placements");
+                sim_bail!("missing {kind:?} placements");
             }
             let mut needs = items.clone();
             needs.push(("small-electric-pole", pole_count(sim, l, &cells)));
@@ -1271,13 +1382,10 @@ fn place_next_build<'a>(sim: &mut SimState<'a>, next: &mut Progress, l: &'a Gotl
                     if !std::mem::replace(&mut checked, true) {
                         ready_by_reach(sim, &needs, m.placement.position)?;
                     }
-                    if role == Role::Lab {
+                    if kind == PadKind::Lab {
                         sim.place_lab(&m.placement, "Place lab")?;
                     } else {
-                        let idx = sim.place_crafter(&m.placement, role.name(), true)?;
-                        if unlocked_by(sim, recipe(role), sim.tick) {
-                            sim.set_crafter_recipe(idx, recipe(role), "Set assembler recipe")?;
-                        }
+                        sim.place_crafter(&m.placement, ASSEMBLER, true)?;
                     }
                 }
             }
@@ -1287,28 +1395,64 @@ fn place_next_build<'a>(sim: &mut SimState<'a>, next: &mut Progress, l: &'a Gotl
     Ok(())
 }
 
-/// Cells with assembler work, and that work's size, given held items.
-fn cell_work(sim: &SimState<'_>, l: &GotlapLayout, cell: usize, remaining: &[i64; 5], reserve: LoadReserve) -> i64 {
+/// Assembler work in cell `cell` given held items.
+fn cell_work(sim: &SimState<'_>, l: &GotlapLayout, cell: usize, slots: &LoadSlots<'_>, reserve: LoadReserve, demand: &MachineDemand<'_>) -> i64 {
     cell_assemblers(sim, l, cell)
         .into_iter()
-        .map(|(i, _)| {
-            let (take, set, load) = assembler_work(sim, i, remaining, reserve);
-            i64::from(take) + i64::from(set) + load
+        .map(|i| {
+            let (take, load) = assembler_work(sim, i, slots, reserve, demand);
+            i64::from(take) + load
         })
         .sum()
+}
+
+/// Take ready output from and load the assemblers of `cell`, then its labs (the character stands there).
+fn service_cell(
+    sim: &mut SimState<'_>,
+    l: &GotlapLayout,
+    cell: usize,
+    slots: &mut LoadSlots<'_>,
+    reserve: LoadReserve,
+    demand: &MachineDemand<'_>,
+) -> SimResult<i64> {
+    let mut work = 0;
+    for i in cell_assemblers(sim, l, cell) {
+        let (recipe, had_room) = {
+            let c = &factory(sim).crafters[i];
+            (c.recipe, c.recipe.is_some() && service_room(c, sim.tick) > 0)
+        };
+        if recipe.is_none() {
+            continue;
+        }
+        let (take, _) = assembler_work(sim, i, slots, reserve, demand);
+        let c = &factory(sim).crafters[i];
+        let full = output_full(c, sim.reach_tick(c.pos));
+        if take || full {
+            work += sim.take_crafter(i, "Take assembler output")?;
+        }
+        let load = assembler_load(sim, i, slots_left(slots, recipe), reserve, demand);
+        if load > 0 && sim.load_crafter(i, load, "Load assembler ingredients").is_ok() {
+            work += load;
+        }
+        if had_room && let Some(e) = slots.iter_mut().find(|e| Some(e.0) == recipe) {
+            e.1 = (e.1 - 1).max(0);
+        }
+    }
+    Ok(work + load_cell_labs(sim, l, cell)?)
 }
 
 /// Visit assembler cells nearest-first while any has work; also load labs in the cells visited. Returns work done.
 fn service_crafters(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, cfg: &GotlapConfig, d: &PostData<'_>) -> SimResult<i64> {
     let reserve = load_reserve(sim, l, cfg, st, d);
-    let mut remaining = load_slots(sim);
+    let demand = MachineDemand::new(sim, d);
+    let mut slots = load_slots(sim);
     let mut visited = vec![false; l.cells.len()];
     let mut work = 0;
     loop {
         sim.sync_crafts();
         let pos = sim.pos;
         let Some(cell) = (0..l.cells.len())
-            .filter(|&c| !visited[c] && cell_work(sim, l, c, &remaining, reserve) > 0)
+            .filter(|&c| !visited[c] && cell_work(sim, l, c, &slots, reserve, &demand) > 0)
             .min_by_key(|&c| (walk_est(sim, pos, l.cells[c].stand), c))
         else {
             break;
@@ -1316,33 +1460,36 @@ fn service_crafters(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, cfg
         visited[cell] = true;
         sim.walk_to(l.cells[cell].stand, "Service machine cell")?;
         sim.sync_crafts();
-        for (i, role) in cell_assemblers(sim, l, cell) {
-            let j = role_index(role);
-            let had_room = {
-                let c = &factory(sim).crafters[i];
-                c.recipe.is_none() || service_room(c, sim.tick) > 0
-            };
-            let (take, set, _) = assembler_work(sim, i, &remaining, reserve);
-            let c = &factory(sim).crafters[i];
-            let full = output_full(c, sim.reach_tick(c.pos));
-            if take || full {
-                work += sim.take_crafter(i, "Take assembler output")?;
-            }
-            if set {
-                sim.set_crafter_recipe(i, recipe(role), "Set unlocked assembler recipe")?;
-                work += 1;
-            }
-            let load = assembler_load(sim, i, role, remaining[j], reserve);
-            if load > 0 && sim.load_crafter(i, load, "Load assembler ingredients").is_ok() {
-                work += load;
-            }
-            if had_room {
-                remaining[j] = (remaining[j] - 1).max(0);
-            }
-        }
-        work += load_cell_labs(sim, l, cell)?;
+        work += service_cell(sim, l, cell, &mut slots, reserve, &demand)?;
     }
     Ok(work)
+}
+
+/// Set assembler `idx` to `recipe` at its cell, then service the cell.
+fn set_recipe(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, cfg: &GotlapConfig, d: &PostData<'_>, idx: usize, recipe: &str) -> SimResult<()> {
+    let Some(c) = factory(sim).crafters.get(idx).filter(|c| c.electric) else { sim_bail!("no assembler {idx}") };
+    if c.recipe == Some(recipe) {
+        sim_bail!("assembler {idx} already makes {recipe}");
+    }
+    let Some(cell) = l.pad_at(c.pos).filter(|m| m.kind == PadKind::Assembler).map(|m| m.cell) else { sim_bail!("assembler {idx} is off the field") };
+    sim.walk_to(l.cells[cell].stand, "Walk to set an assembler recipe")?;
+    sim.sync_crafts();
+    let c = &factory(sim).crafters[idx];
+    if !emptied(c) {
+        if searching(sim) {
+            sim_bail!("assembler {idx} still holds work");
+        }
+        // An exact replay may arrive before the last output is ready; collect it first.
+        let left = c.loaded * c.product.1 - c.credited;
+        sim.wait_crafter(idx, left, "Wait to empty an assembler before changing its recipe")?;
+        sim.take_crafter(idx, "Take assembler output")?;
+    }
+    sim.set_crafter_recipe(idx, recipe, "Set assembler recipe")?;
+    let reserve = load_reserve(sim, l, cfg, st, d);
+    let demand = MachineDemand::new(sim, d);
+    let mut slots = load_slots(sim);
+    service_cell(sim, l, cell, &mut slots, reserve, &demand)?;
+    Ok(())
 }
 
 /// Load held packs into the labs of `cell` (the character stands there). Returns packs loaded.
@@ -1475,20 +1622,19 @@ fn legal(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'
 
     // Assemblers, labs and steel.
     let reserve = load_reserve(sim, l, cfg, st, d);
-    let remaining = load_slots(sim);
+    let demand = MachineDemand::new(sim, d);
+    let slots = load_slots(sim);
     let mut crafter_work = 0;
     let mut urgent = false;
     for (i, c) in factory(sim).crafters.iter().enumerate() {
-        if role_of(c.role).is_none() {
-            continue;
-        }
-        let (take, set, load) = assembler_work(sim, i, &remaining, reserve);
-        crafter_work += 5 * i64::from(take) + 5 * i64::from(set) + load;
+        let (take, load) = assembler_work(sim, i, &slots, reserve, &demand);
+        crafter_work += 5 * i64::from(take) + load;
         urgent |= load > 0 && c.run_end <= tick + 600;
     }
     if crafter_work >= 5 || urgent {
         out.push(A::ServiceCrafters);
     }
+    out.extend(set_recipe_actions(sim, l, &demand));
     let (packs, dry) = lab_trip(sim);
     if packs >= LAB_TRIP_PACKS || dry {
         out.push(A::LoadLabs);
@@ -1517,6 +1663,29 @@ fn legal(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'
         }
     }
     out
+}
+
+/// [`GotlapPostAction::SetRecipe`] choices: the nearest cell's [`recipe_target`], set to any other assembler recipe
+/// that is unlocked on arrival and still has [`MIN_MACHINE_WORK`] of demand.
+fn set_recipe_actions(sim: &SimState<'_>, l: &GotlapLayout, demand: &MachineDemand<'_>) -> Vec<GotlapPostAction> {
+    let pos = sim.pos;
+    let Some((cell, idx)) = (0..l.cells.len())
+        .filter_map(|c| recipe_target(sim, l, c, demand).map(|i| (c, i)))
+        .min_by_key(|&(c, _)| (walk_est(sim, pos, l.cells[c].stand), c))
+    else {
+        return Vec::new();
+    };
+    let Ok(machine) = u8::try_from(idx) else { return Vec::new() };
+    let arrive = sim.tick + walk_est(sim, pos, l.cells[cell].stand);
+    let current = factory(sim).crafters[idx].recipe;
+    (0..demand.names.len())
+        .filter(|&k| {
+            let name = demand.names[k];
+            Some(name) != current && demand.work[k] >= MIN_MACHINE_WORK && unlocked_by(sim, name, arrive)
+        })
+        .filter_map(|k| u8::try_from(k).ok())
+        .map(|recipe| GotlapPostAction::SetRecipe { machine, recipe })
+        .collect()
 }
 
 /// Whether held stone falls short of the remaining expansions and the rails.
@@ -1597,7 +1766,7 @@ fn h_split2(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'_
     }
     let tick = sim.tick;
     let f = factory(sim);
-    let count = |role: &str| f.crafters.iter().filter(|c| c.role == role).count() as i64;
+    let count = |recipe: &str| crafters_making(sim, recipe).count() as i64;
     let n_labs = labs(sim);
 
     // Research: funded work runs out at `last`; unfunded work then runs on the eventual labs.
@@ -1616,13 +1785,13 @@ fn h_split2(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'_
     let t_research = (last - tick).max(0) + unfunded / (cfg.labs as i64).max(n_labs).max(1) + unfunded / (8 * n_labs.max(1));
 
     // Science assemblers.
-    let reds = count(Role::Red.name());
-    let greens = count(Role::Green.name());
+    let reds = count(RED);
+    let greens = count(GREEN);
     let red_left = red_left(sim);
     let t_red = red_left * RED_PACK_TICKS / reds.max(1).max(if reds == 0 { cfg.red as i64 } else { 1 }) + if reds == 0 { 3000 } else { 0 };
     let green_unlock = sim.unlock_tick(GREEN).map_or(0, |t| (t - tick).max(0));
     // Held kits still need assembler time: only delivered, held and in-machine packs are produced.
-    let green_made = r.map_or(0, |r| r.delivered[1]) + stock(sim, GREEN) + in_machines(sim, Role::Green.name());
+    let green_made = r.map_or(0, |r| r.delivered[1]) + stock(sim, GREEN) + in_machines(sim, GREEN);
     let green_to_make = (GREEN_TOTAL + n_labs + 1 - green_made).max(0);
     let t_green = green_unlock + green_to_make * GREEN_PACK_TICKS / if greens == 0 { cfg.green as i64 } else { greens } + if greens == 0 { 3000 } else { 0 };
 
@@ -1646,7 +1815,7 @@ fn h_split2(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'_
         ("electronic-circuit", if loco_done { 0 } else { LOCO_CIRCUITS }),
         ("rail", if st.done { 0 } else { 2 }),
     ];
-    let have = |i: &str| stock(sim, i);
+    let have = |i: &str| stock_all(sim, i);
     let (craft_ticks, iron, copper) = d.bom.expand(&targets, have).map_or((0, 0, 0), |dm| {
         (dm.craft_ticks, dm.raw.get("iron-plate").copied().unwrap_or(0), dm.raw.get("copper-plate").copied().unwrap_or(0))
     });
@@ -1679,10 +1848,34 @@ fn h_split2(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'_
 // MicroDomain
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Stable hash of an assembler's recipe (0 for none).
+fn recipe_hash(recipe: Option<&str>) -> u64 {
+    recipe.map_or(0, |r| {
+        let mut h = FxHasher::default();
+        r.hash(&mut h);
+        h.finish() | 1
+    })
+}
+
+/// Field assemblers as a sorted multiset of (recipe hash, count).
+fn assembler_multiset(sim: &SimState<'_>) -> Vec<(u64, u8)> {
+    let mut hashes: Vec<u64> = factory(sim).crafters.iter().filter(|c| c.electric).map(|c| recipe_hash(c.recipe)).collect();
+    hashes.sort_unstable();
+    let mut out: Vec<(u64, u8)> = Vec::new();
+    for h in hashes {
+        match out.last_mut() {
+            Some(e) if e.0 == h => e.1 = e.1.saturating_add(1),
+            _ => out.push((h, 1)),
+        }
+    }
+    out
+}
+
 fn post_key(sim: &SimState<'_>, st: &Progress) -> PostKey {
     let delivered = research(sim).map_or([0, 0], |r| r.delivered);
     PostKey {
         build: st.next_build as u8,
+        assemblers: assembler_multiset(sim),
         loops: sim.coal_loops_built() as u8,
         stages: [st.steel, st.engines, u8::from(st.loco_kit), u8::from(st.done)],
         research: [delivered[0] / 20, delivered[1] / 20, st.kits_queued / 30],
@@ -1698,7 +1891,10 @@ fn post_dominance(sim: &SimState<'_>, st: &Progress) -> PostDominance {
     if let Some(r) = f.research.as_ref() {
         v.extend([r.delivered[0], r.delivered[1], r.head as i64, r.progress]);
     }
-    for c in &f.crafters {
+    // Same-key states hold the same recipe multiset; align crafters by recipe so permutations compare like for like.
+    let mut crafters: Vec<&Crafter> = f.crafters.iter().collect();
+    crafters.sort_by_key(|c| (c.electric, c.recipe));
+    for c in crafters {
         v.extend([c.loaded, -c.run_end.max(tick), c.fuel_until.unwrap_or(0)]);
     }
     for metal in [Metal::Iron, Metal::Copper] {
