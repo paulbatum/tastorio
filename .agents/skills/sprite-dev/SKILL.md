@@ -68,7 +68,7 @@ This pulls the plan JSON from the Sprite, installs `tastorio-run` into Windows F
 
 ## Checkpoints, file transfer, and git sync
 
-- **Checkpoints** (~1s full-filesystem snapshot; take one before risky refactors or environment changes):
+- **Checkpoints** (~1s full-filesystem snapshot; use only for environment/OS/toolchain changes, not normal code development — git handles code):
   ```sh
   fly sprites checkpoint create --comment "<reason>"
   fly sprites checkpoint list
