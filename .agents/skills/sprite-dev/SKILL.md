@@ -54,13 +54,18 @@ fly sprites exec -- bash -c 'cd ~/tastorio && git fetch -q && git status -sb && 
   Always include `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0` in `-p` mode so background subagents/workflows aren't killed at 10 minutes. See `.agents/skills/cli-delegation/SKILL.md` for `--model`, `--effort ultracode`, `--output-format json`, and read-only `--tools`.
 - **Long-running or unattended jobs (surviving laptop sleep/disconnect):**
   Sprites auto-pause after ~30s whenever there is no active inbound HTTP request, no detachable session writing `stdout`, and no active **Tasks API** lease. Plain `tmux` with output redirected to a file does **not** prevent auto-pause, and `sprite-env services` auto-restart on boot/wake but also do not keep a Sprite awake.
-  To run an unattended job inside `tmux` without the Sprite pausing mid-run, acquire a **Tasks API** lease over `/.sprite/api.sock` via `sprite-env curl` (and release it on exit with `trap` so the Sprite returns to sleep when done):
+  To run an unattended job inside `tmux` without the Sprite pausing mid-run, acquire a **Tasks API** lease over `/.sprite/api.sock` via `sprite-env curl` with a self-renewing background heartbeat inside the Sprite (and release it on exit with `trap` so the Sprite returns to sleep when done):
   ```sh
-  # Inside the tmux script:
-  sprite-env curl -s -X POST http://localhost/v1/tasks -H "Content-Type: application/json" -d '{"name":"work","expire":"3600s"}'
-  trap 'sprite-env curl -s -X DELETE http://localhost/v1/tasks/work >/dev/null 2>&1' EXIT
+  # Inside the tmux script (runs 100% autonomously on the Sprite):
+  (while true; do
+    sprite-env curl -s -X DELETE http://localhost/v1/tasks/work >/dev/null 2>&1
+    sprite-env curl -s -X POST http://localhost/v1/tasks -H "Content-Type: application/json" -d '{"name":"work","expire":"3600s"}' >/dev/null
+    sleep 1800
+  done) &
+  HB_PID=$!
+  trap 'kill $HB_PID 2>/dev/null; sprite-env curl -s -X DELETE http://localhost/v1/tasks/work >/dev/null 2>&1' EXIT
   ```
-  List active leases with `sprite-env curl -s http://localhost/v1/tasks`. For jobs exceeding 1 hour, renew the lease periodically (re-POST the same `name`) until the job exits.
+  List active leases with `sprite-env curl -s http://localhost/v1/tasks`.
 
 ## Installing a Sprite plan in Windows Factorio
 
