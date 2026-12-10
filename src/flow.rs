@@ -810,6 +810,59 @@ fn first_ok(lo: i64, hi: i64, mut ok: impl FnMut(i64) -> bool) -> Option<i64> {
     Some(b)
 }
 
+/// Smallest `t` in `[lo, hi]` with `f(t) >= 0` for a non-decreasing, continuous, piecewise-linear slack `f`, or
+/// None: secant steps bracket it, then false position (Illinois, with bisection when the bracket shrinks slowly)
+/// narrows the bracket to one tick. Piecewise-linear slacks need a few probes where [`first_ok`] needs twenty.
+fn first_nonneg(lo: i64, hi: i64, mut f: impl FnMut(i64) -> f64) -> Option<i64> {
+    let (mut a, mut fa) = (lo, f(lo));
+    if fa >= 0.0 {
+        return Some(lo);
+    }
+    let mut step = 512;
+    let (mut b, mut fb) = loop {
+        let probe = (a + step).min(hi);
+        let fp = f(probe);
+        if fp >= 0.0 {
+            break (probe, fp);
+        }
+        if probe >= hi {
+            return None;
+        }
+        // Extrapolate the secant (it overshoots convex slacks, bracketing the root at once), at least doubling.
+        let slope = (fp - fa) / (probe - a) as f64;
+        let jump = if slope > 0.0 && fp.is_finite() { (-fp / slope).min(1e15).ceil() as i64 + 1 } else { 0 };
+        step = jump.max(step * 2);
+        (a, fa) = (probe, fp);
+    };
+    let mut side = 0i8;
+    let mut bisect = false;
+    while b - a > 1 {
+        let width = b - a;
+        let x = if !bisect && fa.is_finite() && fb.is_finite() && fb > fa {
+            let r = a as f64 + width as f64 * (-fa / (fb - fa));
+            (r.ceil() as i64).clamp(a + 1, b - 1)
+        } else {
+            a + width / 2
+        };
+        let fx = f(x);
+        if fx >= 0.0 {
+            (b, fb) = (x, fx);
+            if side == 1 {
+                fa *= 0.5;
+            }
+            side = 1;
+        } else {
+            (a, fa) = (x, fx);
+            if side == -1 {
+                fb *= 0.5;
+            }
+            side = -1;
+        }
+        bisect = !bisect && (b - a) * 2 > width;
+    }
+    Some(b)
+}
+
 /// Earliest tick machines starting at `starts` (ascending) complete `work` machine-ticks between them, or None
 /// without machines.
 fn spread_finish(starts: &[i64], work: f64) -> Option<i64> {
@@ -955,11 +1008,11 @@ impl PackMakers {
     }
 }
 
-/// Whether the cumulative pack `need` can be made by `tau`: each pack's own machines first, then for every unlock
-/// window (the packs unlocking at or after `u`) the shared machines and the hand's pack share after `u` (Hall's
-/// condition over the nested windows).
+/// How far the cumulative pack `need` is from being made by `tau` (non-negative once it is), in hand ticks: each
+/// pack's own machines first, then for every unlock window (the packs unlocking at or after `u`) the shared machines
+/// and the hand's pack share after `u` (Hall's condition over the nested windows).
 #[allow(clippy::too_many_arguments)]
-fn packs_fit(
+fn packs_slack(
     m: &PackMakers,
     ded: &[Vec<(i64, i64, f64)>],
     shared: &[(i64, f64)],
@@ -967,9 +1020,8 @@ fn packs_fit(
     unlock: &[i64],
     tau: i64,
     share: f64,
-) -> bool {
+) -> f64 {
     let mut work = [0.0f64; MAX_PACKS];
-    let mut any = false;
     for k in 0..need.len() {
         if need[k] <= 0.0 {
             continue;
@@ -977,21 +1029,17 @@ fn packs_fit(
         let u = unlock[k];
         let made: f64 = ded[k].iter().map(|&(st, stop, rate)| (tau.min(stop) - st.max(u)).max(0) as f64 * rate).sum();
         let short = need[k] - made;
-        if short > 1e-9 {
+        if short > 0.0 {
             if m.ticks[k].is_infinite() {
-                return false;
+                return f64::NEG_INFINITY;
             }
             work[k] = short * m.ticks[k];
-            any = true;
         }
     }
-    if !any {
-        return true;
-    }
-    let (mut acc, mut hand_ok, mut prev) = (0.0, true, i64::MAX);
-    while let Some(u) = (0..need.len()).filter(|&k| work[k] > 0.0 && unlock[k] < prev).map(|k| unlock[k]).max() {
+    let (mut slack, mut acc, mut hand_ok, mut prev) = (f64::INFINITY, 0.0, true, i64::MAX);
+    while let Some(u) = (0..need.len()).filter(|&k| need[k] > 0.0 && unlock[k] < prev).map(|k| unlock[k]).max() {
         for k in 0..need.len() {
-            if work[k] > 0.0 && unlock[k] == u {
+            if need[k] > 0.0 && unlock[k] == u {
                 acc += work[k];
                 hand_ok &= m.hand[k];
             }
@@ -1000,12 +1048,10 @@ fn packs_fit(
         if hand_ok {
             cap += share * (tau - m.hand_start.max(u)).max(0) as f64;
         }
-        if acc > cap + 1e-6 {
-            return false;
-        }
+        slack = slack.min(cap - acc + 1e-6);
         prev = u;
     }
-    true
+    slack
 }
 
 /// [`research_done`]'s answer.
@@ -1096,10 +1142,10 @@ fn research_done(
         if lab_end < never && need.iter().any(|&n| n > 0.0) {
             // The last unit starts once its packs exist (a pipelined tail, not the technology's whole lab time).
             let tail = (tech.unit_ticks.ceil() as i64).min(lab_end - start);
-            let fit = |tau: i64| packs_fit(makers, &ded, &shared, &need, &unlock, tau, p.hand_pack_share);
+            let slack = |tau: i64| packs_slack(makers, &ded, &shared, &need, &unlock, tau, p.hand_pack_share);
             let probe = lab_end - tail;
-            if !fit(probe) {
-                let tau = first_ok(lo.max(probe + 1), never, fit).unwrap_or(never);
+            if slack(probe) < 0.0 {
+                let tau = first_nonneg(lo.max(probe + 1), never, slack).unwrap_or(never);
                 lo = tau;
                 end = tau + tail;
             }
@@ -1153,9 +1199,10 @@ struct CraftCtx<'a> {
     runs: &'a [f64],
 }
 
-/// Whether all remaining crafts fit by tick `t`. Machine capacity goes to machine-only work, then science packs (the
+/// How far the remaining crafts are from fitting by tick `t` (non-negative once they do), in machine ticks for
+/// machine-only work and hand ticks for the rest. Machine capacity goes to machine-only work, then science packs (the
 /// hand only gives them [`FlowParams::hand_pack_share`] of its time), then other dual-eligible work.
-fn craft_fits(g: &FlowGraph<'_>, p: &FlowParams, c: &CraftCtx<'_>, t: i64, residual: &mut [f64]) -> bool {
+fn craft_slack(g: &FlowGraph<'_>, p: &FlowParams, c: &CraftCtx<'_>, t: i64, residual: &mut [f64]) -> f64 {
     residual.copy_from_slice(c.runs);
     for &(r, start, stop, rate) in c.ded {
         residual[r as usize] -= (t.min(stop) - start).max(0) as f64 * rate;
@@ -1181,20 +1228,19 @@ fn craft_fits(g: &FlowGraph<'_>, p: &FlowParams, c: &CraftCtx<'_>, t: i64, resid
             _ => {}
         }
     }
+    let mut slack = f64::INFINITY;
     for k in 0..nk.min(4) {
         let cap = c.pool[k].iter().take_while(|&&st| st < t).map(|&st| (t - st) as f64).sum::<f64>() * p.machine_utilization;
         let virt = c.virt[k].map_or(0.0, |v| (t - v).max(0) as f64 * p.machine_utilization);
-        if only[k] > cap + virt + 1e-6 {
-            return false;
-        }
-        let spare = (cap - (only[k] - virt).max(0.0)) * g.kinds[k].speed / p.machine_slow;
+        slack = slack.min(cap + virt - only[k]);
+        let spare = (cap - (only[k] - virt).max(0.0)).max(0.0) * g.kinds[k].speed / p.machine_slow;
         hand_packs += (pack[k] - spare).max(0.0);
         hand += (dual[k] - (spare - pack[k]).max(0.0)).max(0.0);
     }
     if hand_packs > 0.0 {
         hand += hand_packs / p.hand_pack_share;
     }
-    hand <= (t - c.hand_free).max(0) as f64 + 1e-6
+    slack.min((t - c.hand_free).max(0) as f64 - hand) + 1e-6
 }
 
 /// Earliest tick `need` more plates of `sup` exist, counting sources it may still build into `free_slots`.
@@ -1332,29 +1378,24 @@ pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate 
             .collect();
 
         let ctx = CraftCtx { ded: &ded, pool: &pool, virt: &virt, hand_free: hand_start, extra_hand, runs: &d.runs };
-        let crafting = first_ok(now, never, |t| craft_fits(g, p, &ctx, t, &mut scratch)).unwrap_or(never);
+        let crafting = first_nonneg(now, never, |t| craft_slack(g, p, &ctx, t, &mut scratch)).unwrap_or(never);
 
         // Machine-only recipes: on their own machines, else on the first free machine of their kind, once usable.
-        let machine_finish = |r: usize| -> i64 {
-            let rec = &g.recipes[r];
-            let Some(k) = rec.machine else { return never };
-            let mut st: Vec<i64> = ded.iter().filter(|e| e.0 as usize == r).map(|e| e.1).collect();
+        let mut machine_only = vec![now; nk];
+        let mut only_done: Vec<(RecipeId, i64)> = Vec::new();
+        let mut st: Vec<i64> = Vec::new();
+        for (r, rec) in g.recipes.iter().enumerate() {
+            let Some(k) = rec.machine.filter(|_| !rec.hand && d.runs[r] > 0.0) else { continue };
+            st.clear();
+            st.extend(ded.iter().filter(|e| e.0 as usize == r).map(|e| e.1));
             if st.is_empty() {
-                let Some(first) = pool[k as usize].first().copied().into_iter().chain(virt[k as usize]).min() else { return never };
-                st.push(first.max(ready[r]));
+                st.extend(pool[k as usize].first().copied().into_iter().chain(virt[k as usize]).min().map(|first| first.max(ready[r])));
             }
             st.sort_unstable();
             let work = d.runs[r] * g.machine_ticks(r as RecipeId, k, p) / p.machine_utilization;
-            spread_finish(&st, work).unwrap_or(never).min(never)
-        };
-        let mut machine_only = vec![now; nk];
-        for (r, rec) in g.recipes.iter().enumerate() {
-            if let Some(k) = rec.machine
-                && !rec.hand
-                && d.runs[r] > 0.0
-            {
-                machine_only[k as usize] = machine_only[k as usize].max(machine_finish(r));
-            }
+            let f = spread_finish(&st, work).unwrap_or(never).min(never);
+            machine_only[k as usize] = machine_only[k as usize].max(f);
+            only_done.push((r as RecipeId, f));
         }
         let machine_only: Vec<i64> = machine_only.into_iter().map(|f| f - now).collect();
 
@@ -1390,7 +1431,8 @@ pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate 
                 }
                 (ready[r as usize] + (n / rate).ceil() as i64, one)
             } else {
-                (machine_finish(r as usize), rec.machine.map_or(f64::INFINITY, |k| g.machine_ticks(r, k, p)))
+                let f = only_done.iter().find(|e| e.0 == r).map_or(never, |e| e.1);
+                (f, rec.machine.map_or(f64::INFINITY, |k| g.machine_ticks(r, k, p)))
             };
             if f >= never {
                 item_done[i as usize] = never;

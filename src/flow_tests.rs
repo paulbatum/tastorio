@@ -480,3 +480,28 @@ fn busy_machines_join_after_their_own_work() {
     assert!((busy.total - idle.total).abs() <= 100, "{busy:?} vs {idle:?}");
 }
 
+
+
+#[test]
+fn secant_search_finds_the_first_nonnegative_tick() {
+    // Non-decreasing piecewise-linear slacks (sums of ramps, some flat stretches, a hard floor) against a plain scan.
+    let mut seed = 12345u64;
+    let mut rand = move |n: i64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) as i64).rem_euclid(n)
+    };
+    for case in 0..300 {
+        let ramps: Vec<(i64, f64)> = (0..1 + rand(6)).map(|_| (rand(50_000), (1 + rand(100)) as f64 / 37.0)).collect();
+        let need = rand(80_000) as f64 + 0.5;
+        let cap = rand(3) == 0;
+        let f = |t: i64| {
+            let made: f64 = ramps.iter().map(|&(s, r)| (t - s).max(0) as f64 * r).sum();
+            let made = if cap { made.min(need * 1.5) } else { made };
+            made - need
+        };
+        let lo = rand(20_000);
+        let hi = lo + 400_000;
+        let expect = first_ok(lo, hi, |t| f(t) >= 0.0);
+        assert_eq!(first_nonneg(lo, hi, f), expect, "case {case}: {ramps:?} need {need}");
+    }
+}
