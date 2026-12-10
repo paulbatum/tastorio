@@ -57,11 +57,13 @@ To guide the beam across multi-minute investment horizons without hand-tuned pri
 ### Makespan estimation
 For a given `SimState`, estimate the minimum remaining ticks across coupled bottlenecks:
 
-1. **Research chain:** Remaining tech-tree pack durations divided by lab capacity (accounting for tech-unlock precedence and mixed-pack gates).
-2. **Crafting throughput (hand + machines):** Total remaining craft-seconds across all BOM recipes. Assign machine-only recipes to machines; split dual-eligible recipes (gears, cables, circuits, inserters, belts, science) optimally between the character's 1× queue and installed + optionally built assemblers (charging each added assembler its plate/craft build cost and service tax).
+1. **Research chain:** Remaining tech-tree pack durations divided by lab capacity (accounting for tech-unlock precedence and mixed-pack gates), in the simulator's lab-queue order. When packs are short, a technology also ends no earlier than one unit after the cumulative packs it needs exist: each pack's own machines, then (per unlock window, since locked packs can only use capacity after their unlock) idle, released and optionally built machines, plus a small share of the hand's time (`hand_pack_share`).
+2. **Crafting throughput (hand + machines):** Total remaining craft-seconds across all BOM recipes. Assign machine-only recipes to machines; split dual-eligible recipes (gears, cables, circuits, inserters, belts, science) optimally between the character's 1× queue and installed + optionally built assemblers (charging each added assembler its plate/craft build cost and service tax). Machines cover science packs first, since the hand only gives them its pack share.
 3. **Resource supply (iron, copper, steel, coal):** Smooth ramp lower bound from current smelter counts and remaining layout slot capacity, including fuel debt up to each machine's `fuel_until`.
 
 `h_flow` returns the bottleneck makespan `max(research, crafting, iron, copper, steel)` plus any mandatory unlock-gate latencies.
+
+A machine set to a recipe is dedicated to it until its recipe's runs are done (a science-pack machine no earlier than the last technology consuming its pack starts, since the labs throttle it), or until the next unlock that re-plans its kind (a lab pack or machine-only recipe); it then joins the pool free for any recipe after a re-recipe visit. Machine-only recipes run on their own machines, else on the first free machine of their kind (GOTLAP loads its whole engine kit into one assembler), and a kind with no machine but a free slot counts one built at once, so no state is infeasible while capacity can still be built or re-reciped.
 
 ### Why this discovers assemblers automatically
 When hand-crafting saturates (e.g., 25+ minutes of gears, circuits, inserters, and belts in a GOTLAP run), adding an assembler (or re-reciping an idle one) immediately reduces the `crafting` makespan term by far more than its ~7s craft + 22 iron cost. Investment branches therefore rank ahead of myopic non-investment branches inside the very next time bucket, so the beam discovers both *which* recipes to offload and *when* to pivot machines.
