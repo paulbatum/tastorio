@@ -239,7 +239,16 @@ impl<'p> FlowGraph<'p> {
         let mut tech_names: Vec<&'p str> = tech_set.into_iter().collect();
         tech_names.sort_unstable();
 
-        // Research order: Kahn's algorithm, preferring fewer pack kinds, then less work, then name.
+        // Research order: Kahn's algorithm, preferring fewer pack kinds, then technologies that unlock production (a
+        // science pack the closure's research consumes, or a crafting machine or lab) so it can start early, then less
+        // work, then name.
+        let mut producers: FxHashSet<&str> =
+            tech_names.iter().flat_map(|t| p.technologies[*t].ingredients.iter().map(|(i, _)| i.as_str())).collect();
+        producers.extend(kinds.iter().filter_map(|&(entity, _)| place_item(entity)));
+        producers.extend(place_item("lab"));
+        let unlocks_production = |t: &str| {
+            chosen.values().any(|r| unlock_of.get(r.name.as_str()) == Some(&t) && r.products.iter().any(|(i, _)| producers.contains(i.as_str())))
+        };
         let mut order_techs: Vec<&'p str> = Vec::new();
         let mut placed: FxHashSet<&str> = FxHashSet::default();
         while order_techs.len() < tech_names.len() {
@@ -249,7 +258,7 @@ impl<'p> FlowGraph<'p> {
                 .filter(|t| p.technologies[**t].prerequisites.iter().all(|pre| placed.contains(pre.as_str())))
                 .min_by_key(|t| {
                     let tp = &p.technologies[**t];
-                    (tp.ingredients.len(), tp.count.unwrap_or(0) * tp.time.unwrap_or(0.0) as i64, **t)
+                    (tp.ingredients.len(), !unlocks_production(t), tp.count.unwrap_or(0) * tp.time.unwrap_or(0.0) as i64, **t)
                 })
                 .copied()
                 .ok_or_else(|| anyhow!("technology prerequisites form a cycle"))?;

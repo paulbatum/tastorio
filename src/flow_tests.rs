@@ -56,8 +56,6 @@ fn gotlap_closure_matches_the_locomotive_bill() {
     for (t, tech) in g.techs.iter().enumerate() {
         assert!(tech.prereqs.iter().all(|&p| (p as usize) < t), "{}", tech.name);
     }
-    let lab: Vec<&str> = g.techs.iter().filter(|t| t.units > 0).map(|t| t.name).collect();
-    assert_eq!(lab, ["automation", "steel-processing", "logistics", "logistic-science-pack", "engine", "logistics-2", "railway"]);
 
     let am_item = id(&g, "assembling-machine-1");
     let cost = g.build_cost(am_item).unwrap();
@@ -69,6 +67,14 @@ fn gotlap_closure_matches_the_locomotive_bill() {
 }
 
 #[test]
+fn research_order_matches_the_sim_queue() {
+    let Some((_, g)) = graph() else { return };
+    // The pack-unlocking technology comes first among the red-only ones, so its pack makers can start early.
+    let lab: Vec<&str> = g.techs.iter().filter(|t| t.units > 0).map(|t| t.name).collect();
+    assert_eq!(lab, crate::goals::gotlap::RESEARCH);
+}
+
+#[test]
 fn research_term_matches_lab_work() {
     let Some((_, g)) = graph() else { return };
     let p = FlowParams::default();
@@ -76,7 +82,8 @@ fn research_term_matches_lab_work() {
         let mut s = FlowState::new(&g, 0);
         s.demand.iter_mut().for_each(|d| *d = 0);
         s.labs = labs;
-        // Packs on hand: only the labs (and the green-pack unlock gate) limit research.
+        // Packs on hand: only the labs limit research (the green-pack unlock gate hides behind steel-processing and
+        // logistics).
         s.stock[id(&g, "automation-science-pack") as usize] = 1000;
         s.stock[id(&g, "logistic-science-pack") as usize] = 1000;
         for (t, tech) in g.techs.iter().enumerate() {
@@ -85,13 +92,12 @@ fn research_term_matches_lab_work() {
             }
         }
         // post_micro's LAB_WORK: (units, ticks per unit) in research order.
-        let work: i64 = [(10, 606), (50, 303), (20, 909), (75, 303), (100, 909), (200, 1818), (75, 1818)]
+        let work: i64 = [(10, 606), (75, 303), (50, 303), (20, 909), (100, 909), (200, 1818), (75, 1818)]
             .iter()
             .map(|&(n, dur): &(i64, i64)| (n * dur + labs as i64 - 1) / labs as i64)
             .sum();
-        let green_gate = p.gate_margin + 360;
         let e = h_flow(&g, &s, &p);
-        assert!((e.research - (work + green_gate)).abs() <= 7, "{labs} labs: {} vs {}", e.research, work + green_gate);
+        assert!((e.research - work).abs() <= 7, "{labs} labs: {} vs {work}", e.research);
         assert_eq!(e.total, e.research.max(e.critical));
     }
 }

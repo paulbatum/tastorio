@@ -17,6 +17,9 @@ use std::{collections::BTreeSet, fmt, sync::Arc};
 mod layout;
 pub use layout::{FieldMachine, GotlapLayout, PadKind, TourStop, build_layout};
 pub use service::Role;
+/// The lab queue GOTLAP's schedules research in (the flow model's research order matches it).
+#[cfg(test)]
+pub(crate) use service::RESEARCH;
 pub mod micro;
 pub mod post_micro;
 mod service;

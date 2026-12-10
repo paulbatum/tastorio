@@ -36,7 +36,7 @@ impl Role {
 
 pub(super) const RED: &str = "automation-science-pack";
 pub(super) const GREEN: &str = "logistic-science-pack";
-pub(super) const RESEARCH: [&str; 7] = ["automation", GREEN, "steel-processing", "logistics", "engine", "logistics-2", "railway"];
+pub(crate) const RESEARCH: [&str; 7] = ["automation", GREEN, "steel-processing", "logistics", "engine", "logistics-2", "railway"];
 
 fn factory<'s, 'a>(sim: &'s SimState<'a>) -> &'s Factory<'a> {
     sim.factory.as_deref().expect("GOTLAP initializes a factory")
