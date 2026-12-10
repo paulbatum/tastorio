@@ -1389,7 +1389,7 @@ pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate 
     let speed_h = |k: usize| p.machine_utilization * g.kinds[k].speed / p.machine_slow;
 
     // Research per (optional pack-capable machine starts, added labs, their online tick, the hand's first pack tick):
-    // evals that change neither (say, more optional furnaces with others still to build) reuse it.
+    // evals that change none of them reuse it.
     let mut research_cache: Vec<(Vec<i64>, u16, i64, i64, Research)> = Vec::new();
     let mut scratch = vec![0.0; g.recipes.len()];
     let mut finish = Vec::new();
