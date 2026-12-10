@@ -128,6 +128,15 @@ fn crafting_splits_dual_recipes_between_hand_and_machines() {
     // Machine-only work with no machine and no slot can never finish.
     let engines = crafting_state(&g, &[("engine-unit", 1)]);
     assert!(h_flow(&g, &engines, &p).total >= INFEASIBLE);
+    // A free slot counts as a machine built at once, and building it there and then still helps.
+    let mut slot = engines.clone();
+    slot.free_slots[am as usize] = 1;
+    slot.free_slots[g.kind("stone-furnace").unwrap() as usize] = 1;
+    let none = FlowParams { max_optional: 0, ..p };
+    let before = h_flow(&g, &slot, &none);
+    assert!(before.total < INFEASIBLE && before.crafting < INFEASIBLE, "{before:?}");
+    let built = h_flow_after(&g, &slot, &none, Investment::Machine { kind: am, recipe: Some(rid(&g, "engine-unit")) }).unwrap();
+    assert!(built.total < before.total, "{built:?} vs {before:?}");
 }
 
 #[test]
@@ -235,14 +244,10 @@ fn mid_run(g: &FlowGraph<'_>) -> FlowState {
     s
 }
 
-#[test]
-fn h_flow_is_fast() {
-    let Some((_, g)) = graph() else { return };
-    let p = FlowParams::default();
-    let s = mid_run(&g);
-    let e = h_flow(&g, &s, &p);
+/// Microseconds per [`h_flow`] of `s` (best of several batches, so a busy test machine does not fail a bound).
+fn time_h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> f64 {
+    let e = h_flow(g, s, p);
     assert!(e.total > 0 && e.total < INFEASIBLE, "{e:?}");
-    // Best of several batches, so a busy test machine does not fail the bound.
     let mut us = f64::INFINITY;
     let mut sum = 0;
     for _ in 0..5 {
@@ -251,12 +256,27 @@ fn h_flow_is_fast() {
         for i in 0..n {
             let mut st = s.clone();
             st.tick += i % 7;
-            sum += h_flow(&g, &st, &p).total;
+            sum += h_flow(g, &st, p).total;
         }
         us = us.min(started.elapsed().as_secs_f64() * 1e6 / n as f64);
     }
     println!("h_flow: {us:.2} us/eval ({e:?}, {sum})");
+    us
+}
+
+#[test]
+fn h_flow_is_fast() {
+    let Some((_, g)) = graph() else { return };
+    let us = time_h_flow(&g, &mid_run(&g), &FlowParams::default());
     let limit = if cfg!(debug_assertions) { 2000.0 } else { 50.0 };
+    assert!(us < limit, "{us:.2} us per h_flow");
+}
+
+#[test]
+fn h_flow_without_optional_builds_is_cheap() {
+    let Some((_, g)) = graph() else { return };
+    let us = time_h_flow(&g, &mid_run(&g), &FlowParams { max_optional: 0, ..FlowParams::default() });
+    let limit = if cfg!(debug_assertions) { 500.0 } else { 12.0 };
     assert!(us < limit, "{us:.2} us per h_flow");
 }
 
@@ -288,4 +308,175 @@ fn from_sim_snapshots_stock_research_and_smelters() {
     assert!(h_flow(&g, &s, &FlowParams::default()).research >= INFEASIBLE);
 }
 
+
+
+/// Research only (no goal items), technologies in `done` researched, `labs` labs, no packs in stock.
+fn research_state(g: &FlowGraph<'_>, done: &[&str], labs: u16) -> FlowState {
+    let mut s = FlowState::new(g, 30_000);
+    s.demand.iter_mut().for_each(|d| *d = 0);
+    for (t, tech) in g.techs.iter().enumerate() {
+        if done.contains(&tech.name) {
+            s.tech_units[t] = 0.0;
+        }
+    }
+    s.labs = labs;
+    s
+}
+
+fn machine(g: &FlowGraph<'_>, s: &FlowState, recipe: Option<&str>) -> FlowMachine {
+    FlowMachine { kind: g.kind("assembling-machine-1").unwrap(), recipe: recipe.map(|r| rid(g, r)), free: s.tick }
+}
+
+#[test]
+fn research_waits_for_pack_makers() {
+    let Some((_, g)) = graph() else { return };
+    let p = FlowParams::default();
+    let base = research_state(&g, &["automation"], 10);
+    let mut stocked = base.clone();
+    stocked.stock[id(&g, "automation-science-pack") as usize] = 1000;
+    stocked.stock[id(&g, "logistic-science-pack") as usize] = 1000;
+    let lab_only = h_flow(&g, &stocked, &p).research;
+    // With no pack maker the hand's pack share alone feeds the labs: slow, but finite.
+    let mut last = h_flow(&g, &base, &p).research;
+    assert!(last > 3 * lab_only && last < INFEASIBLE, "{last} vs lab-only {lab_only}");
+    for n in 1..=3 {
+        let mut s = base.clone();
+        for _ in 0..n {
+            s.machines.push(machine(&g, &s, Some("automation-science-pack")));
+        }
+        let research = h_flow(&g, &s, &p).research;
+        println!("{n} red: {research} (lab-only {lab_only})");
+        assert!(research < last && research > lab_only, "{n} red assemblers: {research} after {last}");
+        last = research;
+    }
+}
+
+#[test]
+fn locked_packs_use_only_capacity_after_their_unlock() {
+    let Some((_, g)) = graph() else { return };
+    let p = FlowParams::default();
+    let mut s = research_state(&g, &["automation"], 10);
+    s.stock[id(&g, "automation-science-pack") as usize] = 1000;
+    for _ in 0..4 {
+        s.machines.push(machine(&g, &s, None));
+    }
+    let done = tech_done(&g, &s, &p);
+    let tech = |name: &str| done[g.tech(name).unwrap() as usize];
+    // Engine's 100 green packs can only start once logistic-science-pack unlocks them.
+    let rate = 4.0 * p.machine_utilization * 0.5 / p.machine_slow + p.hand_pack_share;
+    let green_ticks = 100.0 * g.recipes[rid(&g, "logistic-science-pack") as usize].hand_ticks / rate;
+    let packs_done = tech("logistic-science-pack") + p.gate_margin + green_ticks as i64;
+    assert!(tech("engine") >= packs_done, "{done:?}");
+    // Its last unit starts once the last pack exists: one unit of lab time, not the whole technology's.
+    let unit = g.techs[g.tech("engine").unwrap() as usize].unit_ticks;
+    assert!(tech("engine") <= packs_done + unit as i64 + 10, "{done:?}");
+}
+
+/// The locomotive still to build, technologies in `done` researched, `labs` labs, a steel row, and `machines`
+/// assemblers set to these recipes (None: idle), no free slots.
+fn gotlap_state(g: &FlowGraph<'_>, done: &[&str], labs: u16, machines: &[Option<&str>]) -> FlowState {
+    let mut s = FlowState::new(g, 40_000);
+    for (t, tech) in g.techs.iter().enumerate() {
+        if done.contains(&tech.name) {
+            s.tech_units[t] = 0.0;
+        }
+    }
+    s.labs = labs;
+    for &r in machines {
+        let m = machine(g, &s, r);
+        s.machines.push(m);
+    }
+    let furnace = g.kind("stone-furnace").unwrap();
+    for _ in 0..6 {
+        s.machines.push(FlowMachine { kind: furnace, recipe: Some(rid(g, "steel-plate")), free: s.tick });
+    }
+    s
+}
+
+fn best_name(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams, machine: usize) -> &'static str {
+    let am = g.kind("assembling-machine-1").unwrap();
+    let (r, _) = best_recipe(g, s, p, am, Some(machine)).unwrap();
+    let runs = remaining_runs(g, s);
+    let names: Vec<(&str, i64, i64)> = g
+        .machine_recipes(am)
+        .filter(|&r| runs[r as usize] > 0.0)
+        .filter_map(|r| {
+            let e = h_flow_after(g, s, p, Investment::SetRecipe { machine, recipe: r })?;
+            Some((g.recipes[r as usize].name, e.total, e.crafting))
+        })
+        .collect();
+    println!("{names:?}");
+    // The shared prototypes outlive the test.
+    Box::leak(g.recipes[r as usize].name.to_string().into_boxed_str())
+}
+
+#[test]
+fn best_recipe_feeds_starving_labs_with_red() {
+    let Some((_, g)) = graph() else { return };
+    let p = FlowParams::default();
+    let s = gotlap_state(&g, &["automation"], 10, &[Some("iron-gear-wheel"), Some("iron-gear-wheel"), None]);
+    assert_eq!(best_name(&g, &s, &p, 2), "automation-science-pack");
+}
+
+#[test]
+fn best_recipe_takes_green_once_unlocked() {
+    let Some((_, g)) = graph() else { return };
+    let p = FlowParams::default();
+    let red = Some("automation-science-pack");
+    let mut s = gotlap_state(&g, &["automation", "logistic-science-pack", "steel-processing", "logistics"], 10, &[red, red, red, red, None]);
+    s.stock[id(&g, "automation-science-pack") as usize] = 500;
+    assert_eq!(best_name(&g, &s, &p, 4), "logistic-science-pack");
+    // Before its unlock green is not an option.
+    let mut locked = s.clone();
+    locked.tech_units[g.tech("logistic-science-pack").unwrap() as usize] = 75.0;
+    assert_ne!(best_name(&g, &locked, &p, 4), "logistic-science-pack");
+}
+
+#[test]
+fn best_recipe_sets_engines_on_the_critical_path() {
+    let Some((_, g)) = graph() else { return };
+    let p = FlowParams::default();
+    let all: Vec<&str> = g.techs.iter().map(|t| t.name).collect();
+    let gear = Some("iron-gear-wheel");
+    let mut s = gotlap_state(&g, &all, 10, &[gear, gear, None]);
+    s.stock[id(&g, "steel-plate") as usize] = 51;
+    s.demand[id(&g, "iron-gear-wheel") as usize] = 600;
+    assert_eq!(best_name(&g, &s, &p, 2), "engine-unit");
+    // With every assembler busy on gears the engines still finish (after one is released), and switching one to
+    // engines helps at once.
+    s.machines.pop();
+    let busy = h_flow(&g, &s, &p);
+    assert!(busy.total < INFEASIBLE && busy.critical < INFEASIBLE, "{busy:?}");
+    let switched = h_flow_after(&g, &s, &p, Investment::SetRecipe { machine: 0, recipe: rid(&g, "engine-unit") }).unwrap();
+    println!("busy {busy:?}\nswitched {switched:?}");
+    assert!(switched.critical < busy.critical, "{switched:?} vs {busy:?}");
+}
+
+#[test]
+fn best_recipe_pivots_to_intermediates_when_labs_saturate() {
+    let Some((_, g)) = graph() else { return };
+    let p = FlowParams::default();
+    let (red, green) = (Some("automation-science-pack"), Some("logistic-science-pack"));
+    // Two labs set the pace and five machines per pack keep up with them: more packs are wasted until the last
+    // technology consuming them starts, while an intermediate relieves the hand.
+    let mut machines = vec![red; 5];
+    machines.extend([green; 5]);
+    machines.push(None);
+    let s = gotlap_state(&g, &["automation", "logistic-science-pack", "steel-processing", "logistics"], 2, &machines);
+    let best = best_name(&g, &s, &p, 10);
+    assert!(["iron-gear-wheel", "copper-cable", "electronic-circuit", "inserter", "transport-belt", "pipe"].contains(&best), "{best}");
+}
+
+#[test]
+fn busy_machines_join_after_their_own_work() {
+    let Some((_, g)) = graph() else { return };
+    let p = FlowParams::default();
+    let mut s = crafting_state(&g, &[("iron-gear-wheel", 1), ("electronic-circuit", 300)]);
+    s.machines.push(machine(&g, &s, Some("iron-gear-wheel")));
+    let busy = h_flow(&g, &s, &p);
+    s.machines[0].recipe = None;
+    let idle = h_flow(&g, &s, &p);
+    println!("busy {busy:?}\nidle {idle:?}");
+    assert!((busy.total - idle.total).abs() <= 100, "{busy:?} vs {idle:?}");
+}
 
