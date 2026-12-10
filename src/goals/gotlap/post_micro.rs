@@ -121,6 +121,7 @@ pub const FLOW_GOAL: crate::flow::FlowGoal<'static> = crate::flow::FlowGoal {
     raw: &["iron-plate", "copper-plate", "stone", "coal", "wood"],
     machines: &["assembling-machine-1", "stone-furnace"],
     investments: &["assembling-machine-1", "lab", "stone-furnace", "burner-mining-drill", "small-electric-pole"],
+    source: &["burner-mining-drill", "stone-furnace"],
 };
 
 /// Recipes whose research unlock is a decision point.
