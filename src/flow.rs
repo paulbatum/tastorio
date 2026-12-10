@@ -1366,13 +1366,15 @@ pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate 
         for starts in &mut pool {
             starts.sort_unstable();
         }
-        // A kind with no machine but a free slot gets one, sited after the optional machines.
+        // A kind with no machine but a free slot gets one, sited (and paid for) after the optional machines.
         let virt: Vec<Option<i64>> = (0..nk)
             .map(|k| {
                 let none = inst.count[k] == 0 && opt[k] == 0 && s.free_slots[k] > 0;
                 let cost = g.kinds[k].item.and_then(|i| g.build_cost(i)).filter(|_| none)?;
                 hand_cursor += cost.hand_ticks;
                 placed = placed.max(hand_cursor) + p.build_setup;
+                extra_hand += cost.hand_ticks as f64;
+                raw_extra.extend_from_slice(&cost.raw);
                 Some(placed)
             })
             .collect();
