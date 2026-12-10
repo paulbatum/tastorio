@@ -53,11 +53,14 @@ fly sprites exec -- bash -c 'cd ~/tastorio && git fetch -q && git status -sb && 
   ```
   Always include `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0` in `-p` mode so background subagents/workflows aren't killed at 10 minutes. See `.agents/skills/cli-delegation/SKILL.md` for `--model`, `--effort ultracode`, `--output-format json`, and read-only `--tools`.
 - **Long-running or unattended jobs (surviving laptop sleep/disconnect):**
-  Non-TTY `fly sprites exec` sessions terminate when the local TCP connection drops. For long benchmarks, `claude -p` runs, or chained pipelines that must keep running while disconnected, launch them inside a detached `tmux` session with redirected logs and direct shell chaining (`&&` / `;`, avoiding idle `sleep` polling loops that let the Sprite auto-pause):
+  Sprites auto-pause after ~30s whenever there is no active inbound HTTP request, no detachable session writing `stdout`, and no active **Tasks API** lease. Plain `tmux` with output redirected to a file does **not** prevent auto-pause, and `sprite-env services` auto-restart on boot/wake but also do not keep a Sprite awake.
+  To run an unattended job inside `tmux` without the Sprite pausing mid-run, acquire a **Tasks API** lease over `/.sprite/api.sock` via `sprite-env curl` (and release it on exit with `trap` so the Sprite returns to sleep when done):
   ```sh
-  fly sprites exec -- tmux new-session -d -s work 'bash -c "export PATH=\"\$HOME/.local/bin:\$HOME/.local/share/mise/shims:\$PATH\"; cd ~/tastorio && ./target/release/tastorio bench ... && claude -p ..." > /tmp/work.log 2>&1'
+  # Inside the tmux script:
+  sprite-env curl -s -X POST http://localhost/v1/tasks -H "Content-Type: application/json" -d '{"name":"work","expire":"3600s"}'
+  trap 'sprite-env curl -s -X DELETE http://localhost/v1/tasks/work >/dev/null 2>&1' EXIT
   ```
-  Monitor progress with `fly sprites exec -- tail -n 40 /tmp/work.log` or `tmux ls`.
+  List active leases with `sprite-env curl -s http://localhost/v1/tasks`. For jobs exceeding 1 hour, renew the lease periodically (re-POST the same `name`) until the job exits.
 
 ## Installing a Sprite plan in Windows Factorio
 
