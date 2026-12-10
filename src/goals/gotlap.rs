@@ -67,7 +67,8 @@ pub struct GotlapConfig {
     pub engine: usize,
     pub gear: usize,
     pub cable: usize,
-    /// Anonymous assembler pads: the per-recipe quotas above plus a free pool for any other assembler recipe.
+    /// Anonymous assembler pads. Split 2 picks each one's recipe; the legacy macro schedule fills `red`, `green`,
+    /// `engine`, `gear` and `cable` of them with fixed roles.
     pub assemblers: usize,
     pub steel_furnaces: usize,
     pub order: BuildOrder,
@@ -82,11 +83,7 @@ impl fmt::Display for GotlapConfig {
         if self.gear > 0 {
             write!(f, " gear={}", self.gear)?;
         }
-        let quotas = self.red + self.green + self.engine + self.gear + self.cable;
-        if self.assemblers > quotas {
-            write!(f, " pool={}", self.assemblers - quotas)?;
-        }
-        Ok(())
+        write!(f, " ams={}", self.assemblers)
     }
 }
 pub fn build_list(cfg: &GotlapConfig) -> Vec<Build> {

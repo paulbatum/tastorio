@@ -24,7 +24,7 @@ use std::sync::OnceLock;
 
 use super::service::{GREEN, RED, pole_count, service_room, top_up_goal, wire_cell_checked};
 use super::{Build, GotlapConfig, GotlapLayout, PadKind, Progress};
-use crate::flow::{FlowGraph, FlowState, RecipeId};
+use crate::flow::{FlowEstimate, FlowGraph, FlowParams, FlowState, RecipeId, h_flow};
 use crate::micro::{BillOfMaterials, MicroDomain, SeedState, SharedCutoff, TimeBeamOptions, time_beam_search_shared};
 use crate::sim::{
     ARRIVAL_MARGIN, CoalLoopState, Crafter, Factory, LAB_DUR, LAB_PACK_LIMIT, LOW_FUEL_TICKS, Metal, ResearchModel,
@@ -196,8 +196,8 @@ pub enum GotlapPostAction {
     PlaceMachine { kind: Machine },
     /// Visit only assembler cells with output to take or ingredients to load.
     ServiceCrafters,
-    /// Set crafter `machine` (the first unassigned, or idle and empty, assembler of the nearest such cell) to
-    /// [`PostData`]'s assembler recipe `recipe`, then service its cell.
+    /// Set crafter `machine` to [`PostData`]'s assembler recipe `recipe` (taking its finished output first), then
+    /// service its cell.
     SetRecipe { machine: u8, recipe: u8 },
     /// Visit only labs that take held research packs.
     LoadLabs,
@@ -1039,8 +1039,8 @@ fn cell_assemblers(sim: &SimState<'_>, l: &GotlapLayout, cell: usize) -> Vec<usi
         .collect()
 }
 
-/// The assembler [`GotlapPostAction::SetRecipe`] may set in cell `cell`: its first one without a recipe, else its
-/// first emptied one whose recipe has no demand left.
+/// The idle assembler a forced [`GotlapPostAction::SetRecipe`] sets in cell `cell`: its first one without a recipe,
+/// else its first emptied one whose recipe has no demand left.
 fn recipe_target(sim: &SimState<'_>, l: &GotlapLayout, cell: usize, demand: &MachineDemand<'_>) -> Option<usize> {
     let ams = cell_assemblers(sim, l, cell);
     let crafters = &factory(sim).crafters;
@@ -1648,12 +1648,15 @@ fn set_recipe(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, cfg: &Got
     sim.sync_crafts();
     let c = &factory(sim).crafters[idx];
     if !emptied(c) {
-        if searching(sim) {
-            sim_bail!("assembler {idx} still holds work");
+        // A finished assembler's output is taken first; search never waits for one still crafting, but an exact replay
+        // may arrive before the last output is ready.
+        if !output_full(c, sim.reach_tick(c.pos)) {
+            if searching(sim) {
+                sim_bail!("assembler {idx} is still crafting");
+            }
+            let left = c.loaded * c.product.1 - c.credited;
+            sim.wait_crafter(idx, left, "Wait to empty an assembler before changing its recipe")?;
         }
-        // An exact replay may arrive before the last output is ready; collect it first.
-        let left = c.loaded * c.product.1 - c.credited;
-        sim.wait_crafter(idx, left, "Wait to empty an assembler before changing its recipe")?;
         sim.take_crafter(idx, "Take assembler output")?;
     }
     sim.set_crafter_recipe(idx, recipe, "Set assembler recipe")?;
@@ -1809,10 +1812,10 @@ fn legal(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'
     if crafter_work >= 5 || urgent {
         out.push(A::ServiceCrafters);
     }
-    let (set, forced) = set_recipe_actions(sim, l, cfg, d, &demand);
-    if forced {
+    let fresh = fresh_recipe_actions(sim, l, cfg, d, &demand);
+    if !fresh.is_empty() {
         // An idle assembler gets its recipe before anything else, as the legacy roles did on placement.
-        return set;
+        return fresh;
     }
     // With nothing planned, plan the next investment before anything else.
     if target(st).is_none() {
@@ -1821,7 +1824,7 @@ fn legal(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'
             return options.into_iter().map(|kind| A::Invest { kind }).collect();
         }
     }
-    out.extend(set);
+    out.extend(switch_actions(sim, l, cfg, d, &demand));
     let (packs, dry) = lab_trip(sim);
     if packs >= LAB_TRIP_PACKS || dry {
         out.push(A::LoadLabs);
@@ -1876,14 +1879,79 @@ fn flow_state(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, g: &Flow
 
 /// Recipes [`GotlapPostAction::SetRecipe`] offers for one assembler.
 const SET_RECIPE_CHOICES: usize = 2;
+/// A finished assembler is offered a switch only if it lowers the flow estimate's total by this much (or, for a
+/// machine-only recipe, its critical path by this much with the total no worse): hysteresis against churn.
+const SWITCH_GAIN: i64 = 900;
+/// Switch targets are evaluated only while a term they relieve is within this of the total: research or crafting for
+/// science packs (packs no machine makes cost the hand dearly), the critical path or machine-only work for
+/// machine-only recipes (engines), crafting for the rest.
+const SWITCH_NEAR: i64 = 3000;
+/// Most switch sources (the first finished assembler per recipe in the nearest cell with one) and flow evaluations of
+/// switch targets at one decision point.
+const SWITCH_SOURCES: usize = 2;
+const SWITCH_EVALS: usize = 6;
+/// Ingredients the hand crafts in bulk, which any assembler may take: gears (for red science and the engines).
+const HAND_FED: [&str; 1] = ["iron-gear-wheel"];
 
-/// A flow estimate as `(total, crafting)`: the bottleneck first, then the hand + machine crafting term, so a recipe
-/// that relieves crafting ranks ahead even while another term (say, research) is the bottleneck.
-type FlowScore = (i64, i64);
+/// Flow parameters for recipe choices: the factory as it stands, so each assembler is judged by what it adds (machines
+/// the estimate builds on its own would be flexible pool machines, which always look at least as good). Investments
+/// are [`GotlapPostAction::Invest`]'s call.
+fn rank_params() -> FlowParams {
+    FlowParams { max_optional: 0, ..FlowParams::default() }
+}
 
-/// `candidates` (indices into [`PostData::assembler_recipes`]) for crafter `idx` with the flow score after each
-/// switch, best first (ties: most machine work left per assembler), and the score before.
-fn rank_recipes(
+/// A flow estimate as a ranking key: the bottleneck, then the crafting, critical-path and research terms and the
+/// machine-only work, so a recipe that relieves the next bottleneck ranks ahead while another term binds.
+type FlowScore = [i64; 5];
+
+fn flow_score(e: &FlowEstimate) -> FlowScore {
+    [e.total, e.crafting, e.critical, e.research, e.machine_only.iter().sum()]
+}
+
+/// Whether field assembler `c` is idle in the flow model: no recipe, or one without demand left.
+fn idle_assembler(c: &Crafter<'_>, demand: &MachineDemand<'_>) -> bool {
+    c.electric && c.recipe.is_none_or(|r| demand.runs(r) <= 0)
+}
+
+/// Whether assemblers set to recipe `k` ([`PostData::assembler_recipes`]) get their ingredients. Assemblers load from
+/// held items only, so each ingredient must be raw, crafted by hand in bulk ([`HAND_FED`]), or made by an assembler
+/// already set to it. Science packs and engines load from the kits the hand crafts for them.
+fn feedable(sim: &SimState<'_>, d: &PostData<'_>, k: usize) -> bool {
+    let Some(g) = d.flow.as_ref() else { return true };
+    let rec = &g.recipes[d.assembler_recipes[k] as usize];
+    if [RED, GREEN, ENGINE].contains(&rec.name) {
+        return true;
+    }
+    rec.ingredients.iter().all(|&(item, _)| {
+        let name = g.items[item as usize];
+        g.raw.contains(&item)
+            || HAND_FED.contains(&name)
+            || factory(sim).crafters.iter().any(|c| c.electric && c.recipe.is_some() && c.product.0 == name)
+    })
+}
+
+/// Recipes (indices into [`PostData::assembler_recipes`]) an assembler set on arrival at `arrive` may take instead of
+/// `current`: unlocked by then, with [`MIN_MACHINE_WORK`] of demand left, and [`feedable`]. Engines load as one kit
+/// into a single assembler, so a second engine assembler is never offered.
+fn recipe_candidates(sim: &SimState<'_>, d: &PostData<'_>, demand: &MachineDemand<'_>, current: Option<&str>, arrive: i64) -> Vec<usize> {
+    let engines = crafters_making(sim, ENGINE).next().is_some();
+    (0..demand.names.len())
+        .filter(|&k| {
+            let name = demand.names[k];
+            Some(name) != current
+                && demand.work[k] >= MIN_MACHINE_WORK
+                && unlocked_by(sim, name, arrive)
+                && !(name == ENGINE && engines)
+                && feedable(sim, d, k)
+        })
+        .collect()
+}
+
+/// `candidates` for assembler `idx` ranked by the flow score with it set to each, best first (ties: most machine work
+/// left per assembler, then recipe index). The other idle assemblers are left out of the model, so the assemblers of
+/// a freshly placed batch are set one by one, each by what it adds on its own rather than leaning on the rest as a
+/// flexible pool.
+fn rank_fresh(
     sim: &SimState<'_>,
     l: &GotlapLayout,
     cfg: &GotlapConfig,
@@ -1891,28 +1959,28 @@ fn rank_recipes(
     demand: &MachineDemand<'_>,
     idx: usize,
     candidates: &[usize],
-) -> (Vec<(FlowScore, usize)>, FlowScore) {
-    let Some(g) = d.flow.as_ref() else { return (Vec::new(), (0, 0)) };
-    let base = flow_state(sim, l, cfg, g);
-    if idx >= base.machines.len() || candidates.is_empty() {
-        return (Vec::new(), (0, 0));
+) -> Vec<(FlowScore, usize)> {
+    let Some(g) = d.flow.as_ref() else { return candidates.iter().map(|&k| ([0; 5], k)).collect() };
+    let mut base = flow_state(sim, l, cfg, g);
+    let crafters = &factory(sim).crafters;
+    if idx >= crafters.len() || base.machines.len() != crafters.len() {
+        return Vec::new();
     }
-    let params = crate::flow::FlowParams::default();
-    let score = |s: &FlowState| {
-        let e = crate::flow::h_flow(g, s, &params);
-        (e.total, e.crafting)
-    };
-    let before = score(&base);
+    let keep: Vec<bool> = crafters.iter().enumerate().map(|(j, c)| j == idx || !idle_assembler(c, demand)).collect();
+    let at = keep[..idx].iter().filter(|&&k| k).count();
+    let mut kept = keep.iter();
+    base.machines.retain(|_| *kept.next().unwrap());
+    let params = rank_params();
     let mut scored: Vec<(FlowScore, i64, usize)> = candidates
         .iter()
         .map(|&k| {
             let mut s = base.clone();
-            s.machines[idx].recipe = Some(d.assembler_recipes[k]);
-            (score(&s), -demand.work[k] / (assigned(sim, demand.names[k]) + 1), k)
+            s.machines[at].recipe = Some(d.assembler_recipes[k]);
+            (flow_score(&h_flow(g, &s, &params)), -demand.work[k] / (assigned(sim, demand.names[k]) + 1), k)
         })
         .collect();
     scored.sort_unstable();
-    (scored.into_iter().map(|e| (e.0, e.2)).collect(), before)
+    scored.into_iter().map(|e| (e.0, e.2)).collect()
 }
 
 /// Field assemblers set to `recipe`.
@@ -1920,70 +1988,111 @@ fn assigned(sim: &SimState<'_>, recipe: &str) -> i64 {
     crafters_making(sim, recipe).count() as i64
 }
 
-/// Recipes with an assembler quota (the config's capacity bound per recipe), most critical first.
-const QUOTA_ORDER: [&str; 5] = [ENGINE, GREEN, RED, "iron-gear-wheel", "copper-cable"];
-
-/// Assemblers the config allots to `recipe`.
-fn quota(cfg: &GotlapConfig, recipe: &str) -> i64 {
-    (match recipe {
-        RED => cfg.red,
-        GREEN => cfg.green,
-        ENGINE => cfg.engine,
-        "iron-gear-wheel" => cfg.gear,
-        "copper-cable" => cfg.cable,
-        _ => 0,
-    }) as i64
-}
-
-/// [`GotlapPostAction::SetRecipe`] choices for the nearest cell's [`recipe_target`], among the assembler recipes that
-/// are unlocked on arrival and still have [`MIN_MACHINE_WORK`] of demand. The default is the most critical recipe
-/// still under its [`quota`], or for a free-pool assembler (unassigned beyond those waiting for a locked quota
-/// recipe) the recipe the flow score rates best; recipes the flow score rates better than both the default and the
-/// assembler as it is are offered beside it (at most [`SET_RECIPE_CHOICES`] in all). With a default the choices are
-/// forced: an idle assembler never waits for its recipe. Without one, an unassigned assembler waits for its locked
-/// quota recipe, and an emptied one is offered only the recipes that improve its flow score.
-fn set_recipe_actions(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, d: &PostData<'_>, demand: &MachineDemand<'_>) -> (Vec<GotlapPostAction>, bool) {
+/// Forced [`GotlapPostAction::SetRecipe`] choices for the nearest cell's [`recipe_target`] (an assembler without a
+/// recipe, or an emptied one whose recipe has no demand left): the [`SET_RECIPE_CHOICES`] best [`recipe_candidates`]
+/// by [`rank_fresh`]. An idle assembler never waits, since the model would always rate it at least as well idle.
+fn fresh_recipe_actions(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, d: &PostData<'_>, demand: &MachineDemand<'_>) -> Vec<GotlapPostAction> {
     let pos = sim.pos;
     let Some((cell, idx)) = (0..l.cells.len())
         .filter_map(|c| recipe_target(sim, l, c, demand).map(|i| (c, i)))
         .min_by_key(|&(c, _)| (walk_est(sim, pos, l.cells[c].stand), c))
     else {
-        return (Vec::new(), false);
+        return Vec::new();
     };
-    let Ok(machine) = u8::try_from(idx) else { return (Vec::new(), false) };
+    let Ok(machine) = u8::try_from(idx) else { return Vec::new() };
     let arrive = sim.tick + walk_est(sim, pos, l.cells[cell].stand);
-    let current = factory(sim).crafters[idx].recipe;
-    let candidates: Vec<usize> = (0..demand.names.len())
-        .filter(|&k| {
-            let name = demand.names[k];
-            Some(name) != current && demand.work[k] >= MIN_MACHINE_WORK && unlocked_by(sim, name, arrive)
+    let candidates = recipe_candidates(sim, d, demand, factory(sim).crafters[idx].recipe, arrive);
+    rank_fresh(sim, l, cfg, d, demand, idx, &candidates)
+        .into_iter()
+        .take(SET_RECIPE_CHOICES)
+        .filter_map(|(_, k)| u8::try_from(k).ok())
+        .map(|recipe| GotlapPostAction::SetRecipe { machine, recipe })
+        .collect()
+}
+
+/// Whether assembler `c` has finished everything loaded into it by `tick` (its output, if any, all ready to take).
+fn finished_by(c: &Crafter<'_>, tick: i64) -> bool {
+    if emptied(c) { c.run_end <= tick } else { output_full(c, tick) }
+}
+
+/// Optional [`GotlapPostAction::SetRecipe`] switches of finished assemblers whose recipe still has demand (the first
+/// such assembler per recipe, up to [`SWITCH_SOURCES`], in the nearest cell that has one): each to a
+/// [`recipe_candidates`] recipe whose term is near binding ([`SWITCH_NEAR`]) and that beats the assembler as it is by
+/// [`SWITCH_GAIN`] (both dedicated, so the model's idle-pool bias plays no part), best first. Search takes the finished
+/// output and switches on arrival. These carry an assembler across an unlock (green science, engines), when the model
+/// stops counting a busy machine as free for the newly unlocked recipe.
+fn switch_actions(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, d: &PostData<'_>, demand: &MachineDemand<'_>) -> Vec<GotlapPostAction> {
+    let Some(g) = d.flow.as_ref() else { return Vec::new() };
+    let (pos, tick) = (sim.pos, sim.tick);
+    let crafters = &factory(sim).crafters;
+    let sources = |cell: usize, arrive: i64| -> Vec<usize> {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut out = Vec::new();
+        for i in cell_assemblers(sim, l, cell) {
+            let c = &crafters[i];
+            let Some(r) = c.recipe else { continue };
+            if demand.runs(r) > 0 && !seen.contains(&r) && finished_by(c, arrive) {
+                seen.push(r);
+                out.push(i);
+            }
+        }
+        out.truncate(SWITCH_SOURCES);
+        out
+    };
+    let Some((_, arrive, srcs)) = (0..l.cells.len())
+        .filter_map(|c| {
+            let walk = walk_est(sim, pos, l.cells[c].stand);
+            let s = sources(c, tick + walk);
+            (!s.is_empty()).then_some(((walk, c), tick + walk, s))
         })
-        .collect();
-    let default = QUOTA_ORDER
-        .iter()
-        .filter(|&&r| assigned(sim, r) < quota(cfg, r))
-        .find_map(|&r| candidates.iter().copied().find(|&k| demand.names[k] == r));
-    // Unassigned assemblers wait for quota recipes that are still locked, one per missing quota assembler; any beyond
-    // those form the free pool.
-    let outstanding: i64 = QUOTA_ORDER
-        .iter()
-        .filter(|&&r| demand.names.iter().position(|&n| n == r).is_some_and(|k| demand.work[k] > 0))
-        .map(|&r| (quota(cfg, r) - assigned(sim, r)).max(0))
-        .sum();
-    let unassigned = factory(sim).crafters.iter().filter(|c| c.electric && c.recipe.is_none()).count() as i64;
-    let pool = current.is_none() && unassigned > outstanding;
-    if default.is_none() && current.is_none() && !pool {
-        return (Vec::new(), false);
+        .min_by_key(|e| e.0)
+    else {
+        return Vec::new();
+    };
+    let base = flow_state(sim, l, cfg, g);
+    if base.machines.len() != crafters.len() {
+        return Vec::new();
     }
-    let (ranked, before) = rank_recipes(sim, l, cfg, d, demand, idx, &candidates);
-    // A free-pool assembler takes the recipe the flow estimate rates best: it never idles for want of a recipe.
-    let default = default.or_else(|| if pool { ranked.first().map(|e| e.1) } else { None });
-    let bar = default.and_then(|k| ranked.iter().find(|e| e.1 == k).map(|e| e.0)).unwrap_or((i64::MAX, i64::MAX)).min(before);
-    let mut picks: Vec<usize> = default.into_iter().collect();
-    picks.extend(ranked.iter().filter(|e| e.0 < bar && Some(e.1) != default).map(|e| e.1));
-    picks.truncate(SET_RECIPE_CHOICES);
-    let actions = picks.into_iter().filter_map(|k| u8::try_from(k).ok()).map(|recipe| GotlapPostAction::SetRecipe { machine, recipe }).collect();
-    (actions, default.is_some())
+    let params = rank_params();
+    let before = h_flow(g, &base, &params);
+    let near = |term: i64| term >= before.total - SWITCH_NEAR;
+    let am = g.kind("assembling-machine-1").map_or(0, |k| k as usize);
+    let mut evals = 0;
+    let mut offers: Vec<(FlowScore, usize, usize)> = Vec::new();
+    for &i in &srcs {
+        for k in recipe_candidates(sim, d, demand, crafters[i].recipe, arrive) {
+            let r = d.assembler_recipes[k];
+            let machine_only = !g.recipes[r as usize].hand;
+            let relieves = if g.is_pack(r) {
+                near(before.research) || near(before.crafting)
+            } else if machine_only {
+                near(before.critical) || before.machine_only.get(am).is_some_and(|&t| near(t))
+            } else {
+                near(before.crafting)
+            };
+            if !relieves || evals >= SWITCH_EVALS {
+                continue;
+            }
+            evals += 1;
+            let mut s = base.clone();
+            let m = &mut s.machines[i];
+            m.recipe = Some(r);
+            m.free = m.free.max(arrive);
+            m.loaded = 0;
+            let after = h_flow(g, &s, &params);
+            let gain = before.total - after.total >= SWITCH_GAIN
+                || (machine_only && after.total <= before.total && before.critical - after.critical >= SWITCH_GAIN);
+            if gain {
+                offers.push((flow_score(&after), i, k));
+            }
+        }
+    }
+    offers.sort_unstable();
+    offers
+        .into_iter()
+        .filter_map(|(_, i, k)| Some(GotlapPostAction::SetRecipe { machine: u8::try_from(i).ok()?, recipe: u8::try_from(k).ok()? }))
+        .take(SET_RECIPE_CHOICES)
+        .collect()
 }
 
 /// Whether held stone falls short of the remaining expansions and the rails.
@@ -2076,22 +2185,40 @@ fn setup_ticks(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig) -> i64 
 /// Ticks before an unassigned assembler starts working (a visit to set its recipe) and before an unbuilt pad does.
 const ASSIGN_DELAY: i64 = 900;
 const BUILD_DELAY: i64 = 3000;
+/// Extra ticks before an assembler set to another recipe could make science once its loaded work ends (a visit to
+/// take its output and switch it).
+const SWITCH_DELAY: i64 = 1800;
 
-/// Assemblers free to take science: placed ones without a recipe or whose recipe has no demand left, and unbuilt
-/// assembler pads, less one kept for the engines while no assembler makes them; and whether that one was left.
-fn free_assemblers(sim: &SimState<'_>, l: &GotlapLayout, d: &PostData<'_>) -> (i64, i64, bool) {
+/// Field assemblers as science capacity for [`h_split2`].
+struct ScienceCapacity<'a> {
+    /// Placed assemblers without a recipe or whose recipe has no demand left, and unbuilt assembler pads, less one kept
+    /// for the engines while no assembler makes them.
+    free: i64,
+    unbuilt: i64,
+    /// Whether that one was left for the engines.
+    engine_pad: bool,
+    /// Assemblers set to recipes with demand left: (recipe, ticks from now until a switch could make them start).
+    busy: Vec<(&'a str, i64)>,
+}
+
+fn science_capacity<'a>(sim: &SimState<'a>, l: &GotlapLayout, d: &PostData<'_>) -> ScienceCapacity<'a> {
     let f = factory(sim);
+    let tick = sim.tick;
     let placed = f.crafters.iter().filter(|c| c.electric).count();
     let mut unbuilt = l.pads(PadKind::Assembler).count().saturating_sub(placed) as i64;
     let science = |r: &str| r == RED || r == GREEN || r == ENGINE;
     // Only assemblers on intermediates need the flow model's demand.
     let demand = f.crafters.iter().any(|c| c.electric && c.recipe.is_some_and(|r| !science(r))).then(|| MachineDemand::new(sim, d));
-    let mut free = f
-        .crafters
-        .iter()
-        .filter(|c| c.electric)
-        .filter(|c| c.recipe.is_none_or(|r| !science(r) && demand.as_ref().is_some_and(|m| m.runs(r) <= 0)))
-        .count() as i64;
+    let mut free = 0;
+    let mut busy = Vec::new();
+    for c in f.crafters.iter().filter(|c| c.electric) {
+        match c.recipe {
+            Some(r) if science(r) || demand.as_ref().is_none_or(|m| m.runs(r) > 0) => {
+                busy.push((r, (c.run_end - tick).max(0) + ASSIGN_DELAY + SWITCH_DELAY));
+            }
+            _ => free += 1,
+        }
+    }
     let mut engine_pad = true;
     if crafters_making(sim, ENGINE).next().is_none() && stock_all(sim, ENGINE) < ENGINES {
         if unbuilt > 0 {
@@ -2102,7 +2229,7 @@ fn free_assemblers(sim: &SimState<'_>, l: &GotlapLayout, d: &PostData<'_>) -> (i
             engine_pad = false;
         }
     }
-    (free, unbuilt, engine_pad)
+    ScienceCapacity { free, unbuilt, engine_pad, busy }
 }
 
 /// Ticks from now until machines starting at `starts` (ticks from now) finish `work` machine ticks between them.
@@ -2156,25 +2283,26 @@ fn h_split2(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'_
     let t_research = (last - tick).max(0) + pool_finish(unfunded, lab_starts) + unfunded / (8 * n_labs.max(1));
 
     // Science assemblers as a pool: assemblers set to the pack work from now (green ones once green unlocks), free
-    // ones (unassigned or out of demand) once a visit sets their recipe, and unbuilt pads once built. Assemblers on
-    // intermediates with demand left do not count.
+    // ones (unassigned or out of demand) once a visit sets their recipe, unbuilt pads once built, and assemblers on
+    // other recipes once their loaded work ends and a visit switches them.
     let reds = count(RED);
     let greens = count(GREEN);
-    let (free, unbuilt, engine_pad) = free_assemblers(sim, l, d);
+    let ScienceCapacity { free, unbuilt, engine_pad, busy } = science_capacity(sim, l, d);
     let red_left = red_left(sim);
     let green_unlock = sim.unlock_tick(GREEN).map_or(0, |t| (t - tick).max(0));
     // Held kits still need assembler time: only delivered, held and in-machine packs are produced.
     let green_made = r.map_or(0, |r| r.delivered[1]) + stock(sim, GREEN) + in_machines(sim, GREEN);
     let green_to_make = (GREEN_TOTAL + n_labs + 1 - green_made).max(0);
-    let pool = |own: i64, own_start: i64, floor: i64| -> Vec<i64> {
+    let pool = |own: i64, own_start: i64, floor: i64, recipes: &[&str]| -> Vec<i64> {
         let mut v = vec![own_start.max(floor); own as usize];
         v.extend(std::iter::repeat_n(ASSIGN_DELAY.max(floor), free as usize));
         v.extend(std::iter::repeat_n(BUILD_DELAY.max(floor), unbuilt as usize));
+        v.extend(busy.iter().filter(|e| !recipes.contains(&e.0)).map(|e| e.1.max(floor)));
         v
     };
-    let t_red = pool_finish(red_left * RED_PACK_TICKS, pool(reds, 0, 0));
-    let t_green = pool_finish(green_to_make * GREEN_PACK_TICKS, pool(greens, green_unlock, green_unlock));
-    let mut shared = pool(reds, 0, 0);
+    let t_red = pool_finish(red_left * RED_PACK_TICKS, pool(reds, 0, 0, &[RED]));
+    let t_green = pool_finish(green_to_make * GREEN_PACK_TICKS, pool(greens, green_unlock, green_unlock, &[GREEN]));
+    let mut shared = pool(reds, 0, 0, &[RED, GREEN]);
     shared.extend(std::iter::repeat_n(green_unlock, greens as usize));
     let t_science = pool_finish(red_left * RED_PACK_TICKS + green_to_make * GREEN_PACK_TICKS, shared);
 

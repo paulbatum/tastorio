@@ -78,23 +78,43 @@ fn assembler_recipes_come_from_the_flow_graph() {
     assert_eq!(shared_recipe_name(names.iter().position(|&n| n == RED).unwrap() as u8), Some(RED));
 }
 
+fn electric(sim: &SimState<'_>) -> Vec<usize> {
+    (0..factory(sim).crafters.len()).filter(|&i| factory(sim).crafters[i].electric).collect()
+}
+
+fn recipe_index(d: &PostData<'_>, name: &str) -> u8 {
+    d.assembler_recipe_names().iter().position(|&n| n == name).unwrap() as u8
+}
+
+/// `sim` with red science loaded into the labs for the red-only technologies up to logistic-science-pack, waited out
+/// until green science unlocks.
+fn green_unlocked(sim: &mut SimState<'static>, st: &Progress, l: &'static GotlapLayout, cfg: &GotlapConfig) -> Progress {
+    sim.inv.set(RED, 80);
+    let st = execute(sim, st, GotlapPostAction::LoadLabs, l, cfg, None).unwrap();
+    let unlock = sim.unlock_tick(GREEN).unwrap();
+    sim.wait_until(unlock, "test");
+    assert!(sim.recipe_unlocked_now(GREEN));
+    st
+}
+
 #[test]
-fn placed_assemblers_get_their_quota_recipe_first() {
+fn placed_assemblers_take_the_flow_best_recipe_at_once() {
     let Some((mut sim, st, l, cfg, p)) = powered() else { return };
     let d = PostData::new(p);
     let st = place_assemblers(&mut sim, &st, l, &cfg);
-    let electric: Vec<usize> = (0..factory(&sim).crafters.len()).filter(|&i| factory(&sim).crafters[i].electric).collect();
+    let electric = electric(&sim);
     assert!(electric.len() >= 2);
     assert!(electric.iter().all(|&i| factory(&sim).crafters[i].recipe.is_none() && factory(&sim).crafters[i].role == ASSEMBLER));
 
-    // An idle assembler with an unlocked quota recipe gets it before anything else.
+    // An idle assembler gets the recipe the flow estimate rates best before anything else: red science, while the
+    // labs wait for packs before green unlocks.
     let legal_now = legal(&mut sim, &st, l, &d, &cfg);
     let offered = set_recipes(&legal_now);
-    assert_eq!(offered.len(), legal_now.len(), "a quota recipe is forced: {legal_now:?}");
+    assert_eq!(offered.len(), legal_now.len(), "the choice is forced: {legal_now:?}");
     let names: Vec<&str> = offered.iter().map(|&(_, r)| d.assembler_recipe(r).unwrap()).collect();
     let machine = offered[0].0;
     assert!(offered.iter().all(|&(m, _)| m == machine), "only one canonical target: {offered:?}");
-    assert_eq!(names[0], RED, "red science is the default: {names:?}");
+    assert_eq!(names[0], RED, "starving labs get red science: {names:?}");
     assert!(names.len() <= SET_RECIPE_CHOICES);
     assert!(!names.contains(&GREEN) && !names.contains(&ENGINE), "locked recipes are not offered: {names:?}");
 
@@ -106,33 +126,126 @@ fn placed_assemblers_get_their_quota_recipe_first() {
 }
 
 #[test]
-fn pads_wait_for_a_locked_quota_recipe_and_the_pool_takes_the_best() {
+fn unassigned_pads_never_wait_for_locked_recipes() {
     let Some((mut sim, st, l, cfg, p)) = powered() else { return };
     let d = PostData::new(p);
     place_assemblers(&mut sim, &st, l, &cfg);
-    let electric: Vec<usize> = (0..factory(&sim).crafters.len()).filter(|&i| factory(&sim).crafters[i].electric).collect();
-    // Red's quota is filled; green (still locked) has assemblers to come.
-    let (last, filled) = electric.split_last().unwrap();
-    for &i in filled {
+    let (last, rest) = electric(&sim).split_last().map(|(a, b)| (*a, b.to_vec())).unwrap();
+    for i in rest {
         sim.set_crafter_recipe(i, RED, "test").unwrap();
     }
-    let reds = filled.len();
-    let cfg = GotlapConfig { red: reds, ..cfg };
-    assert!(factory(&sim).crafters[*last].recipe.is_none());
+    // Green science is still locked: the last pad is set at once to an unlocked recipe with demand.
     let demand = MachineDemand::new(&sim, &d);
-    let (set, forced) = set_recipe_actions(&sim, l, &cfg, &d, &demand);
-    assert!(set.is_empty() && !forced, "the pad is kept for green science: {set:?}");
-
-    // With no quota left to wait for, the pad joins the free pool and is set at once to the recipe the flow score
-    // rates best, among unlocked recipes with demand.
-    let free = GotlapConfig { red: reds, green: 0, engine: 0, ..cfg };
-    let (set, forced) = set_recipe_actions(&sim, l, &free, &d, &demand);
-    assert!(forced && !set.is_empty() && set.len() <= SET_RECIPE_CHOICES, "{set:?}");
+    let set = fresh_recipe_actions(&sim, l, &cfg, &d, &demand);
+    assert!(!set.is_empty() && set.len() <= SET_RECIPE_CHOICES, "{set:?}");
     for (m, r) in set_recipes(&set) {
-        assert_eq!(m as usize, *last);
+        assert_eq!(m as usize, last);
         let name = d.assembler_recipe(r).unwrap();
         assert!(sim.recipe_unlocked_now(name) && demand.runs(name) > 0, "{name}");
     }
+}
+
+#[test]
+fn set_recipe_ignores_the_legacy_roles() {
+    let Some((mut sim, st, l, cfg, p)) = powered() else { return };
+    let d = PostData::new(p);
+    let st = place_assemblers(&mut sim, &st, l, &cfg);
+    let roles = [
+        GotlapConfig { red: 1, green: 1, engine: 1, gear: 0, cable: 0, ..cfg },
+        GotlapConfig { red: 6, green: 6, engine: 0, gear: 2, cable: 1, ..cfg },
+    ];
+    let fresh: Vec<_> = roles.iter().map(|c| legal(&mut sim.clone_with(Some(false)), &st, l, &d, c)).collect();
+    assert!(!set_recipes(&fresh[0]).is_empty());
+    assert_eq!(fresh[0], fresh[1]);
+    for i in electric(&sim) {
+        sim.set_crafter_recipe(i, "iron-gear-wheel", "test").unwrap();
+    }
+    let st = green_unlocked(&mut sim, &st, l, &cfg);
+    let later: Vec<_> = roles.iter().map(|c| legal(&mut sim.clone_with(Some(false)), &st, l, &d, c)).collect();
+    assert_eq!(later[0], later[1]);
+}
+
+#[test]
+fn unfed_intermediates_are_not_offered() {
+    let Some((mut sim, st, l, cfg, p)) = powered() else { return };
+    let d = PostData::new(p);
+    place_assemblers(&mut sim, &st, l, &cfg);
+    let k = |name: &str| recipe_index(&d, name) as usize;
+    // Circuits need cables and inserters need circuits: the hand crafts neither in bulk.
+    assert!(feedable(&sim, &d, k("copper-cable")) && feedable(&sim, &d, k("iron-gear-wheel")) && feedable(&sim, &d, k(RED)));
+    assert!(!feedable(&sim, &d, k("electronic-circuit")) && !feedable(&sim, &d, k("inserter")));
+    let first = electric(&sim)[0];
+    sim.set_crafter_recipe(first, "copper-cable", "test").unwrap();
+    assert!(feedable(&sim, &d, k("electronic-circuit")), "a cable assembler feeds circuits");
+    assert!(!feedable(&sim, &d, k("inserter")));
+    let demand = MachineDemand::new(&sim, &d);
+    let offered = recipe_candidates(&sim, &d, &demand, None, sim.tick);
+    assert!(offered.contains(&k("electronic-circuit")) && !offered.contains(&k("inserter")), "{offered:?}");
+}
+
+#[test]
+fn finished_red_assemblers_switch_to_green_after_its_unlock() {
+    let Some((mut sim, st, l, cfg, p)) = powered() else { return };
+    let d = PostData::new(p);
+    let st = place_assemblers(&mut sim, &st, l, &cfg);
+    let electric = electric(&sim);
+    for &i in &electric {
+        sim.set_crafter_recipe(i, RED, "test").unwrap();
+    }
+    let mut st = green_unlocked(&mut sim, &st, l, &cfg);
+    // Every lab stands and most red science is in hand, so the labs will wait for green.
+    sim.inv.set("lab", 20);
+    while batch(&sim, l, &cfg, Machine::Lab) > 0 {
+        st = execute(&mut sim, &st, GotlapPostAction::Invest { kind: Machine::Lab }, l, &cfg, None).unwrap();
+        st = execute(&mut sim, &st, GotlapPostAction::PlaceMachine { kind: Machine::Lab }, l, &cfg, None).unwrap();
+    }
+    sim.inv.set(RED, 300);
+    let first = electric[0];
+    let cell = l.pad_at(factory(&sim).crafters[first].pos).unwrap().cell;
+    sim.walk_to(l.cells[cell].stand, "test").unwrap();
+    sim.arrive();
+    sim.load_crafter(first, 2, "test").unwrap();
+    let demand = MachineDemand::new(&sim, &d);
+    assert!(demand.runs(RED) > 0);
+    assert!(fresh_recipe_actions(&sim, l, &cfg, &d, &demand).is_empty());
+    let running = set_recipes(&switch_actions(&sim, l, &cfg, &d, &demand));
+    assert!(running.iter().all(|&(m, _)| m as usize != first), "a running assembler is not switched: {running:?}");
+
+    // Once its crafts are done, the labs' wait for green science makes a switch worth offering.
+    let done = factory(&sim).crafters[first].run_end + TAKE_MARGIN;
+    sim.wait_until(done, "test");
+    let switches = set_recipes(&switch_actions(&sim, l, &cfg, &d, &demand));
+    let green = recipe_index(&d, GREEN);
+    assert!(switches.contains(&(first as u8, green)), "{switches:?}");
+    assert!(switches.len() <= SET_RECIPE_CHOICES);
+
+    // Search takes the finished output (a loaded crafter's recipe never changes) and switches on arrival, without
+    // waiting.
+    let mut search = sim.clone_with(Some(false));
+    search.fast_routing = true;
+    let secured = red_secured(&search);
+    let at = search.tick;
+    execute(&mut search, &st, GotlapPostAction::SetRecipe { machine: first as u8, recipe: green }, l, &cfg, Some(&d)).unwrap();
+    assert_eq!(factory(&search).crafters[first].recipe, Some(GREEN));
+    assert_eq!(red_secured(&search), secured, "the red packs made are kept");
+    assert!(search.tick <= at + 120, "no hidden wait: {at} -> {}", search.tick);
+}
+
+#[test]
+fn h_split2_stays_finite_with_every_pad_on_red() {
+    let Some((mut sim, st, l, cfg, p)) = powered() else { return };
+    let d = PostData::new(p);
+    let mut st = st.clone();
+    while batch(&sim, l, &cfg, Machine::Assembler) > 0 {
+        st = execute(&mut sim, &st, GotlapPostAction::Invest { kind: Machine::Assembler }, l, &cfg, None).unwrap();
+        st = execute(&mut sim, &st, GotlapPostAction::PlaceMachine { kind: Machine::Assembler }, l, &cfg, None).unwrap();
+    }
+    for i in electric(&sim) {
+        sim.set_crafter_recipe(i, RED, "test").unwrap();
+    }
+    // No pad is left for green science before it unlocks; the red assemblers can switch once their work is done.
+    let h = h_split2(&sim, &st, l, &d, &cfg);
+    assert!(h < crate::flow::INFEASIBLE / 2, "{h}");
 }
 
 #[test]
@@ -204,9 +317,9 @@ fn only_emptied_assemblers_without_demand_are_rerecipe_targets() {
     assert_ne!(target, Some(first));
     let mut search = sim.clone_with(Some(false));
     search.fast_routing = true;
-    let red = d.assembler_recipe_names().iter().position(|&n| n == RED).unwrap() as u8;
+    let red = recipe_index(&d, RED);
     let action = GotlapPostAction::SetRecipe { machine: first as u8, recipe: red };
-    assert!(execute(&mut search, &st, action, l, &cfg, Some(&d)).is_err(), "search never re-recipes a loaded assembler");
+    assert!(execute(&mut search, &st, action, l, &cfg, Some(&d)).is_err(), "search never waits for a running assembler");
     // An exact replay collects the finished output first, then switches.
     execute(&mut sim, &st, action, l, &cfg, None).unwrap();
     assert_eq!(factory(&sim).crafters[first].recipe, Some(RED));
