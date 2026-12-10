@@ -170,19 +170,21 @@ fn investing_lowers_h_flow_by_more_than_its_cost() {
     let base = h_flow(&g, &s, &p);
     assert!(base.optional_machines[am as usize] > 0, "the estimate prices optional assemblers: {base:?}");
 
-    // Building an assembler and setting it to green science, gears or inserters pays for itself at once.
-    for recipe in ["logistic-science-pack", "iron-gear-wheel", "inserter"] {
-        let after = h_flow_after(&g, &s, &p, Investment::Machine { kind: am, recipe: Some(rid(&g, recipe)) }).unwrap();
-        assert!(base.total - after.total > cost, "{recipe}: {} -> {} (cost {cost})", base.total, after.total);
-    }
-    let (best, total) = best_recipe(&g, &s, &p, am, None).unwrap();
-    assert!(base.total - total > cost);
-    assert_ne!(g.recipes[best as usize].name, "automation-science-pack", "red science has no demand");
-    assert_ne!(g.recipes[best as usize].name, "engine-unit");
+    // Building an assembler for the green science the hand can barely spare time for pays for itself at once, even
+    // against the flexible assemblers the estimate would build on its own.
+    let green = rid(&g, "logistic-science-pack");
+    let after = h_flow_after(&g, &s, &p, Investment::Machine { kind: am, recipe: Some(green) }).unwrap();
+    assert!(base.total - after.total > cost, "{} -> {} (cost {cost})", base.total, after.total);
+    assert_eq!(best_recipe(&g, &s, &p, am, None), Some((green, after.total)));
 
-    // Without optional builds the estimate is worse still, and the investment worth more.
+    // Without optional builds the estimate is worse still, and any assembler that relieves the hand is worth more.
     let none = FlowParams { max_optional: 0, ..p };
-    assert!(h_flow(&g, &s, &none).total > base.total);
+    let before = h_flow(&g, &s, &none).total;
+    assert!(before > base.total);
+    for recipe in ["logistic-science-pack", "iron-gear-wheel", "inserter"] {
+        let after = h_flow_after(&g, &s, &none, Investment::Machine { kind: am, recipe: Some(rid(&g, recipe)) }).unwrap();
+        assert!(before - after.total > cost, "{recipe}: {before} -> {} (cost {cost})", after.total);
+    }
 
     // Re-reciping an idle red-science assembler lowers the estimate too (and costs no items).
     let mut idle = s.clone();
@@ -285,4 +287,5 @@ fn from_sim_snapshots_stock_research_and_smelters() {
     // No labs and no lab slots: the goal's research can never finish.
     assert!(h_flow(&g, &s, &FlowParams::default()).research >= INFEASIBLE);
 }
+
 

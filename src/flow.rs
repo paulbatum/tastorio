@@ -29,6 +29,8 @@ pub type KindId = u8;
 pub const INFEASIBLE: i64 = 10_000_000;
 /// Science packs the simulator's labs hold, in `ResearchModel::stock` order.
 const LAB_PACKS: [&str; 2] = ["automation-science-pack", "logistic-science-pack"];
+/// Most distinct science packs a goal's research may consume.
+const MAX_PACKS: usize = 8;
 
 /// A goal's terminal requirements and the vocabulary its factory is built from.
 #[derive(Debug, Clone, Copy)]
@@ -109,6 +111,14 @@ pub struct FlowGraph<'p> {
     pub raw: Vec<ItemId>,
     build_cost: Vec<Option<BuildCost>>,
     lab: Option<ItemId>,
+    /// Science packs the closure's research consumes (item ids, ascending).
+    pub packs: Vec<ItemId>,
+    /// Per item: its index in [`FlowGraph::packs`].
+    pack_index: Vec<Option<u8>>,
+    /// Per recipe: whether it makes one of [`FlowGraph::packs`].
+    pack_recipe: Vec<bool>,
+    /// Locked machine recipes whose unlock re-plans the machines of their kind: lab packs and machine-only recipes.
+    replan: Vec<RecipeId>,
 }
 
 fn entity_categories(p: &Prototypes, entity: &str) -> Vec<String> {
@@ -352,7 +362,34 @@ impl<'p> FlowGraph<'p> {
             kinds,
             raw,
             build_cost: Vec::new(),
+            packs: Vec::new(),
+            pack_index: Vec::new(),
+            pack_recipe: Vec::new(),
+            replan: Vec::new(),
         };
+        let mut packs: Vec<ItemId> = graph.techs.iter().flat_map(|t| t.packs.iter().map(|p| p.0)).collect();
+        packs.sort_unstable();
+        packs.dedup();
+        if packs.len() > MAX_PACKS {
+            bail!("research consumes {} kinds of science pack (at most {MAX_PACKS})", packs.len());
+        }
+        graph.pack_index = vec![None; graph.items.len()];
+        for (k, &i) in packs.iter().enumerate() {
+            graph.pack_index[i as usize] = Some(k as u8);
+        }
+        graph.packs = packs;
+        graph.pack_recipe = graph
+            .recipes
+            .iter()
+            .enumerate()
+            .map(|(r, rec)| graph.pack_index[rec.product as usize].is_some() && graph.recipe_of[rec.product as usize] == Some(r as RecipeId))
+            .collect();
+        graph.replan = (0..graph.recipes.len() as RecipeId)
+            .filter(|&r| {
+                let rec = &graph.recipes[r as usize];
+                rec.machine.is_some() && rec.unlock.is_some() && (graph.is_pack(r) || !rec.hand)
+            })
+            .collect();
         let mut costs = vec![None; graph.items.len()];
         let investments = goal.investments.iter().map(|&i| graph.item_index[i]).chain(graph.kinds.iter().filter_map(|k| k.item));
         for id in investments.collect::<Vec<_>>() {
@@ -417,6 +454,11 @@ impl<'p> FlowGraph<'p> {
     /// Ticks one run of `recipe` takes on a machine of `kind` (before the service tax).
     pub fn machine_ticks(&self, recipe: RecipeId, kind: KindId, p: &FlowParams) -> f64 {
         self.recipes[recipe as usize].hand_ticks / self.kinds[kind as usize].speed * p.machine_slow
+    }
+
+    /// Whether `recipe` makes a science pack the closure's research consumes.
+    pub fn is_pack(&self, recipe: RecipeId) -> bool {
+        self.pack_recipe[recipe as usize]
     }
 
     /// Whether `recipe` is usable at `state.tick` (its technology is researched).
@@ -664,6 +706,9 @@ pub struct FlowParams {
     pub refuel_overhead: i64,
     /// Ticks between successive smelters the estimate builds into free slots.
     pub smelter_setup: i64,
+    /// Share of its time the hand gives to science packs (machines make them; the hand mostly builds and makes
+    /// intermediates): research stays finite with no pack machine, and each one visibly speeds it up.
+    pub hand_pack_share: f64,
 }
 
 impl Default for FlowParams {
@@ -678,6 +723,7 @@ impl Default for FlowParams {
             supply_ticks: SMELT_TICKS_DRILL,
             refuel_overhead: 600,
             smelter_setup: 1800,
+            hand_pack_share: 0.25,
         }
     }
 }
@@ -700,7 +746,7 @@ pub struct FlowEstimate {
     pub optional_labs: u16,
 }
 
-/// Per-call demand: recipe runs, raw needs and pack-gate data, independent of optional investments.
+/// Per-call demand: recipe runs and raw needs, independent of optional investments.
 struct Demand {
     runs: Vec<f64>,
     raw: Vec<i64>,
@@ -764,10 +810,248 @@ fn first_ok(lo: i64, hi: i64, mut ok: impl FnMut(i64) -> bool) -> Option<i64> {
     Some(b)
 }
 
-/// Lab completion of each technology with `labs` labs from `now` and `extra` more online at `extra_at`.
-fn research_done(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams, labs: u16, extra: u16, extra_at: i64) -> Vec<i64> {
+/// Earliest tick machines starting at `starts` (ascending) complete `work` machine-ticks between them, or None
+/// without machines.
+fn spread_finish(starts: &[i64], work: f64) -> Option<i64> {
+    let first = *starts.first()?;
+    if work <= 0.0 {
+        return Some(first);
+    }
+    let mut sum = 0.0;
+    for (i, &st) in starts.iter().enumerate() {
+        sum += st as f64;
+        let tau = (work + sum) / (i + 1) as f64;
+        if starts.get(i + 1).is_none_or(|&next| tau <= next as f64) {
+            return Some(tau.ceil().min(i64::MAX as f64 / 4.0) as i64);
+        }
+    }
+    None
+}
+
+/// A machine set to a recipe with runs left.
+#[derive(Debug, Clone, Copy)]
+struct Ded {
+    kind: KindId,
+    recipe: RecipeId,
+    /// Tick its loaded work ends (not before now).
+    free: i64,
+    /// Runs per tick.
+    rate: f64,
+}
+
+/// Installed machines, classified once per [`h_flow`] call.
+struct Installed {
+    ded: Vec<Ded>,
+    /// Per kind: start ticks of idle machines (no recipe, or one without runs left), after a re-recipe visit.
+    idle: Vec<Vec<i64>>,
+    /// Per kind: installed machines.
+    count: Vec<u16>,
+}
+
+impl Installed {
+    fn new(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams, d: &Demand) -> Self {
+        let now = s.tick;
+        let nk = g.kinds.len();
+        let mut out = Self { ded: Vec::new(), idle: vec![Vec::new(); nk], count: vec![0; nk] };
+        for m in &s.machines {
+            out.count[m.kind as usize] += 1;
+            match m.recipe {
+                Some(r) if d.runs[r as usize] > 0.0 => out.ded.push(Ded {
+                    kind: m.kind,
+                    recipe: r,
+                    free: m.free.max(now),
+                    rate: p.machine_utilization / g.machine_ticks(r, m.kind, p),
+                }),
+                _ => out.idle[m.kind as usize].push(m.free.max(now) + p.recipe_setup),
+            }
+        }
+        out
+    }
+}
+
+/// When each machine's recipe group (indexed like `ded`, each starting at `starts`) finishes its runs.
+fn group_finish(ded: &[Ded], starts: &[i64], runs: &[f64], out: &mut Vec<i64>) {
+    out.clear();
+    let mut group: Vec<i64> = Vec::new();
+    for (j, m) in ded.iter().enumerate() {
+        if let Some(first) = ded[..j].iter().position(|e| e.recipe == m.recipe) {
+            out.push(out[first]);
+            continue;
+        }
+        group.clear();
+        group.extend(ded.iter().zip(starts).filter(|(e, _)| e.recipe == m.recipe).map(|(_, &st)| st));
+        group.sort_unstable();
+        out.push(spread_finish(&group, runs[m.recipe as usize] / m.rate).unwrap_or(i64::MAX / 4));
+    }
+}
+
+/// A busy machine of a pack-capable kind, which the next unlock that re-plans its kind releases.
+struct Busy {
+    kind: KindId,
+    free: i64,
+    /// Its entry in [`PackMakers::shared`].
+    shared: usize,
+    /// Its entry in [`PackMakers::ded`], if it makes a lab pack.
+    ded: Option<(usize, usize)>,
+}
+
+/// Science-pack makers for [`research_done`], built once per [`h_flow`] call.
+struct PackMakers {
+    /// Per lab pack ([`FlowGraph::packs`]): hand ticks per pack (infinite without a recipe), and whether the hand can
+    /// craft it.
+    ticks: Vec<f64>,
+    hand: Vec<bool>,
+    /// Per lab pack: the `(start, stop, packs per tick)` of machines set to it.
+    ded: Vec<Vec<(i64, i64, f64)>>,
+    /// Machines of pack-capable kinds free for any pack: `(start, hand ticks of work per tick)`. Busy machines join
+    /// once their recipe's runs are done, after a re-recipe visit.
+    shared: Vec<(i64, f64)>,
+    busy: Vec<Busy>,
+    /// Per kind: whether it can craft a lab pack.
+    kind: Vec<bool>,
+    hand_start: i64,
+}
+
+impl PackMakers {
+    fn new(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams, inst: &Installed, runs: &[f64]) -> Self {
+        let now = s.tick;
+        let np = g.packs.len();
+        let pack_recipe = |k: usize| g.recipe_of[g.packs[k] as usize];
+        let ticks = (0..np)
+            .map(|k| pack_recipe(k).map_or(f64::INFINITY, |r| g.recipes[r as usize].hand_ticks / g.recipes[r as usize].per_run))
+            .collect();
+        let hand = (0..np).map(|k| pack_recipe(k).is_some_and(|r| g.recipes[r as usize].hand)).collect();
+        let kind: Vec<bool> = (0..g.kinds.len())
+            .map(|kk| (0..np).any(|k| pack_recipe(k).is_some_and(|r| g.recipes[r as usize].machine == Some(kk as KindId))))
+            .collect();
+        let h = |kk: KindId| p.machine_utilization * g.kinds[kk as usize].speed / p.machine_slow;
+        let mut shared = Vec::new();
+        for (kk, idle) in inst.idle.iter().enumerate() {
+            if kind[kk] {
+                shared.extend(idle.iter().map(|&st| (st, h(kk as KindId))));
+            }
+        }
+        let starts: Vec<i64> = inst.ded.iter().map(|m| m.free).collect();
+        let mut finish = Vec::new();
+        group_finish(&inst.ded, &starts, runs, &mut finish);
+        let mut ded = vec![Vec::new(); np];
+        let mut busy = Vec::new();
+        for (j, m) in inst.ded.iter().enumerate() {
+            if !kind[m.kind as usize] {
+                continue;
+            }
+            shared.push((finish[j].saturating_add(p.recipe_setup), h(m.kind)));
+            let rec = &g.recipes[m.recipe as usize];
+            let slot = g.is_pack(m.recipe).then(|| g.pack_index[rec.product as usize].unwrap() as usize);
+            let made = slot.map(|k| {
+                ded[k].push((m.free, finish[j], m.rate * rec.per_run));
+                (k, ded[k].len() - 1)
+            });
+            if g.unlocked(s, m.recipe) {
+                busy.push(Busy { kind: m.kind, free: m.free, shared: shared.len() - 1, ded: made });
+            }
+        }
+        Self { ticks, hand, ded, shared, busy, kind, hand_start: s.hand_free.max(now) }
+    }
+}
+
+/// Whether the cumulative pack `need` can be made by `tau`: each pack's own machines first, then for every unlock
+/// window (the packs unlocking at or after `u`) the shared machines and the hand's pack share after `u` (Hall's
+/// condition over the nested windows).
+#[allow(clippy::too_many_arguments)]
+fn packs_fit(
+    m: &PackMakers,
+    ded: &[Vec<(i64, i64, f64)>],
+    shared: &[(i64, f64)],
+    need: &[f64],
+    unlock: &[i64],
+    tau: i64,
+    share: f64,
+) -> bool {
+    let mut work = [0.0f64; MAX_PACKS];
+    let mut any = false;
+    for k in 0..need.len() {
+        if need[k] <= 0.0 {
+            continue;
+        }
+        let u = unlock[k];
+        let made: f64 = ded[k].iter().map(|&(st, stop, rate)| (tau.min(stop) - st.max(u)).max(0) as f64 * rate).sum();
+        let short = need[k] - made;
+        if short > 1e-9 {
+            if m.ticks[k].is_infinite() {
+                return false;
+            }
+            work[k] = short * m.ticks[k];
+            any = true;
+        }
+    }
+    if !any {
+        return true;
+    }
+    let (mut acc, mut hand_ok, mut prev) = (0.0, true, i64::MAX);
+    while let Some(u) = (0..need.len()).filter(|&k| work[k] > 0.0 && unlock[k] < prev).map(|k| unlock[k]).max() {
+        for k in 0..need.len() {
+            if work[k] > 0.0 && unlock[k] == u {
+                acc += work[k];
+                hand_ok &= m.hand[k];
+            }
+        }
+        let mut cap: f64 = shared.iter().map(|&(st, h)| (tau - st.max(u)).max(0) as f64 * h).sum();
+        if hand_ok {
+            cap += share * (tau - m.hand_start.max(u)).max(0) as f64;
+        }
+        if acc > cap + 1e-6 {
+            return false;
+        }
+        prev = u;
+    }
+    true
+}
+
+/// [`research_done`]'s answer.
+struct Research {
+    /// Completion tick per technology.
+    done: Vec<i64>,
+    /// Per lab pack: start of the last technology that consumes it (now if none is left).
+    last_start: Vec<i64>,
+}
+
+/// Completion of each technology with `labs` labs from `now` and `extra` more online at `extra_at`, and with the
+/// science packs `makers` (plus optional pack-capable machines `opt`) can make: a technology ends no earlier than its
+/// lab time, nor than one unit after the cumulative packs it and the technologies before it consume exist (net of
+/// stock). Packs in stock leave the lab time alone. An unlock that re-plans a machine kind (a locked lab pack or
+/// machine-only recipe) releases that kind's busy machines into the shared pool.
+#[allow(clippy::too_many_arguments)]
+fn research_done(
+    g: &FlowGraph<'_>,
+    s: &FlowState,
+    p: &FlowParams,
+    d: &Demand,
+    makers: &PackMakers,
+    opt: &[(i64, f64)],
+    labs: u16,
+    extra: u16,
+    extra_at: i64,
+) -> Research {
     let now = s.tick;
+    let never = now + INFEASIBLE;
     let mut done = vec![now; g.techs.len()];
+    let mut last_start = vec![now; g.packs.len()];
+    let mut need: Vec<f64> = g.packs.iter().map(|&i| -(s.stock[i as usize] as f64)).collect();
+    let mut unlock: Vec<i64> = g
+        .packs
+        .iter()
+        .map(|&i| match g.recipe_of[i as usize] {
+            Some(r) if g.unlocked(s, r) => now,
+            _ => never,
+        })
+        .collect();
+    let mut ded = makers.ded.clone();
+    let mut shared = makers.shared.clone();
+    shared.extend_from_slice(opt);
+    let mut replanned = vec![false; g.kinds.len()];
+    // A lower bound on the next pack-bound technology's pack tick (cumulative needs only grow).
+    let mut lo = now;
     let mut cur = now;
     for (t, tech) in g.techs.iter().enumerate() {
         let left = s.tech_units[t];
@@ -790,8 +1074,8 @@ fn research_done(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams, labs: u16, ex
             }
         }
         let work = left * tech.unit_ticks;
-        let end = if labs == 0 && extra == 0 {
-            INFEASIBLE + now
+        let lab_end = if labs == 0 && extra == 0 {
+            never
         } else if extra == 0 || start >= extra_at {
             start + (work / (labs + extra) as f64).ceil() as i64
         } else {
@@ -802,94 +1086,115 @@ fn research_done(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams, labs: u16, ex
                 extra_at + ((work - before) / (labs + extra) as f64).ceil() as i64
             }
         };
-        done[t] = end.min(now + INFEASIBLE);
+        for &(pack, n) in &tech.packs {
+            if let Some(k) = g.pack_index[pack as usize] {
+                need[k as usize] += (left * n as f64).ceil();
+                last_start[k as usize] = start;
+            }
+        }
+        let mut end = lab_end;
+        if lab_end < never && need.iter().any(|&n| n > 0.0) {
+            // The last unit starts once its packs exist (a pipelined tail, not the technology's whole lab time).
+            let tail = (tech.unit_ticks.ceil() as i64).min(lab_end - start);
+            let fit = |tau: i64| packs_fit(makers, &ded, &shared, &need, &unlock, tau, p.hand_pack_share);
+            let probe = lab_end - tail;
+            if !fit(probe) {
+                let tau = first_ok(lo.max(probe + 1), never, fit).unwrap_or(never);
+                lo = tau;
+                end = tau + tail;
+            }
+        }
+        done[t] = end.min(never);
         cur = done[t];
+        for &r in &tech.unlocks {
+            let rec = &g.recipes[r as usize];
+            if g.is_pack(r) {
+                unlock[g.pack_index[rec.product as usize].unwrap() as usize] = done[t] + p.gate_margin;
+            }
+            if let Some(k) = rec.machine
+                && makers.kind[k as usize]
+                && !replanned[k as usize]
+                && d.runs[r as usize] > 0.0
+                && g.replan.contains(&r)
+            {
+                replanned[k as usize] = true;
+                let at = done[t] + p.gate_margin;
+                for b in makers.busy.iter().filter(|b| b.kind == k) {
+                    let stop = b.free.max(at);
+                    shared[b.shared].0 = shared[b.shared].0.min(stop + p.recipe_setup);
+                    if let Some((pk, i)) = b.ded {
+                        ded[pk][i].1 = ded[pk][i].1.min(stop);
+                    }
+                }
+            }
+        }
     }
-    done
+    Research { done, last_start }
 }
 
-/// Predicted completion tick of each technology (in [`FlowGraph::techs`] order) on `s`'s labs, with no labs added.
+/// Predicted completion tick of each technology (in [`FlowGraph::techs`] order) on `s`'s labs and pack makers, with
+/// nothing added.
 pub fn tech_done(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> Vec<i64> {
-    research_done(g, s, p, s.labs, 0, 0)
+    let d = expand(g, s);
+    let inst = Installed::new(g, s, p, &d);
+    let makers = PackMakers::new(g, s, p, &inst, &d.runs);
+    research_done(g, s, p, &d, &makers, &[], s.labs, 0, 0).done
 }
 
 struct CraftCtx<'a> {
-    /// (recipe, free tick, runs/tick) of machines set to a recipe with work left.
-    dedicated: &'a [(RecipeId, i64, f64)],
-    /// Per recipe: its dedicated machines' runs per tick each, and how many there are.
-    dedicated_rate: &'a [(f64, u16)],
-    /// Per kind: start ticks of machines free for any recipe (idle installed and optional).
-    pool: Vec<Vec<i64>>,
+    /// `(recipe, start, stop, runs/tick)` of machines set to a recipe with work left.
+    ded: &'a [(RecipeId, i64, i64, f64)],
+    /// Per kind: ascending start ticks of machines free for any recipe (idle, released and optional).
+    pool: &'a [Vec<i64>],
+    /// Per kind without any machine but with a free slot: when one built at once starts (machine-only work only).
+    virt: &'a [Option<i64>],
     hand_free: i64,
     extra_hand: f64,
     runs: &'a [f64],
 }
 
-/// Whether all remaining crafts fit by tick `t`. Dedicated machines that finish their own recipe early join the
-/// pool after a re-recipe visit.
+/// Whether all remaining crafts fit by tick `t`. Machine capacity goes to machine-only work, then science packs (the
+/// hand only gives them [`FlowParams::hand_pack_share`] of its time), then other dual-eligible work.
 fn craft_fits(g: &FlowGraph<'_>, p: &FlowParams, c: &CraftCtx<'_>, t: i64, residual: &mut [f64]) -> bool {
     residual.copy_from_slice(c.runs);
-    for &(r, free, rate) in c.dedicated {
-        residual[r as usize] -= (t - free).max(0) as f64 * rate;
+    for &(r, start, stop, rate) in c.ded {
+        residual[r as usize] -= (t.min(stop) - start).max(0) as f64 * rate;
     }
     let nk = g.kinds.len();
     let mut dual = [0.0f64; 4];
+    let mut pack = [0.0f64; 4];
     let mut only = [0.0f64; 4];
-    let mut spare = [0.0f64; 4];
     let mut hand = c.extra_hand;
+    let mut hand_packs = 0.0;
     for (r, &left) in residual.iter().enumerate() {
-        let rec = &g.recipes[r];
         if left <= 0.0 {
-            let (rate, n) = c.dedicated_rate[r];
-            if let Some(k) = rec.machine
-                && n > 0
-                && (k as usize) < 4
-            {
-                spare[k as usize] += (-left / rate - (n as i64 * p.recipe_setup) as f64).max(0.0);
-            }
             continue;
         }
+        let rec = &g.recipes[r];
+        let is_pack = g.pack_recipe[r];
         match (rec.hand, rec.machine) {
+            (true, Some(k)) if (k as usize) < 4 && is_pack => pack[k as usize] += left * rec.hand_ticks,
             (true, Some(k)) if (k as usize) < 4 => dual[k as usize] += left * rec.hand_ticks,
+            (true, _) if is_pack => hand_packs += left * rec.hand_ticks,
             (true, _) => hand += left * rec.hand_ticks,
             (false, Some(k)) if (k as usize) < 4 => only[k as usize] += left * g.machine_ticks(r as RecipeId, k, p),
             _ => {}
         }
     }
     for k in 0..nk.min(4) {
-        let cap = (c.pool[k].iter().map(|&s| (t - s).max(0) as f64).sum::<f64>() + spare[k]) * p.machine_utilization;
-        if only[k] > cap + 1e-6 {
+        let cap = c.pool[k].iter().take_while(|&&st| st < t).map(|&st| (t - st) as f64).sum::<f64>() * p.machine_utilization;
+        let virt = c.virt[k].map_or(0.0, |v| (t - v).max(0) as f64 * p.machine_utilization);
+        if only[k] > cap + virt + 1e-6 {
             return false;
         }
-        let spare_hand_ticks = (cap - only[k]) * g.kinds[k].speed / p.machine_slow;
-        hand += (dual[k] - spare_hand_ticks).max(0.0);
+        let spare = (cap - (only[k] - virt).max(0.0)) * g.kinds[k].speed / p.machine_slow;
+        hand_packs += (pack[k] - spare).max(0.0);
+        hand += (dual[k] - (spare - pack[k]).max(0.0)).max(0.0);
+    }
+    if hand_packs > 0.0 {
+        hand += hand_packs / p.hand_pack_share;
     }
     hand <= (t - c.hand_free).max(0) as f64 + 1e-6
-}
-
-/// Earliest tick machine-only work of `kind` fits its dedicated machines and pool.
-fn machine_only_done(g: &FlowGraph<'_>, p: &FlowParams, c: &CraftCtx<'_>, kind: KindId, now: i64) -> i64 {
-    let only: Vec<RecipeId> = (0..g.recipes.len() as RecipeId)
-        .filter(|&r| !g.recipes[r as usize].hand && g.recipes[r as usize].machine == Some(kind) && c.runs[r as usize] > 0.0)
-        .collect();
-    if only.is_empty() {
-        return now;
-    }
-    let ok = |t: i64| {
-        let mut left = 0.0;
-        for &r in &only {
-            let mut runs = c.runs[r as usize];
-            for &(dr, free, rate) in c.dedicated {
-                if dr == r {
-                    runs -= (t - free).max(0) as f64 * rate;
-                }
-            }
-            left += runs.max(0.0) * g.machine_ticks(r, kind, p);
-        }
-        let cap: f64 = c.pool[kind as usize].iter().map(|&s| (t - s).max(0) as f64).sum::<f64>() * p.machine_utilization;
-        left <= cap + 1e-6
-    };
-    first_ok(now, now + INFEASIBLE, ok).unwrap_or(now + INFEASIBLE)
 }
 
 /// Earliest tick `need` more plates of `sup` exist, counting sources it may still build into `free_slots`.
@@ -916,38 +1221,37 @@ fn supply_done(p: &FlowParams, sup: &FlowSupply, need: i64, now: i64) -> i64 {
 
 /// Remaining-ticks estimate of `state` reaching its goal: the bottleneck of research, crafting, supply and the
 /// unlock-gated critical path, minimised over the machines and labs the estimate may build on its own.
+///
+/// Machines set to a recipe with runs left are dedicated to it. Each joins the pool free for any recipe (after a
+/// re-recipe visit) once its recipe's machines finish its runs (a science-pack machine no earlier than the last
+/// technology consuming its pack starts, since the labs throttle it), or at the next unlock that re-plans its kind,
+/// whichever is first. Machine-only recipes run on their own machines, or else on the first free machine of their
+/// kind (a batch loads into one machine); a kind with no machine yet but a free slot counts one built at once.
 pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate {
     let now = s.tick;
+    let never = now + INFEASIBLE;
     let d = expand(g, s);
     let nk = g.kinds.len();
-
-    // Installed machines: dedicated to a recipe with work left, else idle and re-recipable after a visit.
-    let mut dedicated = Vec::new();
-    let mut dedicated_rate = vec![(0.0, 0u16); g.recipes.len()];
-    let mut base_pool: Vec<Vec<i64>> = vec![Vec::new(); nk];
-    for m in &s.machines {
-        match m.recipe {
-            Some(r) if d.runs[r as usize] > 0.0 => {
-                let rate = p.machine_utilization / g.machine_ticks(r, m.kind, p);
-                dedicated.push((r, m.free.max(now), rate));
-                dedicated_rate[r as usize] = (rate, dedicated_rate[r as usize].1 + 1);
-            }
-            _ => base_pool[m.kind as usize].push(m.free.max(now) + p.recipe_setup),
-        }
-    }
+    let inst = Installed::new(g, s, p, &d);
+    let makers = PackMakers::new(g, s, p, &inst, &d.runs);
 
     let hand_start = s.hand_free.max(now);
     let lab_cost = g.lab.and_then(|l| g.build_cost(l)).map_or(0, |c| c.hand_ticks);
     let max_k: Vec<u16> = (0..nk).map(|k| s.free_slots[k].min(p.max_optional)).collect();
     let max_l = s.lab_slots.min(p.max_optional);
+    let speed_h = |k: usize| p.machine_utilization * g.kinds[k].speed / p.machine_slow;
 
-    let base_done = research_done(g, s, p, s.labs, 0, 0);
-    let eval = |opt: &[u16], labs: u16| -> FlowEstimate {
+    // Research per (optional pack-capable machine starts, added labs, their online tick): furnace-only evals reuse it.
+    let mut research_cache: Vec<(Vec<i64>, u16, i64, Research)> = Vec::new();
+    let mut scratch = vec![0.0; g.recipes.len()];
+    let mut finish = Vec::new();
+    let mut eval = |opt: &[u16], labs: u16| -> FlowEstimate {
         let mut extra_hand = 0.0;
         let mut raw_extra: Vec<(ItemId, i64)> = Vec::new();
-        let mut pool = base_pool.clone();
+        let mut pool = inst.idle.clone();
         let mut hand_cursor = hand_start;
         let mut placed = now;
+        let mut key: Vec<i64> = Vec::new();
         for (k, &n) in opt.iter().enumerate() {
             let Some(cost) = g.kinds[k].item.and_then(|i| g.build_cost(i)) else { continue };
             // The character sites optional machines one after another, each once its crafts are done.
@@ -955,6 +1259,9 @@ pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate 
                 hand_cursor += cost.hand_ticks;
                 placed = placed.max(hand_cursor) + p.build_setup;
                 pool[k].push(placed);
+                if makers.kind[k] {
+                    key.push(placed);
+                }
             }
             extra_hand += (cost.hand_ticks * n as i64) as f64;
             raw_extra.extend(cost.raw.iter().map(|&(i, a)| (i, a * n as i64)));
@@ -965,21 +1272,88 @@ pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate 
                 raw_extra.extend(c.raw.iter().map(|&(i, a)| (i, a * labs as i64)));
             }
         }
-        let lab_at = placed.max(hand_cursor + lab_cost * labs as i64) + p.build_setup;
-        let lab_done;
-        let done: &[i64] = if labs == 0 {
-            &base_done
-        } else {
-            lab_done = research_done(g, s, p, s.labs, labs, lab_at);
-            &lab_done
-        };
+        let lab_at = if labs > 0 { placed.max(hand_cursor + lab_cost * labs as i64) + p.build_setup } else { 0 };
+        let cached = research_cache.iter().position(|e| e.0 == key && e.1 == labs && e.2 == lab_at);
+        let ri = cached.unwrap_or_else(|| {
+            let shared: Vec<(i64, f64)> =
+                (0..nk).filter(|&k| makers.kind[k]).flat_map(|k| pool[k][inst.idle[k].len()..].iter().map(move |&st| (st, speed_h(k)))).collect();
+            let r = research_done(g, s, p, &d, &makers, &shared, s.labs, labs, lab_at);
+            research_cache.push((key, labs, lab_at, r));
+            research_cache.len() - 1
+        });
+        let research_out = &research_cache[ri].3;
+        let done = &research_out.done;
         let research = done.iter().copied().max().unwrap_or(now);
+        let ready: Vec<i64> = g
+            .recipes
+            .iter()
+            .map(|rec| rec.unlock.map_or(now, |t| if s.tech_units[t as usize] > 0.0 { done[t as usize] + p.gate_margin } else { now }))
+            .collect();
 
-        let ctx = CraftCtx { dedicated: &dedicated, dedicated_rate: &dedicated_rate, pool, hand_free: hand_start, extra_hand, runs: &d.runs };
-        let mut scratch = vec![0.0; g.recipes.len()];
-        let crafting =
-            first_ok(now, now + INFEASIBLE, |t| craft_fits(g, p, &ctx, t, &mut scratch)).unwrap_or(now + INFEASIBLE);
-        let machine_only: Vec<i64> = (0..nk).map(|k| machine_only_done(g, p, &ctx, k as KindId, now) - now).collect();
+        // Dedicated machines start once their recipe is usable, and stop (joining the pool after a re-recipe visit)
+        // when their recipe's runs are done or at the next unlock that re-plans their kind.
+        let starts: Vec<i64> = inst.ded.iter().map(|m| m.free.max(ready[m.recipe as usize])).collect();
+        group_finish(&inst.ded, &starts, &d.runs, &mut finish);
+        let mut ded = Vec::with_capacity(inst.ded.len());
+        for (j, m) in inst.ded.iter().enumerate() {
+            let r = m.recipe as usize;
+            let mut stop = finish[j];
+            let mut join = stop;
+            if g.pack_recipe[r] {
+                join = join.max(research_out.last_start[g.pack_index[g.recipes[r].product as usize].unwrap() as usize]);
+            }
+            join = join.saturating_add(p.recipe_setup);
+            let replan = g
+                .replan
+                .iter()
+                .filter(|&&e| g.recipes[e as usize].machine == Some(m.kind) && d.runs[e as usize] > 0.0 && ready[e as usize] > ready[r])
+                .map(|&e| ready[e as usize])
+                .min();
+            if let Some(e) = replan {
+                let at = m.free.max(e);
+                stop = stop.min(at);
+                join = join.min(at + p.recipe_setup);
+            }
+            ded.push((m.recipe, starts[j], stop, m.rate));
+            pool[m.kind as usize].push(join);
+        }
+        for starts in &mut pool {
+            starts.sort_unstable();
+        }
+        let virt: Vec<Option<i64>> = (0..nk)
+            .map(|k| {
+                let none = inst.count[k] == 0 && opt[k] == 0 && s.free_slots[k] > 0;
+                let cost = g.kinds[k].item.and_then(|i| g.build_cost(i)).filter(|_| none)?;
+                Some(hand_start + cost.hand_ticks + p.build_setup)
+            })
+            .collect();
+
+        let ctx = CraftCtx { ded: &ded, pool: &pool, virt: &virt, hand_free: hand_start, extra_hand, runs: &d.runs };
+        let crafting = first_ok(now, never, |t| craft_fits(g, p, &ctx, t, &mut scratch)).unwrap_or(never);
+
+        // Machine-only recipes: on their own machines, else on the first free machine of their kind, once usable.
+        let machine_finish = |r: usize| -> i64 {
+            let rec = &g.recipes[r];
+            let Some(k) = rec.machine else { return never };
+            let mut st: Vec<i64> = ded.iter().filter(|e| e.0 as usize == r).map(|e| e.1).collect();
+            if st.is_empty() {
+                let Some(first) = pool[k as usize].first().copied().into_iter().chain(virt[k as usize]).min() else { return never };
+                st.push(first.max(ready[r]));
+            }
+            st.sort_unstable();
+            let work = d.runs[r] * g.machine_ticks(r as RecipeId, k, p) / p.machine_utilization;
+            spread_finish(&st, work).unwrap_or(never).min(never)
+        };
+        let mut machine_only = vec![now; nk];
+        for (r, rec) in g.recipes.iter().enumerate() {
+            if let Some(k) = rec.machine
+                && !rec.hand
+                && d.runs[r] > 0.0
+            {
+                machine_only[k as usize] = machine_only[k as usize].max(machine_finish(r));
+            }
+        }
+        let machine_only: Vec<i64> = machine_only.into_iter().map(|f| f - now).collect();
 
         let supply: Vec<i64> = s
             .supply
@@ -990,9 +1364,9 @@ pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate 
             })
             .collect();
 
-        // Critical path: a recipe finishes no earlier than its unlock plus its runs at full rate, nor before its
-        // last ingredient plus one run.
-        let mut finish = vec![now; g.items.len()];
+        // Critical path: a recipe finishes no earlier than its unlock plus its runs (dual recipes at the full hand
+        // and machine rate, machine-only ones as above), nor before its last ingredient plus one run.
+        let mut item_done = vec![now; g.items.len()];
         for &i in g.order.iter().rev() {
             let Some(r) = g.recipe_of[i as usize] else { continue };
             let n = d.runs[r as usize];
@@ -1000,28 +1374,31 @@ pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate 
                 continue;
             }
             let rec = &g.recipes[r as usize];
-            let ready = rec.unlock.map_or(now, |t| if s.tech_units[t as usize] > 0.0 { done[t as usize] + p.gate_margin } else { now });
-            let mut rate = if rec.hand { 1.0 / rec.hand_ticks.max(1.0) } else { 0.0 };
-            let mut one = if rec.hand { rec.hand_ticks } else { f64::INFINITY };
-            if let Some(k) = rec.machine {
-                let machines = s.machines.iter().filter(|m| m.kind == k).count() + opt[k as usize] as usize;
-                let mt = g.machine_ticks(r, k, p);
-                rate += machines as f64 * p.machine_utilization / mt;
-                if machines > 0 {
-                    one = one.min(mt);
+            let (mut f, one) = if rec.hand {
+                let mut rate = 1.0 / rec.hand_ticks.max(1.0);
+                let mut one = rec.hand_ticks;
+                if let Some(k) = rec.machine {
+                    let machines = inst.count[k as usize] + opt[k as usize];
+                    let mt = g.machine_ticks(r, k, p);
+                    rate += machines as f64 * p.machine_utilization / mt;
+                    if machines > 0 {
+                        one = one.min(mt);
+                    }
                 }
-            }
-            if rate <= 0.0 {
-                finish[i as usize] = now + INFEASIBLE;
+                (ready[r as usize] + (n / rate).ceil() as i64, one)
+            } else {
+                (machine_finish(r as usize), rec.machine.map_or(f64::INFINITY, |k| g.machine_ticks(r, k, p)))
+            };
+            if f >= never {
+                item_done[i as usize] = never;
                 continue;
             }
-            let mut f = ready + (n / rate).ceil() as i64;
             for &(ing, _) in &rec.ingredients {
-                f = f.max(finish[ing as usize] + one.ceil() as i64);
+                f = f.max(item_done[ing as usize] + one.ceil() as i64);
             }
-            finish[i as usize] = f.min(now + INFEASIBLE);
+            item_done[i as usize] = f.min(never);
         }
-        let critical = (0..g.items.len()).filter(|&i| s.demand[i] > 0).map(|i| finish[i]).max().unwrap_or(now);
+        let critical = (0..g.items.len()).filter(|&i| s.demand[i] > 0).map(|i| item_done[i]).max().unwrap_or(now);
 
         let research = research - now;
         let crafting = crafting - now;
@@ -1072,18 +1449,22 @@ pub fn h_flow_after(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams, inv: Inves
     next.apply(g, inv).then(|| h_flow(g, &next, p))
 }
 
-/// The unlocked recipe for a new (or re-recipable) machine of `kind` that lowers [`h_flow`] the most, with the
-/// resulting estimate's total. `machine` re-recipes that installed machine; None builds a new one.
+/// The unlocked recipe with runs left for a new (or re-recipable) machine of `kind` that lowers [`h_flow`] the most
+/// (ties: the lower crafting term, then recipe id), with the resulting estimate's total. `machine` re-recipes that
+/// installed machine; None builds a new one.
 pub fn best_recipe(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams, kind: KindId, machine: Option<usize>) -> Option<(RecipeId, i64)> {
+    let runs = expand(g, s).runs;
     g.machine_recipes(kind)
+        .filter(|&r| runs[r as usize] > 0.0)
         .filter_map(|r| {
             let inv = match machine {
                 Some(m) => Investment::SetRecipe { machine: m, recipe: r },
                 None => Investment::Machine { kind, recipe: Some(r) },
             };
-            h_flow_after(g, s, p, inv).map(|e| (r, e.total))
+            h_flow_after(g, s, p, inv).map(|e| (e.total, e.crafting, r))
         })
-        .min_by_key(|&(r, t)| (t, r))
+        .min()
+        .map(|(total, _, r)| (r, total))
 }
 
 #[cfg(test)]
