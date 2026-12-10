@@ -660,6 +660,18 @@ pub fn optimize_gotlap_schedule(
     })
 }
 
+/// The planner that produced a GOTLAP schedule: `split2` (Split 2 on the micro engine), `legacy-post` (Split 1 then
+/// the legacy post-power macro search) or `macro` (the macro opening's own schedule).
+pub fn planner_kind(tasks: &[Task]) -> &'static str {
+    if tasks.iter().any(|t| matches!(t, Task::PostMicro(_))) {
+        "split2"
+    } else if tasks.iter().any(|t| matches!(t, Task::Micro(_))) {
+        "legacy-post"
+    } else {
+        "macro"
+    }
+}
+
 /// Replay the winning task sequence with exact routing and recorded steps to emit the `Plan`.
 pub fn replay_schedule(
     result: &ScheduleSearchResult,
@@ -703,6 +715,7 @@ pub fn run_seed(seed: u64, config: &BenchConfig) -> SeedRun {
         stage = "optimize";
         let prototypes = Prototypes::shared()?;
         let search = optimize_gotlap_schedule(&seed_map, prototypes, config.beam_width, false)?;
+        println!("{seed} planner={}", planner_kind(&search.tasks));
         result.est_ticks = Some(search.est_ticks);
         stage = "replay";
         let plan = replay_schedule(&search, prototypes, Some(settings))?;

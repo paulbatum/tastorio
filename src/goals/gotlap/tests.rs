@@ -344,3 +344,12 @@ fn preset_c_service_layout_sweep() {
         assert!(layout.is_ok(), "seed {seed}: {:?}", layout.err());
     }
 }
+
+#[test]
+fn planner_kind_names_the_winning_search() {
+    let micro = Task::Micro(micro::GotlapMicroAction::ChopTree);
+    let post = Task::PostMicro(post_micro::GotlapPostAction::HarvestCoalLoop { idx: 0 });
+    assert_eq!(planner_kind(&[micro, post, Task::Finish]), "split2");
+    assert_eq!(planner_kind(&[micro, Task::BuildNext, Task::Finish]), "legacy-post");
+    assert_eq!(planner_kind(&[Task::BuildPower, Task::Finish]), "macro");
+}

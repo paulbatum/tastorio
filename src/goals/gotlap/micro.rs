@@ -1504,7 +1504,11 @@ pub fn optimize<'d>(domain: &Gotlap<'d>, prototypes: &Prototypes, opts: &HybridO
             }
         })
         .collect();
-    search::replay_finalists(domain, searched.into_iter().flatten().collect(), n, prototypes, &opts.post)
+    let best = search::replay_finalists(domain, searched.into_iter().flatten().collect(), n, prototypes, &opts.post)?;
+    if opts.post.verbose {
+        println!("  winner: planner={} ({} ticks)", super::planner_kind(&best.tasks), best.est_ticks);
+    }
+    Ok(best)
 }
 
 /// Fresh GOTLAP sim for `layout` (search: fast routing, no steps).
