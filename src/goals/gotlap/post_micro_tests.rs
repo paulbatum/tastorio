@@ -293,6 +293,23 @@ fn loads_wait_for_freshly_landed_queue_crafts_to_settle() {
 }
 
 #[test]
+fn crafts_landed_just_before_a_trip_count_as_in_flight() {
+    let Some((mut sim, _, _, _, _)) = powered() else { return };
+    let gears = (sim.tick + 10, "iron-gear-wheel", 2);
+    sim.pending.push(gears);
+    sim.wait(20, "test");
+    sim.sync_crafts();
+    assert!(sim.landed.contains(&gears) && !sim.pending.contains(&gears));
+    // The run may still lag the sim's landing, so a trip starting now treats the gears as in flight.
+    assert!(InFlight::new(&sim).0.contains(&gears));
+    sim.wait(QUEUE_LAG, "test");
+    assert!(!InFlight::new(&sim).0.contains(&gears));
+    sim.wait(crate::sim::LANDED_KEEP, "test");
+    sim.sync_crafts();
+    assert!(!sim.landed.contains(&gears));
+}
+
+#[test]
 fn pool_finish_spreads_work_over_staggered_machines() {
     assert_eq!(pool_finish(0, vec![]), 0);
     assert_eq!(pool_finish(10, vec![]), crate::flow::INFEASIBLE);

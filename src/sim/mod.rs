@@ -52,6 +52,8 @@ impl SimConfig {
 
 pub const PENDING_GUARD: i64 = 300;
 
+/// How long [`SimState::landed`] remembers a landed hand-craft.
+pub const LANDED_KEEP: i64 = 120;
 pub const SAFETY: i64 = 24; // tick buffer for plate/craft readiness
 /// Conservative burn ticks per fuel item (real drill: 1600t, furnace: 2667t).
 pub const FUEL_TICKS_COAL: i64 = 1520;
@@ -241,6 +243,8 @@ pub struct SimState<'a> {
     pub craft_end: i64,
     /// (ready_tick, item, count)
     pub pending: Vec<(i64, &'a str, i64)>,
+    /// Hand-crafts that landed within the last [`LANDED_KEEP`] ticks, as `pending` held them.
+    pub landed: Vec<(i64, &'a str, i64)>,
     pub iron_smelters: Vec<Smelter>,
     pub copper_smelters: Vec<Smelter>,
     pub coal_state: Option<CoalLoopState<'a>>,
@@ -287,6 +291,7 @@ impl<'a> SimState<'a> {
             inv,
             craft_end: 0,
             pending: Vec::new(),
+            landed: Vec::new(),
             iron_smelters: Vec::new(),
             copper_smelters: Vec::new(),
             coal_state: None,
@@ -335,6 +340,7 @@ impl<'a> SimState<'a> {
             inv: self.inv.clone(),
             craft_end: self.craft_end,
             pending: self.pending.clone(),
+            landed: self.landed.clone(),
             iron_smelters: self.iron_smelters.clone(),
             copper_smelters: self.copper_smelters.clone(),
             coal_state: self.coal_state.clone(),

@@ -10,16 +10,17 @@ impl<'a> SimState<'a> {
         if let Some(t) = self.tracer.as_deref_mut() {
             t.close_open(self.tick);
         }
+        let tick = self.tick;
+        self.landed.retain(|e| e.0 > tick - LANDED_KEEP);
         if self.pending.is_empty() {
             return;
         }
-        let tick = self.tick;
         let mut i = 0;
         while i < self.pending.len() {
             let (ready, item, count) = self.pending[i];
             if ready <= tick {
                 self.inv.add(item, count);
-                self.pending.remove(i);
+                self.landed.push(self.pending.remove(i));
             } else {
                 i += 1;
             }

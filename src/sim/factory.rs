@@ -83,6 +83,9 @@ pub struct Crafter<'a> {
     /// that was loaded at that point. Only a later load can guarantee fresh output.
     loaded_at_take: i64,
     nominal_ticks: i64,
+    /// Whether takes collect exactly the credited output. A hand-crafted ingredient a take-all collects early would
+    /// stand in for one the hand would otherwise craft through, leaving a later take short.
+    exact_take: bool,
 }
 
 impl<'a> Crafter<'a> {
@@ -105,6 +108,7 @@ impl<'a> Crafter<'a> {
             fuel_put: 0,
             loaded_at_take: 0,
             nominal_ticks: 0,
+            exact_take: false,
         }
     }
 
@@ -133,6 +137,8 @@ impl<'a> Crafter<'a> {
         self.nominal_ticks = nominal.floor() as i64;
         self.craft_ticks = (nominal * (100 + CRAFT_SLOW_PCT) as f64 / 100.0).ceil() as i64 + 1;
         self.recipe = Some(&r.name);
+        self.exact_take = p.handcraftable(product)
+            && p.recipes.values().any(|h| p.handcraftable(&h.name) && h.ingredients.iter().any(|(i, _)| i == product));
         self.product = (product, per);
         self.ingredients = ingredients;
         self.in_cap = caps;
@@ -346,10 +352,17 @@ impl<'a> SimState<'a> {
         if n <= 0 {
             return Ok(0);
         }
-        self.take_all(machine.pos, machine.product.0, n, "output", comment)?;
+        let (pos, product, exact) = (machine.pos, machine.product.0, machine.exact_take);
+        if exact {
+            self.try_take(pos, product, n, "output", comment)?;
+        } else {
+            self.take_all(pos, product, n, "output", comment)?;
+        }
         let machine = self.crafter_mut(idx);
         machine.credited += n;
-        machine.loaded_at_take = machine.loaded;
+        if !exact {
+            machine.loaded_at_take = machine.loaded;
+        }
         Ok(n)
     }
 
@@ -891,7 +904,8 @@ mod machine_tests {
         assert_eq!(sim.tick, 102 + 2 * 62 + TAKE_MARGIN);
         assert!(sim.steps.last().unwrap().comment.as_ref().unwrap().contains("assembler gear"));
         assert_eq!(sim.take_crafter(idx, "take").unwrap(), 2);
-        assert_eq!(sim.steps.last().unwrap().amount, None);
+        // Gears are a hand-craft ingredient, so the take collects exactly the credited output.
+        assert_eq!(sim.steps.last().unwrap().amount, Some(2));
         assert_eq!(sim.inv.get("iron-gear-wheel"), 2);
         assert_eq!(sim.take_crafter(idx, "take again").unwrap(), 0);
     }
@@ -902,11 +916,14 @@ mod machine_tests {
         let mut sim = f.state(true);
         setup(&mut sim);
         let i = place(&mut sim, true);
-        sim.set_crafter_recipe(i, "iron-gear-wheel", "").unwrap();
+        // Iron chests go into no hand-craft, so their takes collect all output.
+        sim.set_crafter_recipe(i, "iron-chest", "").unwrap();
+        sim.inv.set("iron-plate", 24);
         sim.load_crafter(i, 2, "").unwrap();
         sim.wait_crafter(i, 1, "").unwrap();
         assert_eq!(sim.take_crafter(i, "").unwrap(), 1);
-        // Both nominal 60-tick gears could already have been removed in the first take.
+        assert_eq!(sim.steps.last().unwrap().amount, None);
+        // Both nominal 60-tick chests could already have been removed in the first take.
         sim.wait(100, "");
         let steps = sim.steps.len();
         assert_eq!(sim.take_crafter(i, "").unwrap(), 0);
@@ -914,7 +931,26 @@ mod machine_tests {
         sim.load_crafter(i, 1, "").unwrap();
         sim.wait_crafter(i, 1, "").unwrap();
         assert_eq!(sim.take_crafter(i, "").unwrap(), 2);
-        assert_eq!(sim.inv.get("iron-gear-wheel"), 3);
+        assert_eq!(sim.inv.get("iron-chest"), 3);
+    }
+
+    #[test]
+    fn exact_takes_leave_early_output_for_later_takes() {
+        let Some(f) = fixture() else { return };
+        let mut sim = f.state(true);
+        setup(&mut sim);
+        let i = place(&mut sim, true);
+        sim.set_crafter_recipe(i, "iron-gear-wheel", "").unwrap();
+        sim.inv.set("iron-plate", 4);
+        sim.load_crafter(i, 2, "").unwrap();
+        sim.wait_crafter(i, 1, "").unwrap();
+        assert_eq!(sim.take_crafter(i, "").unwrap(), 1);
+        assert_eq!(sim.steps.last().unwrap().amount, Some(1));
+        // The take left any gear made early in the machine, so the second is credited once it is surely done.
+        sim.wait(100, "");
+        assert_eq!(sim.take_crafter(i, "").unwrap(), 1);
+        assert_eq!(sim.steps.last().unwrap().amount, Some(1));
+        assert_eq!(sim.inv.get("iron-gear-wheel"), 2);
     }
 
     #[test]

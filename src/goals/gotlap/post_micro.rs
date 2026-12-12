@@ -976,12 +976,13 @@ fn load_room(c: &Crafter<'_>, tick: i64) -> i64 {
 /// products reach the character later than the sim's readiness margin covers.
 const QUEUE_LAG: i64 = 45;
 
-/// Hand-crafts still queued when a service trip starts.
+/// Hand-crafts still queued when a service trip starts, or landed within [`QUEUE_LAG`] before it.
 struct InFlight<'a>(Vec<(i64, &'a str, i64)>);
 
 impl<'a> InFlight<'a> {
     fn new(sim: &SimState<'a>) -> Self {
-        Self(sim.pending.iter().filter(|e| e.0 > sim.tick).copied().collect())
+        let since = sim.tick - QUEUE_LAG;
+        Self(sim.landed.iter().chain(&sim.pending).filter(|e| e.0 > since).copied().collect())
     }
 
     /// Wait until `crafts` loads of assembler `idx` need none of these that landed within [`QUEUE_LAG`].
