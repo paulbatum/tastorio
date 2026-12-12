@@ -356,6 +356,34 @@ fn pending_guard_waits_for_near_ready_gears() {
 }
 
 #[test]
+fn queue_lag_grows_over_a_queue_run() {
+    let Some(f) = fixture() else { return };
+    let mut s = f.state(false);
+    s.cfg = SimConfig::GOTLAP;
+    s.inv.set("iron-plate", 1000);
+    s.wait(100, "");
+    s.craft("iron-gear-wheel", 1, "").unwrap();
+    let start = s.tick;
+    assert_eq!((s.queue_since, s.queue_lag()), (start, QUEUE_LAG));
+    // Topping the queue up before it runs dry keeps the run going, and the run may catch up on the sim as it ages.
+    for _ in 0..200 {
+        s.wait_until(s.craft_end - 5, "");
+        s.craft("iron-gear-wheel", 1, "").unwrap();
+    }
+    assert_eq!(s.queue_since, start);
+    assert_eq!(s.queue_lag(), QUEUE_LAG + (s.tick - start) / QUEUE_CATCH_UP);
+    assert!(s.queue_lag() > QUEUE_LAG);
+    // A pause shorter than the lag may not have emptied the runner's queue: the run goes on.
+    s.wait_until(s.craft_end + QUEUE_LAG, "");
+    s.craft("iron-gear-wheel", 1, "").unwrap();
+    assert_eq!(s.queue_since, start);
+    // One longer than the lag surely did: the next craft starts a new run.
+    s.wait_until(s.craft_end + QUEUE_LAG_MAX + 1, "");
+    s.craft("iron-gear-wheel", 1, "").unwrap();
+    assert_eq!((s.queue_since, s.queue_lag()), (s.tick, QUEUE_LAG));
+}
+
+#[test]
 fn deferred_leftover_cable_lands_late() {
     let Some(f) = fixture() else { return };
     let mut s = f.state(false);

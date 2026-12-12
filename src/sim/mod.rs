@@ -53,8 +53,15 @@ impl SimConfig {
 
 pub const PENDING_GUARD: i64 = 300;
 
-/// How long [`SimState::landed`] remembers a landed hand-craft.
-pub const LANDED_KEEP: i64 = 120;
+/// Ticks a hand-craft may reach the character after the sim lands it, beyond [`SAFETY`], early in a queue run
+/// (see [`SimState::queue_lag`]).
+pub const QUEUE_LAG: i64 = 45;
+/// Ticks of a queue run per tick the run may catch up on the sim (see [`SimState::queue_lag`]).
+pub const QUEUE_CATCH_UP: i64 = 200;
+/// Most ticks [`SimState::queue_lag`] allows.
+pub const QUEUE_LAG_MAX: i64 = 150;
+/// How long [`SimState::landed`] remembers a landed hand-craft: as long as the queue may lag.
+pub const LANDED_KEEP: i64 = QUEUE_LAG_MAX;
 pub const SAFETY: i64 = 24; // tick buffer for plate/craft readiness
 /// Conservative burn ticks per fuel item (real drill: 1600t, furnace: 2667t).
 pub const FUEL_TICKS_COAL: i64 = 1520;
@@ -242,6 +249,8 @@ pub struct SimState<'a> {
     pub steps: Vec<Step>,
     pub inv: Inventory<'a>,
     pub craft_end: i64,
+    /// Tick the hand-crafting queue's current run started (see [`SimState::queue_lag`]).
+    pub queue_since: i64,
     /// (ready_tick, item, count)
     pub pending: Vec<(i64, &'a str, i64)>,
     /// Hand-crafts that landed within the last [`LANDED_KEEP`] ticks, as `pending` held them.
@@ -291,6 +300,7 @@ impl<'a> SimState<'a> {
             steps: Vec::new(),
             inv,
             craft_end: 0,
+            queue_since: 0,
             pending: Vec::new(),
             landed: Vec::new(),
             iron_smelters: Vec::new(),
@@ -340,6 +350,7 @@ impl<'a> SimState<'a> {
             steps: Vec::new(),
             inv: self.inv.clone(),
             craft_end: self.craft_end,
+            queue_since: self.queue_since,
             pending: self.pending.clone(),
             landed: self.landed.clone(),
             iron_smelters: self.iron_smelters.clone(),

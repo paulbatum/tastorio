@@ -70,6 +70,11 @@ impl<'a> SimState<'a> {
             self.push(s);
         }
         self.tick += 1;
+        // Only a sim queue idle for longer than the runner's may lag it surely ran dry there too, so this craft starts
+        // a new run.
+        if self.tick - self.craft_end > self.queue_lag() {
+            self.queue_since = self.tick;
+        }
         let start = self.craft_end.max(self.tick);
         self.craft_end = start + dur_ticks;
         if count > 1 && (self.cfg.trickle_all || recipe == "automation-science-pack") {
@@ -84,6 +89,14 @@ impl<'a> SimState<'a> {
         }
         self.pending.extend(leftovers.into_iter().map(|(item, n)| (self.craft_end + SAFETY, item, n)));
         Ok(())
+    }
+
+    /// Ticks after a hand-craft lands (its `pending` tick, which includes [`SAFETY`]) before the character surely
+    /// holds it. The runner's queue keeps the drift it had when its current run started, while the character can
+    /// catch up on the sim (reach-limited steps fire before the sim's reach entry, and the waits after them end
+    /// early). So the lag grows with the run's age, by a tick per [`QUEUE_CATCH_UP`].
+    pub fn queue_lag(&self) -> i64 {
+        (QUEUE_LAG + (self.tick - self.queue_since).max(0) / QUEUE_CATCH_UP).min(QUEUE_LAG_MAX)
     }
 
     /// Raw items (those the character cannot hand-craft) held inventory falls short of for `count` `recipe`, crafting

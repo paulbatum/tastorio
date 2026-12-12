@@ -2,6 +2,7 @@ use super::*;
 use crate::goals::gotlap::Progress;
 use crate::goals::gotlap::Gotlap;
 use crate::search::ScheduleDomain;
+use crate::sim::{QUEUE_CATCH_UP, QUEUE_LAG};
 use crate::types::SeedMap;
 
 const SEED: u64 = 346705522;
@@ -303,7 +304,8 @@ fn loads_wait_for_freshly_landed_queue_crafts_to_settle() {
     let idx = (0..factory(&sim).crafters.len()).find(|&i| factory(&sim).crafters[i].electric).unwrap();
     sim.set_crafter_recipe(idx, RED, "").unwrap();
     let t = sim.tick;
-    let fresh = InFlight(vec![(t - 5, "iron-gear-wheel", 1), (t - 30, "iron-gear-wheel", 1)]);
+    let crafts = vec![(t - 5, "iron-gear-wheel", 1), (t - 30, "iron-gear-wheel", 1)];
+    let fresh = InFlight { lag: QUEUE_LAG, crafts };
     // Spare stock covers the newest arrival, so nothing waits.
     sim.inv.set("iron-gear-wheel", 3);
     fresh.settle(&mut sim, idx, 1);
@@ -315,6 +317,25 @@ fn loads_wait_for_freshly_landed_queue_crafts_to_settle() {
 }
 
 #[test]
+fn loads_after_a_long_queue_run_wait_for_the_run_to_catch_up() {
+    let Some((mut sim, st, l, cfg, _)) = powered() else { return };
+    place_assemblers(&mut sim, &st, l, &cfg);
+    let idx = (0..factory(&sim).crafters.len()).find(|&i| factory(&sim).crafters[i].electric).unwrap();
+    sim.set_crafter_recipe(idx, RED, "").unwrap();
+    // The hand-crafting queue has run without a break for 15000 ticks, and a gear the load needs landed 60 ticks ago.
+    let t = sim.tick;
+    sim.queue_since = t - 15_000;
+    let gear = (t - 60, "iron-gear-wheel", 1);
+    sim.landed.push(gear);
+    sim.inv.set("iron-gear-wheel", 1);
+    // Sixty ticks clear a fresh run's QUEUE_LAG, but the run may have caught up on the sim's queue since, so the
+    // load waits.
+    let fresh = InFlight::new(&sim);
+    fresh.settle(&mut sim, idx, 1);
+    assert_eq!(sim.tick, gear.0 + QUEUE_LAG + 15_000 / QUEUE_CATCH_UP);
+}
+
+#[test]
 fn crafts_landed_just_before_a_trip_count_as_in_flight() {
     let Some((mut sim, _, _, _, _)) = powered() else { return };
     let gears = (sim.tick + 10, "iron-gear-wheel", 2);
@@ -323,9 +344,10 @@ fn crafts_landed_just_before_a_trip_count_as_in_flight() {
     sim.sync_crafts();
     assert!(sim.landed.contains(&gears) && !sim.pending.contains(&gears));
     // The run may still lag the sim's landing, so a trip starting now treats the gears as in flight.
-    assert!(InFlight::new(&sim).0.contains(&gears));
-    sim.wait(QUEUE_LAG, "test");
-    assert!(!InFlight::new(&sim).0.contains(&gears));
+    assert!(InFlight::new(&sim).crafts.contains(&gears));
+    let lag = sim.queue_lag();
+    sim.wait(lag, "test");
+    assert!(!InFlight::new(&sim).crafts.contains(&gears));
     sim.wait(crate::sim::LANDED_KEEP, "test");
     sim.sync_crafts();
     assert!(!sim.landed.contains(&gears));

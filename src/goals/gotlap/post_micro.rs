@@ -999,27 +999,28 @@ fn load_room(c: &Crafter<'_>, tick: i64) -> i64 {
     }
 }
 
-/// Ticks after landing before a service trip loads a hand-craft queued when the trip started. A hand-crafting queue
-/// that never empties keeps the runner's drift from when it started, so once the run has caught up since, its
-/// products reach the character later than the sim's readiness margin covers.
-const QUEUE_LAG: i64 = 45;
-
-/// Hand-crafts still queued when a service trip starts, or landed within [`QUEUE_LAG`] before it.
-struct InFlight<'a>(Vec<(i64, &'a str, i64)>);
+/// Hand-crafts still queued when a service trip starts, or landed within the queue's lag before it
+/// ([`SimState::queue_lag`]): a lagging runner queue may not have delivered them yet.
+struct InFlight<'a> {
+    lag: i64,
+    crafts: Vec<(i64, &'a str, i64)>,
+}
 
 impl<'a> InFlight<'a> {
     fn new(sim: &SimState<'a>) -> Self {
-        let since = sim.tick - QUEUE_LAG;
-        Self(sim.landed.iter().chain(&sim.pending).filter(|e| e.0 > since).copied().collect())
+        let lag = sim.queue_lag();
+        let since = sim.tick - lag;
+        Self { lag, crafts: sim.landed.iter().chain(&sim.pending).filter(|e| e.0 > since).copied().collect() }
     }
 
-    /// Wait until `crafts` loads of assembler `idx` need none of these that landed within [`QUEUE_LAG`].
+    /// Wait until `crafts` loads of assembler `idx` need none of these that landed within the queue's lag.
     fn settle(&self, sim: &mut SimState<'_>, idx: usize, crafts: i64) {
         let tick = sim.tick;
         let mut until = tick;
         for &(item, per) in &factory(sim).crafters[idx].ingredients {
             let mut spare = sim.inv.get(item) - crafts * per;
-            let mut recent: Vec<_> = self.0.iter().filter(|e| e.1 == item && e.0 <= tick && e.0 > tick - QUEUE_LAG).collect();
+            let landed = |e: &&(i64, &str, i64)| e.1 == item && e.0 <= tick && e.0 > tick - self.lag;
+            let mut recent: Vec<_> = self.crafts.iter().filter(landed).collect();
             recent.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
             // The latest arrivals are the ones a late queue may not have delivered yet.
             for e in recent {
@@ -1027,7 +1028,7 @@ impl<'a> InFlight<'a> {
                     spare -= e.2;
                     continue;
                 }
-                until = until.max(e.0 + QUEUE_LAG);
+                until = until.max(e.0 + self.lag);
                 break;
             }
         }
