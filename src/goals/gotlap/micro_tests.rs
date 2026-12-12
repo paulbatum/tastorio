@@ -183,3 +183,29 @@ fn iron_goal_is_set_once_at_spawn() {
     let too_many = GotlapMicroAction::SetIronGoal { goal: f.cfg.iron + 1 };
     assert!(execute(&mut init_sim(&f.layout.base, &f.cfg, f.p, false, true), &Progress::default(), too_many, &f.layout.base, &f.cfg, None).is_err());
 }
+
+/// Split 2 also starts from the macro opening: its schedule up to funding automation, replayed exactly, as a
+/// fast-routing search sim with Split 2's bookkeeping reset.
+#[test]
+fn macro_handoff_hands_the_macro_opening_to_split2() {
+    let Some(f) = fixture() else { return };
+    let opts = HybridOptions::new(20, false).post;
+    let (tasks, ..) = search::beam_search::<Gotlap>(&f.layout.base, f.p, &f.cfg, &opts).expect("macro schedule");
+    let (prefix, sim, st) = macro_handoff(&f.layout.base, &f.cfg, f.p, &tasks).expect("power handoff");
+    assert_eq!(prefix.last(), Some(&Task::LoadAutomation));
+    assert_eq!(prefix[..], tasks[..prefix.len()]);
+    assert!(st.power && st.post == post_micro::PostProgress::default());
+    assert!(sim.fast_routing);
+    let mut exact = init_sim(&f.layout.base, &f.cfg, f.p, false, false);
+    let mut s = Progress::default();
+    for &t in &prefix {
+        s = execute_task(&mut exact, &s, t, &f.layout.base, &f.cfg).unwrap();
+    }
+    assert_eq!((exact.tick, exact.inv.positive()), (sim.tick, sim.inv.positive()));
+    // Split 2 then runs under the runner bounds, as from a Split-1 handoff.
+    let pl = PostLayout::new(f.layout.base.clone(), f.p);
+    let mut search = sim.clone_with(Some(false));
+    let first = post_micro::GotlapSplit2::legal_actions(&mut search.clone_with(Some(false)), &st, &pl, &f.cfg);
+    assert!(first.iter().any(|a| post_micro::GotlapSplit2::execute_action(&mut search, &st, a, &pl, &f.cfg).is_ok()), "{first:?}");
+    assert!(search.cfg.runner_bounds && search.cfg.pad_estimated_walks);
+}

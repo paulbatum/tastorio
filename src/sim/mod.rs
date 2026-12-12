@@ -32,7 +32,8 @@ pub struct SimConfig {
     /// still unsmelted ([`Smelter::drain`]).
     pub runner_bounds: bool,
     /// Exact replays wait so that walks search estimated (neither end a route POI nor clear of planned buildings)
-    /// arrive no earlier than search planned: takes then find at least the output search credited.
+    /// arrive no earlier than search planned: takes then find at least the output search credited. They also treat
+    /// drills as possibly dry as early as search does.
     pub pad_estimated_walks: bool,
     pub non_blocking_items: &'static [&'static str],
 }

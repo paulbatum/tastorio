@@ -74,10 +74,10 @@ pub(super) fn wire_cell_checked(
     sim: &mut SimState,
     l: &GotlapLayout,
     i: usize,
-    before_first: &mut dyn FnMut(&SimState, crate::types::Point) -> SimResult<()>,
+    before_first: &mut dyn FnMut(&mut SimState, crate::types::Point) -> SimResult<()>,
 ) -> SimResult<()> {
     let mut first = true;
-    let mut check = |sim: &SimState, pos| {
+    let mut check = |sim: &mut SimState, pos| {
         if std::mem::take(&mut first) { before_first(sim, pos) } else { Ok(()) }
     };
     for pole in &l.link_poles[i] {

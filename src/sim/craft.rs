@@ -86,6 +86,39 @@ impl<'a> SimState<'a> {
         Ok(())
     }
 
+    /// Raw items (those the character cannot hand-craft) held inventory falls short of for `count` `recipe`, crafting
+    /// intermediates through as the queue would.
+    pub fn craft_shortfall(&self, recipe: &str, count: i64) -> Vec<(&'a str, i64)> {
+        fn walk<'a>(p: &'a Prototypes, inv: &mut Inventory<'a>, recipe: &str, count: i64, out: &mut Vec<(&'a str, i64)>) {
+            let Some(r) = p.recipes.get(recipe) else { return };
+            for (ing, amt) in &r.ingredients {
+                let ing: &'a str = ing.as_str();
+                let (need, have) = (*amt as i64 * count, inv.get(ing));
+                if have >= need {
+                    inv.add(ing, -need);
+                    continue;
+                }
+                inv.set(ing, 0);
+                let short = need - have;
+                match p.recipes.get(ing).filter(|_| p.handcraftable(ing)) {
+                    Some(sub) => {
+                        let per = (sub.products[0].1 as i64).max(1);
+                        let runs = (short + per - 1) / per;
+                        walk(p, inv, ing, runs, out);
+                        inv.add(ing, runs * per - short);
+                    }
+                    None => match out.iter_mut().find(|e| e.0 == ing) {
+                        Some(e) => e.1 += short,
+                        None => out.push((ing, short)),
+                    },
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(self.p, &mut self.inv.clone(), recipe, count, &mut out);
+        out
+    }
+
     pub(super) fn check_handcraft(&self, recipe: &str) -> SimResult<()> {
         if !self.p.handcraftable(recipe) {
             sim_bail!("{recipe} is not hand-craftable");

@@ -580,9 +580,11 @@ impl<'a> SimState<'a> {
     }
 
     /// How far past the drill's earliest real dry tick a refuel must be to pay the restart latency. Search sims
-    /// estimate some walks short of the exact route, so they treat a wider window as possibly dry.
+    /// estimate some walks short of the exact route, so they treat a wider window as possibly dry; exact replays that
+    /// keep to search's walk times (`SimConfig::pad_estimated_walks`) keep to its window too, so they credit the plates
+    /// search planned with.
     pub(super) fn restart_margin(&self) -> i64 {
-        if self.fast_routing && !self.record_steps { SAFETY + FAST_ROUTING_LAG } else { SAFETY }
+        if (self.fast_routing && !self.record_steps) || self.cfg.pad_estimated_walks { SAFETY + FAST_ROUTING_LAG } else { SAFETY }
     }
 
     /// Account for the runner taking every plate from smelter `i` now.

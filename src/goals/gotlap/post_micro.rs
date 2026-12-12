@@ -1,16 +1,16 @@
 //! GOTLAP Split 2 (post-power) on the micro-action engine (`docs/macro-micro-planner.md`, Section 8).
 //!
-//! [`GotlapSplit2`] continues from a Split-1 handoff (steam power, cell 0, the starting labs and automation's red
-//! science in place, research queued) until the locomotive stands on its rails. It expands the factory on demand
-//! ([`GotlapPostAction::Invest`] plans the next [`Machine`] within the layout's capacity, guided by the flow model, and
-//! [`GotlapPostAction::PlaceMachine`] places it), picks (and re-picks) each anonymous assembler's recipe with
-//! [`GotlapPostAction::SetRecipe`], and runs research, steel and the locomotive kit with non-blocking [`SimState`] operations only:
-//! every action may walk or take a 1-tick dispatch, but items it builds, loads or puts must be held or queued to land
-//! by reach entry, and waiting goes through an explicit [`GotlapPostAction::WaitNextEvent`]. Service visits go only
-//! where there is work (ready output, an unlocked recipe, a load, a low burner), so the character never tours the
-//! whole factory or camps at a producer.
+//! [`GotlapSplit2`] continues from a power handoff (a Split-1 frontier seed's or the macro opening's: steam power, cell
+//! 0, the starting labs and automation's red science in place, research queued) until the locomotive stands on its
+//! rails. It expands the factory on demand ([`GotlapPostAction::Invest`] plans the next [`Machine`] within the layout's
+//! capacity, guided by the flow model, and [`GotlapPostAction::PlaceMachine`] places it), picks (and re-picks) each
+//! anonymous assembler's recipe with [`GotlapPostAction::SetRecipe`], and runs research, steel and the locomotive kit
+//! with non-blocking [`SimState`] operations only: every action may walk or take a 1-tick dispatch, but items it
+//! builds, loads or puts must be held or queued to land by reach entry, and waiting goes through an explicit
+//! [`GotlapPostAction::WaitNextEvent`]. Service visits go only where there is work (ready output, an unlocked recipe, a
+//! load, a low burner), so the character never tours the whole factory or camps at a producer.
 //!
-//! [`search`] runs Split 2 from a Split-1 frontier; its actions become [`super::Task::PostMicro`] tasks, so replay,
+//! [`search`] runs Split 2 from power handoffs; its actions become [`super::Task::PostMicro`] tasks, so replay,
 //! plan export and `trace-diff` run the joined schedule like any other.
 
 use std::collections::BTreeSet;
@@ -201,8 +201,9 @@ pub enum GotlapPostAction {
     SetRecipe { machine: u8, recipe: u8 },
     /// Visit only labs that take held research packs.
     LoadLabs,
-    /// Fuel the steel furnaces and load them with held iron.
-    FuelAndLoadSteel,
+    /// Fuel the steel furnaces and load them with held iron: the engines' steel, and the locomotive's once green science
+    /// is secured or, with `all`, once research is near its end (see [`steel_release_due`]).
+    FuelAndLoadSteel { all: bool },
     /// Take finished steel.
     CollectSteel,
     /// Place the rails and the locomotive; ends the run.
@@ -230,7 +231,8 @@ pub struct PostProgress {
     /// Crafts queued since the last physical action or wait, and the last one's [`CRAFTS`] index.
     pub craft_run: u8,
     pub last_craft: u8,
-    /// Index of the Split-1 frontier seed this state grew from.
+    /// The power handoff this state grew from: the index of its Split-1 frontier seed, or `u8::MAX` for the macro
+    /// opening's.
     pub seed: u8,
     /// The planned investment: 1 + its [`Machine::ALL`] index (0: none).
     pub target: u8,
@@ -485,8 +487,22 @@ fn reach_deadline(sim: &SimState<'_>, target: Point) -> i64 {
     if sim.walk_end > sim.tick { sim.reach_tick(target).min(sim.walk_end - ARRIVAL_MARGIN) - slack } else { sim.tick }
 }
 
-/// Fail unless every `(item, count)` is held, or queued to land by the time a step aimed at `target` fires.
-fn ready_by_reach(sim: &SimState<'_>, needs: &[(&str, i64)], target: Point) -> SimResult<()> {
+/// Fail unless every `(item, count)` is held, or queued to land by the time a step aimed at `target` fires. An exact
+/// replay, whose hand queue can run behind search's, first finishes the walk and waits for the queued items.
+fn ready_by_reach(sim: &mut SimState<'_>, needs: &[(&str, i64)], target: Point) -> SimResult<()> {
+    if !searching(sim) {
+        let deadline = reach_deadline(sim, target);
+        let landed = needs.iter().filter_map(|&(item, need)| {
+            let mut short = need - sim.inv.get(item);
+            let mut queued: Vec<(i64, i64)> = sim.pending.iter().filter(|e| e.1 == item).map(|e| (e.0, e.2)).collect();
+            queued.sort_unstable();
+            (short > 0).then(|| queued.into_iter().find(|&(_, n)| { short -= n; short <= 0 }).map(|e| e.0)).flatten()
+        });
+        if let Some(t) = landed.max().filter(|&t| t > deadline) {
+            sim.arrive();
+            sim.wait_until(t, &note!(sim, "Wait for queued items"));
+        }
+    }
     let deadline = reach_deadline(sim, target);
     for &(item, need) in needs {
         let have = sim.inv.get(item);
@@ -694,13 +710,20 @@ fn build_ready(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, st: &Pr
 }
 
 /// Position of `kind`'s next expansion in the config's build order (ties among investments the flow estimate rates
-/// alike go to the earliest), or the list's length when the order has no more of it.
+/// alike go to the earliest), or the order's length when it has no more of it. Every assembler entry counts as one run
+/// at the first one's place, so the legacy red/green split plays no part.
 fn build_order_rank(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, kind: Machine) -> usize {
-    let listed: usize = l.builds.iter().map(|&b| Machine::of_build(b)).filter(|e| e.0 == kind).map(|e| e.1).sum();
+    let mut order: Vec<(Machine, usize)> = Vec::new();
+    for e in l.builds.iter().map(|&b| Machine::of_build(b)) {
+        match order.iter_mut().find(|o| o.0 == Machine::Assembler) {
+            Some(first) if e.0 == Machine::Assembler => first.1 += e.1,
+            _ => order.push(e),
+        }
+    }
+    let listed: usize = order.iter().filter(|e| e.0 == kind).map(|e| e.1).sum();
     let mut cum = capacity(l, cfg, kind).saturating_sub(listed);
     let have = placed(sim, kind);
-    for (i, &b) in l.builds.iter().enumerate() {
-        let (k, n) = Machine::of_build(b);
+    for (i, &(k, n)) in order.iter().enumerate() {
         if k == kind {
             cum += n;
             if cum > have {
@@ -708,7 +731,7 @@ fn build_order_rank(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, ki
             }
         }
     }
-    l.builds.len()
+    order.len()
 }
 
 /// Investments [`GotlapPostAction::Invest`] offers when nothing is planned: kinds with capacity left whose placement
@@ -876,11 +899,16 @@ fn build_reserve(sim: &SimState<'_>, d: &PostData<'_>, runs: &[i64; CRAFTS.len()
     [(gi - iron).max(0), (gc - copper).max(0)]
 }
 
-/// Held inventory less `reserve` plates, as a stock function.
+/// Iron and copper plates search leaves unspent by hand-crafts: an exact replay's assembler loads can take a run more
+/// than search's did, and it still affords every craft search queued.
+const REPLAY_PLATES: [i64; 2] = [10, 5];
+
+/// Held inventory less `reserve` plates (and, in search, [`REPLAY_PLATES`]) as a stock function for hand-crafts.
 fn held_less<'s>(sim: &'s SimState<'_>, reserve: [i64; 2]) -> impl Fn(&str) -> i64 + 's {
+    let spare = if searching(sim) { REPLAY_PLATES } else { [0, 0] };
     move |i: &str| match i {
-        "iron-plate" => (sim.inv.get(i) - reserve[0]).max(0),
-        "copper-plate" => (sim.inv.get(i) - reserve[1]).max(0),
+        "iron-plate" => (sim.inv.get(i) - reserve[0] - spare[0]).max(0),
+        "copper-plate" => (sim.inv.get(i) - reserve[1] - spare[1]).max(0),
         _ => sim.inv.get(i),
     }
 }
@@ -1125,9 +1153,9 @@ fn lab_dry_tick(sim: &SimState<'_>) -> Option<i64> {
 }
 
 /// Steel worth smelting by now: iron goes to green science kits until the engines are near, and the locomotive's
-/// steel waits for the last kit.
-fn steel_wanted(sim: &SimState<'_>) -> i64 {
-    if green_left(sim) == 0 {
+/// steel waits for the last kit unless `all` releases it.
+fn steel_wanted(sim: &SimState<'_>, all: bool) -> i64 {
+    if all || green_left(sim) == 0 {
         STEEL_TOTAL
     } else if unlocked_by(sim, "engine-unit", sim.tick + ENGINE_LEAD) {
         ENGINES
@@ -1136,14 +1164,38 @@ fn steel_wanted(sim: &SimState<'_>) -> i64 {
     }
 }
 
+/// Ticks per steel plate in a stone furnace (with the conservative crafter slowdown).
+const STEEL_TICKS: i64 = 970;
+/// The locomotive's steel may be released once research's remaining lab work is within the row's smelting plus this.
+const STEEL_RELEASE_LEAD: i64 = 3600;
+
+/// Ticks from now until the steel row has smelted all [`STEEL_TOTAL`] steel if the rest were loaded at once (no
+/// earlier than the steel unlock, and on a row still to place only after [`BUILD_DELAY`]).
+fn steel_finish(sim: &SimState<'_>, l: &GotlapLayout) -> i64 {
+    let tick = sim.tick;
+    let unlock = sim.unlock_tick("steel-plate").map_or(0, |t| (t - tick).max(0));
+    let mut starts: Vec<i64> = steel_crafters(sim).map(|(_, c)| (c.run_end - tick).max(unlock)).collect();
+    if starts.is_empty() {
+        starts = vec![unlock.max(BUILD_DELAY); l.steel_row.furnaces.len()];
+    }
+    let busy = starts.iter().copied().max().unwrap_or(0);
+    pool_finish((STEEL_TOTAL - steel_loaded(sim)).max(0) * STEEL_TICKS, starts).max(busy)
+}
+
+/// Whether the locomotive's steel may be loaded before green science is secured: research's remaining lab work
+/// ([`research_left`]) is within the row's smelting ([`steel_finish`]) plus [`STEEL_RELEASE_LEAD`].
+fn steel_release_due(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig) -> bool {
+    steel_crafters(sim).next().is_some() && research_left(sim, l, cfg) <= steel_finish(sim, l) + STEEL_RELEASE_LEAD
+}
+
 /// Steel furnace loads now: (crafter, crafts, coal) from held iron and coal.
-fn steel_loads(sim: &SimState<'_>) -> Vec<(usize, i64, i64)> {
+fn steel_loads(sim: &SimState<'_>, all: bool) -> Vec<(usize, i64, i64)> {
     let tick = sim.tick;
     let row: Vec<(usize, &Crafter)> = steel_crafters(sim).collect();
     let n = row.len();
     let mut iron = sim.inv.get("iron-plate");
     let mut coal = sim.inv.get("coal");
-    let mut room = steel_wanted(sim) - steel_loaded(sim);
+    let mut room = steel_wanted(sim, all) - steel_loaded(sim);
     let mut out = Vec::new();
     for (k, &(i, c)) in row.iter().enumerate() {
         let want = (steel_target(n, k) - c.loaded).min(c.max_load(tick)).min(iron / 5).min(room);
@@ -1348,6 +1400,12 @@ pub(super) fn execute<'a>(
     if !st.power || st.done {
         sim_bail!("Split 2 runs from the post-power handoff until the locomotive is placed");
     }
+    if !sim.cfg.runner_bounds {
+        // Like micro Split 1, Split 2 lets drills run dry and plans walks on estimates. A handoff from the macro
+        // opening (which runs without these bounds) turns them on at its first action, in search and exact replay alike.
+        sim.cfg.runner_bounds = true;
+        sim.cfg.pad_estimated_walks = true;
+    }
     sim.sync_crafts();
     let mut next = st.clone();
     let p = &st.post;
@@ -1443,7 +1501,7 @@ pub(super) fn execute<'a>(
                 sim_bail!("no lab takes held packs");
             }
         }
-        A::FuelAndLoadSteel => {
+        A::FuelAndLoadSteel { all } => {
             if steel_crafters(sim).next().is_none() {
                 sim_bail!("no steel furnaces");
             }
@@ -1452,7 +1510,7 @@ pub(super) fn execute<'a>(
             if !unlocked_by(sim, "steel-plate", sim.tick) {
                 sim_bail!("steel-plate still locked on arrival");
             }
-            let loads = steel_loads(sim);
+            let loads = steel_loads(sim, all);
             if loads.is_empty() && searching(sim) {
                 sim_bail!("no steel load");
             }
@@ -1509,19 +1567,6 @@ pub(super) fn execute<'a>(
     Ok(next)
 }
 
-/// Where the character stands to place `kind`'s next batch.
-fn machine_stand(l: &GotlapLayout, sim: &SimState<'_>, kind: Machine) -> Point {
-    match kind {
-        Machine::Iron | Machine::Copper => {
-            let slots = if kind == Machine::Iron { &l.iron_slots } else { &l.copper_slots };
-            slots.get(placed(sim, kind)).map_or(sim.pos, |s| s.stand)
-        }
-        Machine::CoalLoop => l.coal_loops.get(placed(sim, kind)).map_or(sim.pos, |c| c.stand),
-        Machine::SteelRow => l.steel_row.stand,
-        Machine::Assembler | Machine::Lab => pad_targets(sim, l, kind).first().map_or(sim.pos, |m| l.cells[m.cell].stand),
-    }
-}
-
 /// Place one batch of `kind` (see [`machine_items`]).
 fn place_machine<'a>(sim: &mut SimState<'a>, l: &'a GotlapLayout, cfg: &GotlapConfig, kind: Machine) -> SimResult<()> {
     let (items, cells, coal) = machine_items(sim, l, cfg, kind);
@@ -1530,26 +1575,6 @@ fn place_machine<'a>(sim: &mut SimState<'a>, l: &'a GotlapLayout, cfg: &GotlapCo
     }
     if sim.inv.get("coal") < coal {
         sim_bail!("need {coal} coal to fuel the expansion");
-    }
-    if !searching(sim) {
-        // An exact replay's hand queue can run a little behind search's: set out late enough for the queued items.
-        let mut needs = items.clone();
-        if matches!(kind, Machine::Assembler | Machine::Lab) {
-            needs.push(("small-electric-pole", pole_count(sim, l, &cells)));
-        }
-        // When the last needed item lands: the queued batches of each, earliest first, until the shortfall is met.
-        let landed = needs.iter().filter_map(|&(item, need)| {
-            let mut short = need - sim.inv.get(item);
-            let mut queued: Vec<(i64, i64)> = sim.pending.iter().filter(|e| e.1 == item).map(|e| (e.0, e.2)).collect();
-            queued.sort_unstable();
-            (short > 0).then(|| queued.into_iter().find(|&(_, n)| { short -= n; short <= 0 }).map(|e| e.0)).flatten()
-        });
-        if let Some(t) = landed.max() {
-            let walk = walk_est(sim, sim.pos, machine_stand(l, sim, kind));
-            if t > sim.tick + walk {
-                sim.wait_until(t - walk, &note!(sim, "Wait for queued {kind:?} items"));
-            }
-        }
     }
     match kind {
         Machine::Iron | Machine::Copper => {
@@ -1590,7 +1615,7 @@ fn place_machine<'a>(sim: &mut SimState<'a>, l: &'a GotlapLayout, cfg: &GotlapCo
             needs.push(("small-electric-pole", pole_count(sim, l, &cells)));
             let mut checked = false;
             for cell in cells {
-                let mut check = |sim: &SimState<'_>, pos: Point| {
+                let mut check = |sim: &mut SimState<'_>, pos: Point| {
                     if std::mem::replace(&mut checked, true) { Ok(()) } else { ready_by_reach(sim, &needs, pos) }
                 };
                 wire_cell_checked(sim, l, cell, &mut check)?;
@@ -1878,10 +1903,18 @@ fn legal(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'
     if packs >= LAB_TRIP_PACKS || dry {
         out.push(A::LoadLabs);
     }
-    if steel_crafters(sim).next().is_some() && steel_loaded(sim) < steel_wanted(sim) {
-        let walk = walk_est(sim, sim.pos, l.steel_row.stand);
-        if unlocked_by(sim, "steel-plate", tick + walk) && !steel_loads(sim).is_empty() {
-            out.push(A::FuelAndLoadSteel);
+    if steel_crafters(sim).next().is_some() && unlocked_by(sim, "steel-plate", tick + walk_est(sim, sim.pos, l.steel_row.stand)) {
+        let loads = steel_loads(sim, false);
+        if steel_loaded(sim) < steel_wanted(sim, false) && !loads.is_empty() {
+            out.push(A::FuelAndLoadSteel { all: false });
+        }
+        // Releasing the locomotive's steel early takes iron from the last kits; the beam weighs that against a steel
+        // tail after the research.
+        if steel_wanted(sim, false) < STEEL_TOTAL && steel_release_due(sim, l, cfg) {
+            let all = steel_loads(sim, true);
+            if !all.is_empty() && all != loads {
+                out.push(A::FuelAndLoadSteel { all: true });
+            }
         }
     }
     if steel_crafters(sim).any(|(_, c)| output_full(c, tick)) {
@@ -1935,9 +1968,9 @@ const SWITCH_GAIN: i64 = 900;
 /// science packs (packs no machine makes cost the hand dearly), the critical path or machine-only work for
 /// machine-only recipes (engines), crafting for the rest.
 const SWITCH_NEAR: i64 = 3000;
-/// Most switch sources (the first finished assembler per recipe in the nearest cell with one) and flow evaluations of
-/// switch targets at one decision point.
+/// Most switch sources at one decision point: the first finished assembler per recipe in the nearest cell with one.
 const SWITCH_SOURCES: usize = 2;
+/// Most flow evaluations of switch targets at one decision point (science packs first, then machine-only recipes).
 const SWITCH_EVALS: usize = 6;
 /// Ingredients the hand crafts in bulk, which any assembler may take: gears (for red science and the engines).
 const HAND_FED: [&str; 1] = ["iron-gear-wheel"];
@@ -1963,20 +1996,14 @@ fn idle_assembler(c: &Crafter<'_>, demand: &MachineDemand<'_>) -> bool {
 }
 
 /// Whether assemblers set to recipe `k` ([`PostData::assembler_recipes`]) get their ingredients. Assemblers load from
-/// held items only, so each ingredient must be raw, crafted by hand in bulk ([`HAND_FED`]), or made by an assembler
-/// already set to it. Science packs and engines load from the kits the hand crafts for them.
-fn feedable(sim: &SimState<'_>, d: &PostData<'_>, k: usize) -> bool {
+/// held items only, so each ingredient must be raw or crafted by hand in bulk ([`HAND_FED`]). Another assembler's
+/// product does not count: it is taken into the inventory, where the hand's own crafts (circuits from cables, kits
+/// from circuits) use it up first. Science packs and engines load from the kits the hand crafts for them.
+fn feedable(d: &PostData<'_>, k: usize) -> bool {
     let Some(g) = d.flow.as_ref() else { return true };
     let rec = &g.recipes[d.assembler_recipes[k] as usize];
-    if [RED, GREEN, ENGINE].contains(&rec.name) {
-        return true;
-    }
-    rec.ingredients.iter().all(|&(item, _)| {
-        let name = g.items[item as usize];
-        g.raw.contains(&item)
-            || HAND_FED.contains(&name)
-            || factory(sim).crafters.iter().any(|c| c.electric && c.recipe.is_some() && c.product.0 == name)
-    })
+    [RED, GREEN, ENGINE].contains(&rec.name)
+        || rec.ingredients.iter().all(|&(item, _)| g.raw.contains(&item) || HAND_FED.contains(&g.items[item as usize]))
 }
 
 /// Recipes (indices into [`PostData::assembler_recipes`]) an assembler set on arrival at `arrive` may take instead of
@@ -1991,7 +2018,7 @@ fn recipe_candidates(sim: &SimState<'_>, d: &PostData<'_>, demand: &MachineDeman
                 && demand.work[k] >= MIN_MACHINE_WORK
                 && unlocked_by(sim, name, arrive)
                 && !(name == ENGINE && engines)
-                && feedable(sim, d, k)
+                && feedable(d, k)
         })
         .collect()
 }
@@ -2106,33 +2133,36 @@ fn switch_actions(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, d: &
     let before = h_flow(g, &base, &params);
     let near = |term: i64| term >= before.total - SWITCH_NEAR;
     let am = g.kind("assembling-machine-1").map_or(0, |k| k as usize);
-    let mut evals = 0;
-    let mut offers: Vec<(FlowScore, usize, usize)> = Vec::new();
+    // Relieving targets by class (science packs, machine-only recipes, then intermediates), so the evaluation budget
+    // goes to the unlock transitions first.
+    let mut targets: Vec<(u8, usize, usize)> = Vec::new();
     for &i in &srcs {
         for k in recipe_candidates(sim, d, demand, crafters[i].recipe, arrive) {
             let r = d.assembler_recipes[k];
-            let machine_only = !g.recipes[r as usize].hand;
-            let relieves = if g.is_pack(r) {
-                near(before.research) || near(before.crafting)
-            } else if machine_only {
-                near(before.critical) || before.machine_only.get(am).is_some_and(|&t| near(t))
+            let (class, relieves) = if g.is_pack(r) {
+                (0, near(before.research) || near(before.crafting))
+            } else if !g.recipes[r as usize].hand {
+                (1, near(before.critical) || before.machine_only.get(am).is_some_and(|&t| near(t)))
             } else {
-                near(before.crafting)
+                (2, near(before.crafting))
             };
-            if !relieves || evals >= SWITCH_EVALS {
-                continue;
+            if relieves {
+                targets.push((class, i, k));
             }
-            evals += 1;
-            let mut s = base.clone();
-            let m = &mut s.machines[i];
-            m.recipe = Some(r);
-            m.free = m.free.max(arrive);
-            m.loaded = 0;
-            let after = h_flow(g, &s, &params);
-            let gain = before.total - after.total;
-            if gain >= SWITCH_GAIN || (machine_only && gain >= 0 && before.critical - after.critical >= SWITCH_GAIN) {
-                offers.push((flow_score(&after), i, k));
-            }
+        }
+    }
+    targets.sort_by_key(|e| e.0);
+    let mut offers: Vec<(FlowScore, usize, usize)> = Vec::new();
+    for &(class, i, k) in targets.iter().take(SWITCH_EVALS) {
+        let mut s = base.clone();
+        let m = &mut s.machines[i];
+        m.recipe = Some(d.assembler_recipes[k]);
+        m.free = m.free.max(arrive);
+        m.loaded = 0;
+        let after = h_flow(g, &s, &params);
+        let gain = before.total - after.total;
+        if gain >= SWITCH_GAIN || (class == 1 && gain >= 0 && before.critical - after.critical >= SWITCH_GAIN) {
+            offers.push((flow_score(&after), i, k));
         }
     }
     offers.sort_unstable();
@@ -2158,6 +2188,8 @@ fn stone_short(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig) -> bool
 // Heuristic
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Hand-crafting ticks of the locomotive.
+const LOCO_TICKS: i64 = 240;
 /// Ticks per red / green pack and per engine in an assembling machine 1 (with the conservative crafter slowdown).
 const RED_PACK_TICKS: i64 = 607;
 const GREEN_PACK_TICKS: i64 = 728;
@@ -2181,10 +2213,9 @@ fn craft_aligned(sim: &mut SimState<'_>, item: &str, count: i64, comment: &str, 
             // Loads that differ slightly from search's can leave an exact replay a few plates short: it fetches them
             // from the smelters first.
             Err(e) if exact => {
-                let msg = e.to_string();
-                let Some(metal) = [Metal::Iron, Metal::Copper]
-                    .into_iter()
-                    .find(|m| msg.starts_with(&format!("{} is not hand-craftable", m.plate())) && !fetched.contains(m))
+                let short = sim.craft_shortfall(item, count);
+                let Some(metal) =
+                    [Metal::Iron, Metal::Copper].into_iter().find(|m| short.iter().any(|s| s.0 == m.plate()) && !fetched.contains(m))
                 else {
                     return Err(e);
                 };
@@ -2255,8 +2286,8 @@ const SWITCH_DELAY: i64 = 1800;
 
 /// Field assemblers as science capacity for [`h_split2`].
 struct ScienceCapacity<'a> {
-    /// Placed assemblers without a recipe or whose recipe has no demand left, and unbuilt assembler pads, less one kept
-    /// for the engines while no assembler makes them.
+    /// Placed assemblers without a recipe or whose recipe has no demand left, and unbuilt assembler pads, each less
+    /// the one kept for the engines while no assembler makes them (taken from the unbuilt pads first).
     free: i64,
     unbuilt: i64,
     /// Whether that one was left for the engines.
@@ -2335,27 +2366,12 @@ fn assembler_unlock(sim: &SimState<'_>, l: &GotlapLayout) -> i64 {
     packs.max(visit) + pool_finish(left * dur, vec![0; labs(sim).max(1) as usize]) + crate::sim::RESEARCH_GATE_MARGIN
 }
 
-/// Remaining-ticks estimate for Split 2: the slowest of the research, red and green science, hand-crafting, plate,
-/// and engine pipelines (each counted from held, queued and in-machine stock), plus the locomotive tail.
-fn h_split2(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'_>, cfg: &GotlapConfig) -> i64 {
-    if st.done {
-        return 0;
-    }
-    let (terms, setup) = h_split2_terms(sim, st, l, d, cfg);
-    let worst = terms.iter().copied().max().unwrap_or(0);
-    let spread: i64 = terms.iter().sum::<i64>() - worst;
-    worst + setup + spread / 16 + crate::sim::RESEARCH_GATE_MARGIN + 600
-}
-
-/// [`h_split2`]'s pipelines (research, red, green, science, hand, iron, copper, engine) and the expansion setup.
-fn h_split2_terms(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'_>, cfg: &GotlapConfig) -> ([i64; 8], i64) {
+/// Ticks from now until the research's lab work runs out: funded work runs out when the labs' packs do, and unfunded
+/// work then runs on the labs placed now and, once built, on the rest of the layout's lab pads.
+fn research_left(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig) -> i64 {
     let tick = sim.tick;
-    let f = factory(sim);
-    let count = |recipe: &str| crafters_making(sim, recipe).count() as i64;
     let n_labs = labs(sim);
-
-    // Research: funded work runs out at `last`; unfunded work then runs on the eventual labs.
-    let r = f.research.as_ref();
+    let r = research(sim);
     let (mut red, mut green) = r.map_or((0, 0), |r| (r.delivered[0], r.delivered[1]));
     let mut unfunded = 0;
     for (n, dur, mixed) in LAB_WORK {
@@ -2367,10 +2383,35 @@ fn h_split2_terms(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostD
         }
     }
     let last = r.and_then(|r| r.techs.iter().rev().find_map(|t| r.predict_done(t.name))).unwrap_or(tick);
-    // Unfunded work runs on the labs placed now and, once built, on the rest of the layout's lab pads.
     let mut lab_starts = vec![0; n_labs as usize];
     lab_starts.extend(std::iter::repeat_n(BUILD_DELAY, capacity(l, cfg, Machine::Lab).saturating_sub(n_labs as usize)));
-    let t_research = (last - tick).max(0) + pool_finish(unfunded, lab_starts) + unfunded / (8 * n_labs.max(1));
+    (last - tick).max(0) + pool_finish(unfunded, lab_starts) + unfunded / (8 * n_labs.max(1))
+}
+
+/// Remaining-ticks estimate for Split 2: the slowest of the research, red and green science, hand-crafting, plate,
+/// engine and steel pipelines (each counted from held, queued and in-machine stock), plus the locomotive tail.
+fn h_split2(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'_>, cfg: &GotlapConfig) -> i64 {
+    if st.done {
+        return 0;
+    }
+    let (terms, setup) = h_split2_terms(sim, st, l, d, cfg);
+    let worst = terms.iter().copied().max().unwrap_or(0);
+    let spread: i64 = terms.iter().sum::<i64>() - worst;
+    worst + setup + spread / 16 + crate::sim::RESEARCH_GATE_MARGIN + 600
+}
+
+/// Names of [`h_split2_terms`]' pipelines.
+const H_TERMS: [&str; 9] = ["research", "red", "green", "science", "hand", "iron", "copper", "engine", "steel"];
+
+/// [`h_split2`]'s pipelines (see [`H_TERMS`]) and the expansion setup.
+fn h_split2_terms(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'_>, cfg: &GotlapConfig) -> ([i64; 9], i64) {
+    let tick = sim.tick;
+    let f = factory(sim);
+    let count = |recipe: &str| crafters_making(sim, recipe).count() as i64;
+    let n_labs = labs(sim);
+
+    let r = f.research.as_ref();
+    let t_research = research_left(sim, l, cfg);
 
     // Science assemblers as a pool: assemblers set to the pack work from now (green ones once green unlocks), free
     // ones (unassigned or out of demand) once a visit sets their recipe, unbuilt pads once built, and assemblers on
@@ -2445,7 +2486,7 @@ fn h_split2_terms(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostD
     }
     let red_copper = red_left;
     let steel_iron = 5 * (STEEL_TOTAL - steel_loaded(sim)).max(0);
-    let t_hand = (sim.craft_end - tick).max(0) + craft_ticks + if loco_done { 0 } else { 240 };
+    let t_hand = (sim.craft_end - tick).max(0) + craft_ticks + if loco_done { 0 } else { LOCO_TICKS };
     let plates = |metal: Metal, need: i64| {
         let n = sim.smelters(metal).len().max(1) as i64;
         (need - stored_total(sim, metal)).max(0) * crate::sim::SMELT_TICKS_DRILL / n
@@ -2465,10 +2506,13 @@ fn h_split2_terms(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostD
         }
     };
 
+    // The locomotive is crafted once the row has smelted all its steel.
+    let t_steel = if loco_done { 0 } else { steel_finish(sim, l) + LOCO_TICKS };
+
     // Every expansion still to place delays the pipelines it feeds by at least its own hand-crafting.
     let setup = setup_ticks(sim, l, cfg);
 
-    ([t_research, t_red, t_green, t_science, t_hand, t_iron, t_copper, t_engine], setup)
+    ([t_research, t_red, t_green, t_science, t_hand, t_iron, t_copper, t_engine, t_steel], setup)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2615,8 +2659,8 @@ pub fn options(beam_width: usize) -> TimeBeamOptions {
     o
 }
 
-/// Split 2 from Split-1 frontier `seeds` (each tagged with its index in [`PostProgress::seed`]): completions fastest
-/// first, each with its seed index.
+/// Split 2 from power-handoff `seeds` (each tagged in [`PostProgress::seed`]): completions fastest first, each with its
+/// seed tag.
 pub fn search<'a, 'p>(
     seeds: Vec<SeedState<'a, Progress, GotlapPostAction>>,
     layout: &'a PostLayout<'p>,
@@ -2663,7 +2707,8 @@ fn timeline<'a>(mut sim: SimState<'a>, mut st: Progress, history: &[GotlapPostAc
         }
         if terms && matches!(a, GotlapPostAction::SetRecipe { .. } | GotlapPostAction::PlaceMachine { .. } | GotlapPostAction::Invest { .. }) {
             let (t, setup) = h_split2_terms(&sim, &st, &layout.base, &layout.data, cfg);
-            out.push_str(&format!(" [h {} rgsHicE {t:?} setup {setup}]", h_split2(&sim, &st, &layout.base, &layout.data, cfg)));
+            let named: Vec<String> = H_TERMS.iter().zip(t).map(|(n, v)| format!("{n} {v}")).collect();
+            out.push_str(&format!(" [h {}: {}, setup {setup}]", h_split2(&sim, &st, &layout.base, &layout.data, cfg), named.join(", ")));
         }
         if terms && let GotlapPostAction::Invest { kind } = *a {
             out.push_str(&format!(" {}:?{kind:?}", sim.tick));

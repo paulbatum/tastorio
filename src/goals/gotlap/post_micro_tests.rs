@@ -131,10 +131,12 @@ fn unassigned_pads_never_wait_for_locked_recipes() {
     let d = PostData::new(p);
     place_assemblers(&mut sim, &st, l, &cfg);
     let (last, rest) = electric(&sim).split_last().map(|(a, b)| (*a, b.to_vec())).unwrap();
-    for i in rest {
+    for &i in &rest {
         sim.set_crafter_recipe(i, RED, "test").unwrap();
     }
-    // Green science is still locked: the last pad is set at once to an unlocked recipe with demand.
+    // Green science is still locked, and a legacy red quota of exactly the assigned red assemblers would leave the last
+    // pad waiting for it: the pad is set at once to an unlocked recipe with demand instead.
+    let cfg = GotlapConfig { red: rest.len(), ..cfg };
     let demand = MachineDemand::new(&sim, &d);
     let set = fresh_recipe_actions(&sim, l, &cfg, &d, &demand);
     assert!(!set.is_empty() && set.len() <= SET_RECIPE_CHOICES, "{set:?}");
@@ -148,21 +150,38 @@ fn unassigned_pads_never_wait_for_locked_recipes() {
 #[test]
 fn set_recipe_ignores_the_legacy_roles() {
     let Some((mut sim, st, l, cfg, p)) = powered() else { return };
+    let (_, map) = map().unwrap();
+    let domain = Gotlap::new(map, p);
     let d = PostData::new(p);
     let st = place_assemblers(&mut sim, &st, l, &cfg);
+    let (_, rest) = electric(&sim).split_last().map(|(a, b)| (*a, b.to_vec())).unwrap();
+    for &i in &rest {
+        sim.set_crafter_recipe(i, RED, "test").unwrap();
+    }
+    // Green is locked and every pad but the last makes red: a quota equal to the red assemblers would make the last pad
+    // wait, a larger one would not. Each config has its own layout (and legacy build list).
     let roles = [
-        GotlapConfig { red: 1, green: 1, engine: 1, gear: 0, cable: 0, ..cfg },
-        GotlapConfig { red: 6, green: 6, engine: 0, gear: 2, cable: 1, ..cfg },
+        GotlapConfig { red: rest.len(), green: 1, engine: 1, gear: 0, cable: 0, ..cfg },
+        GotlapConfig { red: rest.len() + 3, green: 4, engine: 0, gear: 2, cable: 1, ..cfg },
     ];
-    let fresh: Vec<_> = roles.iter().map(|c| legal(&mut sim.clone_with(Some(false)), &st, l, &d, c)).collect();
-    assert!(!set_recipes(&fresh[0]).is_empty());
+    let layouts: Vec<GotlapLayout> = roles.iter().map(|c| domain.build_layout(c).unwrap()).collect();
+    assert_ne!(layouts[0].builds, layouts[1].builds);
+    let actions = |sim: &SimState<'static>, st: &Progress| -> Vec<Vec<GotlapPostAction>> {
+        roles.iter().zip(&layouts).map(|(c, l)| legal(&mut sim.clone_with(Some(false)), st, l, &d, c)).collect()
+    };
+    let fresh = actions(&sim, &st);
+    assert!(!set_recipes(&fresh[0]).is_empty(), "{:?}", fresh[0]);
     assert_eq!(fresh[0], fresh[1]);
+    // With every pad on gears and green unlocked, no pad is idle: investments and switches ignore the roles too.
     for i in electric(&sim) {
         sim.set_crafter_recipe(i, "iron-gear-wheel", "test").unwrap();
     }
     let st = green_unlocked(&mut sim, &st, l, &cfg);
-    let later: Vec<_> = roles.iter().map(|c| legal(&mut sim.clone_with(Some(false)), &st, l, &d, c)).collect();
+    let later = actions(&sim, &st);
     assert_eq!(later[0], later[1]);
+    for kind in Machine::ALL {
+        assert_eq!(build_order_rank(&sim, &layouts[0], &roles[0], kind), build_order_rank(&sim, &layouts[1], &roles[1], kind), "{kind:?}");
+    }
 }
 
 #[test]
@@ -171,16 +190,19 @@ fn unfed_intermediates_are_not_offered() {
     let d = PostData::new(p);
     place_assemblers(&mut sim, &st, l, &cfg);
     let k = |name: &str| recipe_index(&d, name) as usize;
-    // Circuits need cables and inserters need circuits: the hand crafts neither in bulk.
-    assert!(feedable(&sim, &d, k("copper-cable")) && feedable(&sim, &d, k("iron-gear-wheel")) && feedable(&sim, &d, k(RED)));
-    assert!(!feedable(&sim, &d, k("electronic-circuit")) && !feedable(&sim, &d, k("inserter")));
+    // Assemblers load held raw plates and the gears the hand crafts in bulk.
+    for r in ["copper-cable", "iron-gear-wheel", "transport-belt", "pipe", RED, GREEN, ENGINE] {
+        assert!(feedable(&d, k(r)), "{r}");
+    }
+    assert!(!feedable(&d, k("electronic-circuit")) && !feedable(&d, k("inserter")));
+    // Nor does a cable assembler feed circuits: its cables go into the inventory, where the hand's circuit crafts use
+    // them first.
     let first = electric(&sim)[0];
     sim.set_crafter_recipe(first, "copper-cable", "test").unwrap();
-    assert!(feedable(&sim, &d, k("electronic-circuit")), "a cable assembler feeds circuits");
-    assert!(!feedable(&sim, &d, k("inserter")));
     let demand = MachineDemand::new(&sim, &d);
     let offered = recipe_candidates(&sim, &d, &demand, None, sim.tick);
-    assert!(offered.contains(&k("electronic-circuit")) && !offered.contains(&k("inserter")), "{offered:?}");
+    assert!(!offered.contains(&k("electronic-circuit")) && !offered.contains(&k("inserter")), "{offered:?}");
+    assert!(offered.contains(&k(RED)), "{offered:?}");
 }
 
 #[test]
@@ -468,4 +490,150 @@ fn intermediate_assemblers_take_work_off_the_hand() {
     assert_eq!(hand(&red), idle);
     assert!(hand(&gears) < idle, "{} {idle}", hand(&gears));
     assert!(hand(&cables) < hand(&gears), "{} {}", hand(&cables), hand(&gears));
+}
+
+
+
+/// Every lab placed, green science unlocked and 300 red packs held, with the placed assemblers still unassigned.
+fn labs_built(sim: &mut SimState<'static>, st: &Progress, l: &'static GotlapLayout, cfg: &GotlapConfig) -> Progress {
+    let st = place_assemblers(sim, st, l, cfg);
+    let mut st = green_unlocked(sim, &st, l, cfg);
+    sim.inv.set("lab", 20);
+    while batch(sim, l, cfg, Machine::Lab) > 0 {
+        st = execute(sim, &st, GotlapPostAction::Invest { kind: Machine::Lab }, l, cfg, None).unwrap();
+        st = execute(sim, &st, GotlapPostAction::PlaceMachine { kind: Machine::Lab }, l, cfg, None).unwrap();
+    }
+    sim.inv.set(RED, 300);
+    st
+}
+
+#[test]
+fn fresh_pads_are_ranked_without_the_other_idle_pads() {
+    let Some((mut sim, st, l, cfg, p)) = powered() else { return };
+    let d = PostData::new(p);
+    labs_built(&mut sim, &st, l, &cfg);
+    let g = d.flow.as_ref().unwrap();
+    let e = electric(&sim);
+    assert!(e.len() >= 3 && e.iter().all(|&i| factory(&sim).crafters[i].recipe.is_none()));
+    let demand = MachineDemand::new(&sim, &d);
+    let candidates = recipe_candidates(&sim, &d, &demand, None, sim.tick);
+    let ranked = rank_fresh(&sim, l, &cfg, &d, &demand, e[0], &candidates);
+    // Each candidate is scored on the factory without the other idle pads, which the model would otherwise count as a
+    // flexible pool covering whatever this pad does not.
+    let score = |keep_idle: bool, k: usize| {
+        let mut s = flow_state(&sim, l, &cfg, g);
+        s.machines[e[0]].recipe = Some(d.assembler_recipes[k]);
+        let crafters = &factory(&sim).crafters;
+        let mut j = 0;
+        s.machines.retain(|_| {
+            j += 1;
+            keep_idle || j - 1 == e[0] || !idle_assembler(&crafters[j - 1], &demand)
+        });
+        flow_score(&h_flow(g, &s, &rank_params()))
+    };
+    assert_eq!(ranked.len(), candidates.len());
+    for &(got, k) in &ranked {
+        assert_eq!(got, score(false, k), "{}", d.assembler_recipe(k as u8).unwrap());
+        assert!(got[0] > score(true, k)[0], "the idle pool would lower the estimate");
+    }
+    assert!(ranked.windows(2).all(|w| w[0].0 <= w[1].0));
+}
+
+#[test]
+fn switches_below_the_gain_margin_are_not_offered() {
+    let Some((mut sim, st, l, cfg, p)) = powered() else { return };
+    let d = PostData::new(p);
+    labs_built(&mut sim, &st, l, &cfg);
+    let g = d.flow.as_ref().unwrap();
+    let e = electric(&sim);
+    sim.set_crafter_recipe(e[0], GREEN, "test").unwrap();
+    for &i in &e[1..] {
+        sim.set_crafter_recipe(i, RED, "test").unwrap();
+    }
+    // Every assembler is finished (nothing loaded) and its recipe still has demand, so each may be switched. Turning a
+    // red one green helps the estimate, but by less than the margin.
+    let demand = MachineDemand::new(&sim, &d);
+    let base = flow_state(&sim, l, &cfg, g);
+    let before = h_flow(g, &base, &rank_params());
+    let mut green = base.clone();
+    green.machines[e[1]].recipe = Some(d.assembler_recipes[recipe_index(&d, GREEN) as usize]);
+    let gain = before.total - h_flow(g, &green, &rank_params()).total;
+    assert!((0..SWITCH_GAIN).contains(&gain), "{gain}");
+    assert!(before.crafting >= before.total - SWITCH_NEAR, "green would be evaluated");
+    assert_eq!(set_recipes(&switch_actions(&sim, l, &cfg, &d, &demand)), vec![]);
+}
+
+#[test]
+fn split2_turns_on_the_runner_bounds() {
+    let Some((mut sim, st, l, cfg, _)) = powered() else { return };
+    // A macro opening runs without the runner bounds; Split 2's first action turns them on.
+    assert!(!sim.cfg.runner_bounds && !sim.cfg.pad_estimated_walks);
+    execute(&mut sim, &st, GotlapPostAction::Invest { kind: Machine::Assembler }, l, &cfg, None).unwrap();
+    assert!(sim.cfg.runner_bounds && sim.cfg.pad_estimated_walks);
+}
+
+#[test]
+fn exact_crafts_fetch_missing_plates_from_the_smelters() {
+    let Some((mut sim, _, l, _, _)) = powered() else { return };
+    sim.inv.set("iron-plate", 3);
+    sim.inv.set("copper-plate", 0);
+    sim.inv.set("copper-cable", 6);
+    // Circuits need an iron plate and three cables each; the cables short are crafted from copper.
+    let mut short = sim.craft_shortfall("electronic-circuit", 5);
+    short.sort_unstable();
+    assert_eq!(short, vec![("copper-plate", 5), ("iron-plate", 2)]);
+    assert!(sim.craft_shortfall("electronic-circuit", 1).is_empty());
+
+    for (item, n) in [("burner-mining-drill", 1), ("stone-furnace", 1), ("coal", 50)] {
+        sim.inv.add(item, n);
+    }
+    let slot = l.iron_slots.iter().find(|s| !sim.iron_smelters.iter().any(|sm| sm.slot.drill == s.drill)).unwrap().clone();
+    sim.place_smelter(&slot, Metal::Iron, 10, "test", "coal").unwrap();
+    sim.wait(7200, "test");
+    assert!(stored_total(&sim, Metal::Iron) >= 20, "{}", stored_total(&sim, Metal::Iron));
+    sim.inv.set("iron-plate", 2);
+    let gears = sim.inv.get("iron-gear-wheel");
+    // Search fails such a craft; an exact replay fetches the plates and crafts it.
+    assert!(craft_aligned(&mut sim.clone_with(Some(false)), "iron-gear-wheel", 10, "test", false).is_err());
+    craft_aligned(&mut sim, "iron-gear-wheel", 10, "test", true).unwrap();
+    sim.wait(1000, "test");
+    sim.sync_crafts();
+    assert_eq!(sim.inv.get("iron-gear-wheel"), gears + 10);
+}
+
+#[test]
+fn exact_placements_wait_for_queued_build_items() {
+    let Some((mut sim, _, _, _, _)) = powered() else { return };
+    let pos = sim.pos;
+    let late = (sim.tick + 300, "small-electric-pole", 2);
+    sim.pending.push(late);
+    let needs = [("small-electric-pole", sim.inv.get("small-electric-pole") + 2)];
+    // Search fails a step whose items land after it fires; an exact replay, whose queue can run behind search's, waits.
+    let mut search = sim.clone_with(Some(false));
+    search.fast_routing = true;
+    assert!(ready_by_reach(&mut search, &needs, pos).is_err());
+    ready_by_reach(&mut sim, &needs, pos).unwrap();
+    assert_eq!(sim.tick, late.0);
+}
+
+#[test]
+fn locomotive_steel_is_released_near_the_end_of_research() {
+    let Some((mut sim, st, l, cfg, p)) = powered() else { return };
+    let d = PostData::new(p);
+    let mut st = st.clone();
+    sim.inv.set("stone-furnace", 20);
+    st = execute(&mut sim, &st, GotlapPostAction::Invest { kind: Machine::SteelRow }, l, &cfg, None).unwrap();
+    st = execute(&mut sim, &st, GotlapPostAction::PlaceMachine { kind: Machine::SteelRow }, l, &cfg, None).unwrap();
+    assert!(green_left(&sim) > 0);
+    assert_eq!(steel_wanted(&sim, false), 0);
+    assert_eq!(steel_wanted(&sim, true), STEEL_TOTAL);
+    // The steel's smelting is part of the estimate.
+    let steel = |sim: &SimState<'_>| h_split2_terms(sim, &st, l, &d, &cfg).0[8];
+    let rows = l.steel_row.furnaces.len() as i64;
+    assert!(steel(&sim) >= STEEL_TOTAL * STEEL_TICKS / rows, "{}", steel(&sim));
+    // With the whole research still ahead, the release is not due; it is once the labs' remaining work is short.
+    assert!(!steel_release_due(&sim, l, &cfg));
+    assert!(research_left(&sim, l, &cfg) > steel_finish(&sim, l) + STEEL_RELEASE_LEAD);
+    sim.factory.as_mut().unwrap().research.as_mut().unwrap().delivered = [RED_TOTAL, GREEN_TOTAL];
+    assert!(steel_release_due(&sim, l, &cfg), "{} {}", research_left(&sim, l, &cfg), steel_finish(&sim, l));
 }

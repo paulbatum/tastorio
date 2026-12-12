@@ -861,7 +861,7 @@ pub(super) fn execute<'a>(
                 sim_bail!("cell 0 already wired");
             }
             let poles = cell_poles_left(sim, &l);
-            let mut ready = |sim: &SimState<'_>, pos| ready_by_reach(sim, &[("small-electric-pole", poles)], pos);
+            let mut ready = |sim: &mut SimState<'_>, pos| ready_by_reach(sim, &[("small-electric-pole", poles)], pos);
             wire_cell_checked(sim, l, 0, &mut ready)?;
             next.micro.wired = true;
         }
@@ -1320,9 +1320,10 @@ impl HybridOptions {
     }
 }
 
-/// One config's hybrid search: joined schedules (Split-1 micro actions as [`Task::Micro`], then Split-2 micro actions
-/// as [`Task::PostMicro`] or post-power macro tasks) from the Split-1 frontier, plus the macro opening's schedule,
-/// fastest first, with the Split-1 completion tick each grew from (0 for the macro opening).
+/// One config's hybrid search: joined schedules (an opening, then Split-2 micro actions as [`Task::PostMicro`] or
+/// post-power macro tasks) from the power handoffs (the Split-1 frontier's, as [`Task::Micro`] actions, and the macro
+/// opening's), plus the macro opening's own schedule, fastest first, each with its handoff tick (0 for the macro
+/// opening's own schedule).
 pub struct ConfigRun<'d> {
     pub schedules: Vec<(i64, SearchResult<Gotlap<'d>>)>,
     pub split1_expanded: usize,
@@ -1526,7 +1527,7 @@ pub fn optimize<'d>(domain: &Gotlap<'d>, prototypes: &Prototypes, opts: &HybridO
                     if opts.post.verbose {
                         let full: Vec<(i64, i64)> = run.schedules.iter().map(|(t, r)| (*t, r.est_ticks)).collect();
                         println!(
-                            "  [{}/{n}] {} -> (split1, full) {full:?} ({} split-1 states, split-2 {} states in {:.1}s, {:.1}s)",
+                            "  [{}/{n}] {} -> (handoff, full) {full:?} ({} split-1 states, split-2 {} states in {:.1}s, {:.1}s)",
                             i + 1,
                             domain.config_label(cfg),
                             run.split1_expanded,
