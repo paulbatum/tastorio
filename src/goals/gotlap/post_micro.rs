@@ -814,7 +814,7 @@ fn wanted(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, st: &Progres
     let left = red_left(sim);
     let reserve = gear_reserve(sim, l, st);
     if !reds.is_empty() {
-        let room: i64 = reds.iter().map(|c| service_room(c, tick)).sum();
+        let room: i64 = reds.iter().map(|c| load_room(c, tick)).sum();
         want[GEAR] = left.min(room + RED_GEAR_BUFFER).min(red_room(sim) + RED_GEAR_BUFFER);
     } else if target(st) == Some(Machine::Assembler) {
         want[GEAR] = left.min(10 * batch(sim, l, cfg, Machine::Assembler) as i64);
@@ -952,8 +952,23 @@ fn assembler_load(
         }
     };
     let affordable = (sim.power_margin_kj() * 60. / (77.5 * c.craft_ticks as f64)).floor() as i64;
-    let amount = amount.min(service_room(c, sim.tick)).min(affordable);
+    let amount = amount.min(load_room(c, sim.tick)).min(affordable);
     if recipe == ENGINE && amount < ENGINES { 0 } else { amount.max(0) }
+}
+
+/// Most ticks of loaded work a science-pack assembler holds, so it finishes soon after an unlock that calls for
+/// another recipe (and red stays near the labs' pace).
+const PACK_LOAD_HORIZON: i64 = 5400;
+
+/// Crafts assembler `c` can still take: its input room, and for science packs at most [`PACK_LOAD_HORIZON`] of
+/// unfinished work.
+fn load_room(c: &Crafter<'_>, tick: i64) -> i64 {
+    let room = service_room(c, tick);
+    if matches!(c.recipe, Some(RED | GREEN)) && c.craft_ticks > 0 {
+        room.min((PACK_LOAD_HORIZON / c.craft_ticks + 1 - (c.loaded - c.done(tick))).max(0))
+    } else {
+        room
+    }
 }
 
 /// Ticks after landing before a service trip loads a hand-craft queued when the trip started. A hand-crafting queue
@@ -999,7 +1014,7 @@ fn load_slots<'a>(sim: &SimState<'a>) -> LoadSlots<'a> {
     let mut out: LoadSlots<'a> = Vec::new();
     for c in factory(sim).crafters.iter().filter(|c| c.electric) {
         if let Some(recipe) = c.recipe
-            && service_room(c, tick) > 0
+            && load_room(c, tick) > 0
         {
             match out.iter_mut().find(|e| e.0 == recipe) {
                 Some(e) => e.1 += 1,
@@ -1586,7 +1601,7 @@ fn service_cell(
     for i in cell_assemblers(sim, l, cell) {
         let (recipe, had_room) = {
             let c = &factory(sim).crafters[i];
-            (c.recipe, c.recipe.is_some() && service_room(c, sim.tick) > 0)
+            (c.recipe, c.recipe.is_some() && load_room(c, sim.tick) > 0)
         };
         if recipe.is_none() {
             continue;
@@ -2019,8 +2034,8 @@ fn finished_by(c: &Crafter<'_>, tick: i64) -> bool {
 /// such assembler per recipe, up to [`SWITCH_SOURCES`], in the nearest cell that has one): each to a
 /// [`recipe_candidates`] recipe whose term is near binding ([`SWITCH_NEAR`]) and that beats the assembler as it is by
 /// [`SWITCH_GAIN`] (both dedicated, so the model's idle-pool bias plays no part), best first. Search takes the finished
-/// output and switches on arrival. These carry an assembler across an unlock (green science, engines), when the model
-/// stops counting a busy machine as free for the newly unlocked recipe.
+/// output and switches on arrival. These carry assemblers across an unlock (green science, engines): the model counts
+/// busy machines as free for a recipe that unlocks ahead, but not once it has unlocked.
 fn switch_actions(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, d: &PostData<'_>, demand: &MachineDemand<'_>) -> Vec<GotlapPostAction> {
     let Some(g) = d.flow.as_ref() else { return Vec::new() };
     let (pos, tick) = (sim.pos, sim.tick);
@@ -2080,9 +2095,8 @@ fn switch_actions(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, d: &
             m.free = m.free.max(arrive);
             m.loaded = 0;
             let after = h_flow(g, &s, &params);
-            let gain = before.total - after.total >= SWITCH_GAIN
-                || (machine_only && after.total <= before.total && before.critical - after.critical >= SWITCH_GAIN);
-            if gain {
+            let gain = before.total - after.total;
+            if gain >= SWITCH_GAIN || (machine_only && gain >= 0 && before.critical - after.critical >= SWITCH_GAIN) {
                 offers.push((flow_score(&after), i, k));
             }
         }
@@ -2340,14 +2354,14 @@ fn h_split2(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'_
     let t_iron = plates(Metal::Iron, iron + steel_iron);
     let t_copper = plates(Metal::Copper, copper + red_copper);
 
-    // Engines take 20 assembler crafts once the engine research unlocks them, on an assembler that science frees
-    // when no pad is left for them.
+    // Engines take 20 assembler crafts once the engine research unlocks them, on a free pad or else the first
+    // assembler a switch could take.
     let t_engine = match engine_crafter(sim) {
         Some((_, c)) if c.loaded > 0 => (c.run_end + TAKE_MARGIN - tick).max(0),
         Some(_) => sim.unlock_tick("engine-unit").map_or(0, |t| (t - tick).max(0)) + ENGINES * ENGINE_TICKS,
         None => {
             let unlock = sim.unlock_tick("engine-unit").map_or(0, |t| (t - tick).max(0));
-            let pad = if engine_pad { unlock } else { unlock.max(t_red.min(t_green)) };
+            let pad = if engine_pad { unlock } else { unlock.max(busy.iter().map(|e| e.1).min().unwrap_or(t_red.min(t_green))) };
             if stock_all(sim, ENGINE) >= ENGINES { 0 } else { pad + ENGINES * ENGINE_TICKS }
         }
     };
@@ -2515,15 +2529,47 @@ pub fn search<'a, 'p>(
     shared: Option<&SharedCutoff>,
 ) -> (Vec<SeedState<'a, Progress, GotlapPostAction>>, usize) {
     let started = std::time::Instant::now();
-    if std::env::var_os("GOTLAP_DEBUG").is_some() {
+    let debug = std::env::var_os("GOTLAP_DEBUG").is_some();
+    let starts: Vec<(SimState<'a>, Progress)> = if debug { seeds.iter().map(|s| (s.sim.clone_with(Some(false)), s.state.clone())).collect() } else { Vec::new() };
+    if debug {
         println!("    split2 {cfg}: seeds at {:?}", seeds.iter().map(SeedState::tick).collect::<Vec<_>>());
     }
     let res = time_beam_search_shared::<GotlapSplit2>(seeds, layout, cfg, opts, shared);
-    if std::env::var_os("GOTLAP_DEBUG").is_some() {
+    if debug {
         let ticks: Vec<i64> = res.completions.iter().map(SeedState::tick).collect();
         println!("    split2 {cfg}: {ticks:?} {:?} ({:.1}s)", res.stats, started.elapsed().as_secs_f64());
+        if let (Some(best), [(sim, st)]) = (res.completions.first(), starts.as_slice()) {
+            println!("    split2 {cfg} timeline {}: {}", best.tick(), timeline(sim.clone_with(Some(false)), st.clone(), &best.history, layout, cfg));
+        }
     }
     (res.completions, res.stats.expanded)
+}
+
+/// Debug output for Split-2 `history` replayed from `sim`: the tick of each placement and assembler recipe, then the
+/// research gates (completion plus the gate margin).
+fn timeline<'a>(mut sim: SimState<'a>, mut st: Progress, history: &[GotlapPostAction], layout: &'a PostLayout<'_>, cfg: &GotlapConfig) -> String {
+    let mut out = String::from("builds and recipes");
+    for a in history {
+        let Ok(next) = GotlapSplit2::execute_action(&mut sim, &st, a, layout, cfg) else {
+            out.push_str(" (replay failed)");
+            break;
+        };
+        st = next;
+        match *a {
+            GotlapPostAction::SetRecipe { machine, recipe } => {
+                out.push_str(&format!(" {}:{}#{machine}", sim.tick, layout.data.assembler_recipe(recipe).unwrap_or("?")));
+            }
+            GotlapPostAction::PlaceMachine { kind } => out.push_str(&format!(" {}:+{kind:?}", sim.tick)),
+            _ => {}
+        }
+    }
+    out.push_str(" | gates");
+    if let Some(r) = research(&sim) {
+        for (t, done) in r.techs.iter().zip(&r.done) {
+            out.push_str(&format!(" {}:{}", t.name, done.map_or(-1, |d| d + crate::sim::RESEARCH_GATE_MARGIN)));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

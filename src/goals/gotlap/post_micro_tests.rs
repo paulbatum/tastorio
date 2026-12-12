@@ -249,6 +249,32 @@ fn h_split2_stays_finite_with_every_pad_on_red() {
 }
 
 #[test]
+fn science_assemblers_hold_a_bounded_load() {
+    let Some((mut sim, st, l, cfg, _)) = powered() else { return };
+    place_assemblers(&mut sim, &st, l, &cfg);
+    let e = electric(&sim);
+    let (red, gear) = (e[0], e[1]);
+    sim.set_crafter_recipe(red, RED, "test").unwrap();
+    sim.set_crafter_recipe(gear, "iron-gear-wheel", "test").unwrap();
+    let f = factory(&sim);
+    let cap = PACK_LOAD_HORIZON / f.crafters[red].craft_ticks + 1;
+    assert!(cap < service_room(&f.crafters[red], sim.tick));
+    assert_eq!(load_room(&f.crafters[red], sim.tick), cap);
+    assert_eq!(load_room(&f.crafters[gear], sim.tick), service_room(&f.crafters[gear], sim.tick));
+    let cell = l.pad_at(f.crafters[red].pos).unwrap().cell;
+    // Loaded work counts against the cap until it is done.
+    sim.inv.set("copper-plate", 100);
+    sim.inv.set("iron-gear-wheel", 100);
+    sim.walk_to(l.cells[cell].stand, "test").unwrap();
+    sim.arrive();
+    sim.load_crafter(red, cap, "test").unwrap();
+    assert_eq!(load_room(&factory(&sim).crafters[red], sim.tick), 0);
+    let done = factory(&sim).crafters[red].run_end;
+    sim.wait_until(done, "test");
+    assert_eq!(load_room(&factory(&sim).crafters[red], sim.tick), cap.min(service_room(&factory(&sim).crafters[red], sim.tick)));
+}
+
+#[test]
 fn loads_wait_for_freshly_landed_queue_crafts_to_settle() {
     let Some((mut sim, st, l, cfg, _)) = powered() else { return };
     place_assemblers(&mut sim, &st, l, &cfg);
