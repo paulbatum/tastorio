@@ -352,4 +352,7 @@ fn planner_kind_names_the_winning_search() {
     assert_eq!(planner_kind(&[micro, post, Task::Finish]), "split2");
     assert_eq!(planner_kind(&[micro, Task::BuildNext, Task::Finish]), "legacy-post");
     assert_eq!(planner_kind(&[Task::BuildPower, Task::Finish]), "macro");
+    assert_eq!(opening_kind(&[micro, post, Task::Finish]), "split1");
+    assert_eq!(opening_kind(&[Task::BuildPower, Task::LoadAutomation, post]), "macro");
+    assert_eq!(planner_kind(&[Task::BuildPower, Task::LoadAutomation, post]), "split2");
 }

@@ -669,6 +669,12 @@ pub fn planner_kind(tasks: &[Task]) -> &'static str {
     }
 }
 
+/// The opening a GOTLAP schedule runs before power: `split1` (Split 1 on the micro engine) or `macro` (the macro
+/// opening, whose power handoff Split 2 also searches from).
+pub fn opening_kind(tasks: &[Task]) -> &'static str {
+    if tasks.iter().any(|t| matches!(t, Task::Micro(_))) { "split1" } else { "macro" }
+}
+
 /// Replay the winning task sequence with exact routing and recorded steps to emit the `Plan`.
 pub fn replay_schedule(
     result: &ScheduleSearchResult,
@@ -712,7 +718,7 @@ pub fn run_seed(seed: u64, config: &BenchConfig) -> SeedRun {
         stage = "optimize";
         let prototypes = Prototypes::shared()?;
         let search = optimize_gotlap_schedule(&seed_map, prototypes, config.beam_width, false)?;
-        println!("{seed} planner={}", planner_kind(&search.tasks));
+        println!("{seed} planner={} opening={}", planner_kind(&search.tasks), opening_kind(&search.tasks));
         result.est_ticks = Some(search.est_ticks);
         stage = "replay";
         let plan = replay_schedule(&search, prototypes, Some(settings))?;

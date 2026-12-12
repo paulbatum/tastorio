@@ -1410,17 +1410,34 @@ pub fn search_config<'d>(
             Some((seed.tick(), result))
         })
         .collect();
-    // Split 2 on the micro engine from the whole frontier; each completion remembers its Split-1 seed.
+    // Incumbent: the macro opening's schedule for the same config, so the hybrid planner never does worse.
+    let incumbent = SearchOptions { verbose: false, ..opts.post };
+    let macro_schedule = search::beam_search::<Gotlap>(&layout, prototypes, cfg, &incumbent);
+    // Split 2 on the micro engine from the whole frontier, and from the macro opening's power handoff (its schedule up
+    // to funding automation), which some maps reach well before Split 1 does; each completion remembers its seed.
     let pl = PostLayout::new(layout.clone(), prototypes);
-    let post_seeds = handoffs;
+    let mut post_seeds = handoffs;
+    let macro_opening = macro_schedule.as_ref().and_then(|(tasks, ..)| macro_handoff(&ml.base, cfg, prototypes, tasks));
+    if let Some((tasks, sim, mut state)) = macro_opening.as_ref().map(|(t, sim, st)| (t, sim.clone_with(Some(false)), st.clone())) {
+        if std::env::var_os("GOTLAP_DEBUG").is_some() {
+            println!("    handoff {cfg}: macro opening exact {} ({} tasks)", sim.tick, tasks.len());
+        }
+        state.post.seed = MACRO_OPENING;
+        post_seeds.push(SeedState::new(sim, state));
+    }
     // Seeds crowd each other out of a shared beam, so each gets its own.
     let started2 = std::time::Instant::now();
     let runs2: Vec<_> = post_seeds.into_par_iter().map(|seed| post_micro::search(vec![seed], &pl, cfg, &opts.split2, shared2)).collect();
     let split2_secs = started2.elapsed().as_secs_f64();
     let expanded2: usize = runs2.iter().map(|r| r.1).sum();
     for c in runs2.into_iter().flat_map(|r| r.0) {
-        let seed = &seeds[c.state.post.seed as usize];
-        let mut all: Vec<super::Task> = seed.history.iter().map(|&a| super::Task::Micro(a)).collect();
+        let (mut all, handoff): (Vec<super::Task>, i64) = match (c.state.post.seed, macro_opening.as_ref()) {
+            (MACRO_OPENING, Some((tasks, sim, _))) => (tasks.clone(), sim.tick),
+            (i, _) => {
+                let seed = &seeds[i as usize];
+                (seed.history.iter().map(|&a| super::Task::Micro(a)).collect(), seed.tick())
+            }
+        };
         all.extend(c.history.iter().map(|&a| super::Task::PostMicro(a)));
         let result = SearchResult {
             config: *cfg,
@@ -1430,11 +1447,9 @@ pub fn search_config<'d>(
             candidates_evaluated: 1,
             states_expanded: expanded2,
         };
-        schedules.push((seed.tick(), result));
+        schedules.push((handoff, result));
     }
-    // Incumbent: the macro opening's schedule for the same config, so the hybrid planner never does worse.
-    let incumbent = SearchOptions { verbose: false, ..opts.post };
-    if let Some((tasks, est_ticks, states_expanded)) = search::beam_search::<Gotlap>(&layout, prototypes, cfg, &incumbent) {
+    if let Some((tasks, est_ticks, states_expanded)) = macro_schedule {
         let result = SearchResult { config: *cfg, layout: layout.clone(), tasks, est_ticks, candidates_evaluated: 1, states_expanded };
         schedules.push((0, result));
     }
@@ -1444,6 +1459,33 @@ pub fn search_config<'d>(
     }
     schedules.sort_by_key(|s| s.1.est_ticks);
     Ok(ConfigRun { schedules, split1_expanded: expanded1, split2_expanded: expanded2, split2_secs })
+}
+
+/// [`PostProgress::seed`](post_micro::PostProgress) of a Split-2 search from the macro opening's handoff.
+const MACRO_OPENING: u8 = u8::MAX;
+
+/// The macro schedule `tasks` up to funding automation, and that prefix replayed with exact routing as a fast-routing
+/// search sim (Split 2's bookkeeping reset), or None if the schedule never funds it or the prefix does not replay.
+fn macro_handoff<'a>(
+    layout: &'a GotlapLayout,
+    cfg: &GotlapConfig,
+    prototypes: &'a Prototypes,
+    tasks: &[super::Task],
+) -> Option<(Vec<super::Task>, SimState<'a>, Progress)> {
+    let end = tasks.iter().position(|t| matches!(t, super::Task::LoadAutomation))?;
+    let mut sim = SimState::new(&layout.route_cache, prototypes, false, false);
+    Gotlap::init_sim(&mut sim, layout, cfg);
+    let mut state = Progress::default();
+    for &t in &tasks[..=end] {
+        state = Gotlap::execute_task(&mut sim, &state, t, layout, cfg).ok()?;
+        sim.check_task_inventory().ok()?;
+    }
+    if !state.power {
+        return None;
+    }
+    state.post = Default::default();
+    sim.fast_routing = true;
+    Some((tasks[..=end].to_vec(), sim, state))
 }
 
 /// The Split-1 `history` replayed with exact routing, as a fast-routing search sim at the power handoff.
@@ -1506,7 +1548,12 @@ pub fn optimize<'d>(domain: &Gotlap<'d>, prototypes: &Prototypes, opts: &HybridO
         .collect();
     let best = search::replay_finalists(domain, searched.into_iter().flatten().collect(), n, prototypes, &opts.post)?;
     if opts.post.verbose {
-        println!("  winner: planner={} ({} ticks)", super::planner_kind(&best.tasks), best.est_ticks);
+        println!(
+            "  winner: planner={} opening={} ({} ticks)",
+            super::planner_kind(&best.tasks),
+            super::opening_kind(&best.tasks),
+            best.est_ticks
+        );
     }
     Ok(best)
 }
