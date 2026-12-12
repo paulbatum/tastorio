@@ -401,3 +401,54 @@ fn investments_follow_the_flow_estimate_then_the_build_order() {
     let options = invest_options(&sim, l, &full, &d);
     assert!(!options.contains(&Machine::Iron) && !options.contains(&Machine::Copper), "{options:?}");
 }
+
+#[test]
+fn unbuilt_assemblers_wait_for_automation() {
+    let Some((p, map)) = map() else { return };
+    let domain = Gotlap::new(map, p);
+    let cfg = domain.candidates()[0];
+    let l: &'static GotlapLayout = Box::leak(Box::new(domain.build_layout(&cfg).unwrap()));
+    let mut sim = SimState::new(&l.route_cache, p, true, false);
+    Gotlap::init_sim(&mut sim, l, &cfg);
+    for (item, amount) in [("iron-plate", 500), ("copper-plate", 300), ("stone", 80), ("coal", 400), ("wood", 80)] {
+        sim.inv.set(item, amount);
+    }
+    let st = Gotlap::execute_task(&mut sim, &Progress::default(), crate::goals::gotlap::Task::BuildPower, l, &cfg).unwrap();
+    sim.inv.set(RED, 10);
+    let d = PostData::new(p);
+    // Automation's packs are held, not in the labs: the unlock is a lab visit plus its lab work away.
+    let (units, dur, _) = LAB_WORK[0];
+    let held = assembler_unlock(&sim, l);
+    assert!(held >= units * dur / labs(&sim), "{held}");
+    // The red pipeline's finish (on assemblers still to build) moves with every tick the visit waits...
+    let red = |sim: &SimState<'_>, st: &Progress| sim.tick + h_split2_terms(sim, st, l, &d, &cfg).0[1];
+    let r0 = red(&sim, &st);
+    let mut idle = sim.clone_with(None);
+    idle.wait_until(sim.tick + 6000, "test");
+    assert_eq!(assembler_unlock(&idle, l), held);
+    assert_eq!(red(&idle, &st), r0 + 6000);
+    // ...but not with a visit at once, after which the unlock is research's prediction.
+    let st = Gotlap::execute_task(&mut sim, &st, crate::goals::gotlap::Task::LoadAutomation, l, &cfg).unwrap();
+    assert_eq!(sim.tick + assembler_unlock(&sim, l), sim.unlock_tick("assembling-machine-1").unwrap());
+    assert!(red(&sim, &st) <= r0 + 300, "{} {r0}", red(&sim, &st));
+}
+
+#[test]
+fn intermediate_assemblers_take_work_off_the_hand() {
+    let Some((mut sim, st, l, cfg, p)) = powered() else { return };
+    let d = PostData::new(p);
+    let st = place_assemblers(&mut sim, &st, l, &cfg);
+    let hand = |sim: &SimState<'_>| h_split2_terms(sim, &st, l, &d, &cfg).0[4];
+    let idle = hand(&sim);
+    let e = electric(&sim);
+    let mut gears = sim.clone_with(None);
+    gears.set_crafter_recipe(e[0], "iron-gear-wheel", "test").unwrap();
+    let mut cables = gears.clone_with(None);
+    cables.set_crafter_recipe(e[1], "copper-cable", "test").unwrap();
+    // Each assembler on an intermediate makes some of what the hand would craft; science packs do not.
+    let mut red = sim.clone_with(None);
+    red.set_crafter_recipe(e[0], RED, "test").unwrap();
+    assert_eq!(hand(&red), idle);
+    assert!(hand(&gears) < idle, "{} {idle}", hand(&gears));
+    assert!(hand(&cables) < hand(&gears), "{} {}", hand(&cables), hand(&gears));
+}

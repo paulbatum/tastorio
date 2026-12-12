@@ -1508,6 +1508,19 @@ pub(super) fn execute<'a>(
     Ok(next)
 }
 
+/// Where the character stands to place `kind`'s next batch.
+fn machine_stand(l: &GotlapLayout, sim: &SimState<'_>, kind: Machine) -> Point {
+    match kind {
+        Machine::Iron | Machine::Copper => {
+            let slots = if kind == Machine::Iron { &l.iron_slots } else { &l.copper_slots };
+            slots.get(placed(sim, kind)).map_or(sim.pos, |s| s.stand)
+        }
+        Machine::CoalLoop => l.coal_loops.get(placed(sim, kind)).map_or(sim.pos, |c| c.stand),
+        Machine::SteelRow => l.steel_row.stand,
+        Machine::Assembler | Machine::Lab => pad_targets(sim, l, kind).first().map_or(sim.pos, |m| l.cells[m.cell].stand),
+    }
+}
+
 /// Place one batch of `kind` (see [`machine_items`]).
 fn place_machine<'a>(sim: &mut SimState<'a>, l: &'a GotlapLayout, cfg: &GotlapConfig, kind: Machine) -> SimResult<()> {
     let (items, cells, coal) = machine_items(sim, l, cfg, kind);
@@ -1516,6 +1529,26 @@ fn place_machine<'a>(sim: &mut SimState<'a>, l: &'a GotlapLayout, cfg: &GotlapCo
     }
     if sim.inv.get("coal") < coal {
         sim_bail!("need {coal} coal to fuel the expansion");
+    }
+    if !searching(sim) {
+        // An exact replay's hand queue can run a little behind search's: set out late enough for the queued items.
+        let mut needs = items.clone();
+        if matches!(kind, Machine::Assembler | Machine::Lab) {
+            needs.push(("small-electric-pole", pole_count(sim, l, &cells)));
+        }
+        // When the last needed item lands: the queued batches of each, earliest first, until the shortfall is met.
+        let landed = needs.iter().filter_map(|&(item, need)| {
+            let mut short = need - sim.inv.get(item);
+            let mut queued: Vec<(i64, i64)> = sim.pending.iter().filter(|e| e.1 == item).map(|e| (e.0, e.2)).collect();
+            queued.sort_unstable();
+            (short > 0).then(|| queued.into_iter().find(|&(_, n)| { short -= n; short <= 0 }).map(|e| e.0)).flatten()
+        });
+        if let Some(t) = landed.max() {
+            let walk = walk_est(sim, sim.pos, machine_stand(l, sim, kind));
+            if t > sim.tick + walk {
+                sim.wait_until(t - walk, &note!(sim, "Wait for queued {kind:?} items"));
+            }
+        }
     }
     match kind {
         Machine::Iron | Machine::Copper => {
@@ -2134,6 +2167,7 @@ const REPLAY_ALIGN: i64 = 600;
 /// [`SimState::craft_now`]; an exact replay running slightly ahead of search first lets a queued intermediate land
 /// rather than crafting through it ambiguously.
 fn craft_aligned(sim: &mut SimState<'_>, item: &str, count: i64, comment: &str, exact: bool) -> SimResult<()> {
+    let mut fetched = Vec::new();
     loop {
         match sim.craft_now(item, count, comment) {
             Err(e) if exact && e.to_string().contains("ambiguous") => {
@@ -2142,6 +2176,19 @@ fn craft_aligned(sim: &mut SimState<'_>, item: &str, count: i64, comment: &str, 
                     return Err(e);
                 };
                 sim.wait_until(t, &format!("Wait for queued intermediates before crafting {item}"));
+            }
+            // Loads that differ slightly from search's can leave an exact replay a few plates short: it fetches them
+            // from the smelters first.
+            Err(e) if exact => {
+                let msg = e.to_string();
+                let Some(metal) = [Metal::Iron, Metal::Copper]
+                    .into_iter()
+                    .find(|m| msg.starts_with(&format!("{} is not hand-craftable", m.plate())) && !fetched.contains(m))
+                else {
+                    return Err(e);
+                };
+                fetched.push(metal);
+                sim.service_smelters_within(metal, 0, 0, LOW_FUEL_TICKS, 1)?;
             }
             r => return r,
         }
@@ -2196,6 +2243,8 @@ fn setup_ticks(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig) -> i64 
         .sum()
 }
 
+/// Share of the time (percent) a hand-fed assembler works between service visits.
+const MACHINE_UTIL_PCT: i64 = 90;
 /// Ticks before an unassigned assembler starts working (a visit to set its recipe) and before an unbuilt pad does.
 const ASSIGN_DELAY: i64 = 900;
 const BUILD_DELAY: i64 = 3000;
@@ -2267,12 +2316,38 @@ fn pool_finish(work: i64, mut starts: Vec<i64>) -> i64 {
     unreachable!()
 }
 
+/// Ticks from now until assembling machines unlock: automation's predicted completion, or, while its packs are not
+/// all in the labs, a lab visit plus its lab work on the placed labs.
+fn assembler_unlock(sim: &SimState<'_>, l: &GotlapLayout) -> i64 {
+    let tick = sim.tick;
+    if let Some(t) = sim.unlock_tick("assembling-machine-1") {
+        return (t - tick).max(0);
+    }
+    let (units, dur, _) = LAB_WORK[0];
+    let left = (units - research(sim).map_or(0, |r| r.delivered[0])).max(0);
+    let packs = if sim.inv.get(RED) >= left { 0 } else { (sim.craft_end - tick).max(0) };
+    let visit = (0..l.cells.len())
+        .filter(|&c| !cell_labs(sim, l, c).is_empty())
+        .map(|c| walk_est(sim, sim.pos, l.cells[c].stand))
+        .min()
+        .unwrap_or(0);
+    packs.max(visit) + pool_finish(left * dur, vec![0; labs(sim).max(1) as usize]) + crate::sim::RESEARCH_GATE_MARGIN
+}
+
 /// Remaining-ticks estimate for Split 2: the slowest of the research, red and green science, hand-crafting, plate,
 /// and engine pipelines (each counted from held, queued and in-machine stock), plus the locomotive tail.
 fn h_split2(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'_>, cfg: &GotlapConfig) -> i64 {
     if st.done {
         return 0;
     }
+    let (terms, setup) = h_split2_terms(sim, st, l, d, cfg);
+    let worst = terms.iter().copied().max().unwrap_or(0);
+    let spread: i64 = terms.iter().sum::<i64>() - worst;
+    worst + setup + spread / 16 + crate::sim::RESEARCH_GATE_MARGIN + 600
+}
+
+/// [`h_split2`]'s pipelines (research, red, green, science, hand, iron, copper, engine) and the expansion setup.
+fn h_split2_terms(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'_>, cfg: &GotlapConfig) -> ([i64; 8], i64) {
     let tick = sim.tick;
     let f = factory(sim);
     let count = |recipe: &str| crafters_making(sim, recipe).count() as i64;
@@ -2307,10 +2382,12 @@ fn h_split2(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'_
     // Held kits still need assembler time: only delivered, held and in-machine packs are produced.
     let green_made = r.map_or(0, |r| r.delivered[1]) + stock(sim, GREEN) + in_machines(sim, GREEN);
     let green_to_make = (GREEN_TOTAL + n_labs + 1 - green_made).max(0);
+    // Assembling machines are crafted only once automation unlocks them.
+    let build_at = assembler_unlock(sim, l) + BUILD_DELAY;
     let pool = |own: i64, own_start: i64, floor: i64, recipes: &[&str]| -> Vec<i64> {
         let mut v = vec![own_start.max(floor); own as usize];
         v.extend(std::iter::repeat_n(ASSIGN_DELAY.max(floor), free as usize));
-        v.extend(std::iter::repeat_n(BUILD_DELAY.max(floor), unbuilt as usize));
+        v.extend(std::iter::repeat_n(build_at.max(floor), unbuilt as usize));
         v.extend(busy.iter().filter(|e| !recipes.contains(&e.0)).map(|e| e.1.max(floor)));
         v
     };
@@ -2341,9 +2418,30 @@ fn h_split2(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'_
         ("rail", if st.done { 0 } else { 2 }),
     ];
     let have = |i: &str| stock_all(sim, i);
-    let (craft_ticks, iron, copper) = d.bom.expand(&targets, have).map_or((0, 0, 0), |dm| {
+    let (mut craft_ticks, iron, copper) = d.bom.expand(&targets, have).map_or((0, 0, 0), |dm| {
         (dm.craft_ticks, dm.raw.get("iron-plate").copied().unwrap_or(0), dm.raw.get("copper-plate").copied().unwrap_or(0))
     });
+    // Assemblers on intermediates take crafts off the hand: over the hand's remaining work each makes its product
+    // once its loaded work ends (plates are counted either way).
+    let makers: Vec<(&str, i64, i64, i64)> = f
+        .crafters
+        .iter()
+        .filter(|c| c.electric && c.craft_ticks > 0 && c.recipe.is_some_and(|r| ![RED, GREEN, ENGINE].contains(&r)))
+        .map(|c| (c.product.0, c.product.1, c.craft_ticks, (c.run_end - tick).max(0)))
+        .collect();
+    if !makers.is_empty() {
+        let queue = (sim.craft_end - tick).max(0);
+        let full = craft_ticks;
+        // The hand's horizon shrinks with the credit: one step from each side of the fixed point.
+        let mut horizon = queue + full;
+        for _ in 0..2 {
+            let made = |i: &str| -> i64 {
+                makers.iter().filter(|m| m.0 == i).map(|m| (horizon - m.3).max(0) * MACHINE_UTIL_PCT / 100 / m.2 * m.1).sum()
+            };
+            craft_ticks = d.bom.expand(&targets, |i| have(i) + made(i)).map_or(full, |dm| dm.craft_ticks);
+            horizon = queue + craft_ticks;
+        }
+    }
     let red_copper = red_left;
     let steel_iron = 5 * (STEEL_TOTAL - steel_loaded(sim)).max(0);
     let t_hand = (sim.craft_end - tick).max(0) + craft_ticks + if loco_done { 0 } else { 240 };
@@ -2369,10 +2467,7 @@ fn h_split2(sim: &SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'_
     // Every expansion still to place delays the pipelines it feeds by at least its own hand-crafting.
     let setup = setup_ticks(sim, l, cfg);
 
-    let terms = [t_research, t_red, t_green, t_science, t_hand, t_iron, t_copper, t_engine];
-    let worst = terms.iter().copied().max().unwrap_or(0);
-    let spread: i64 = terms.iter().sum::<i64>() - worst;
-    worst + setup + spread / 16 + crate::sim::RESEARCH_GATE_MARGIN + 600
+    ([t_research, t_red, t_green, t_science, t_hand, t_iron, t_copper, t_engine], setup)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2534,12 +2629,13 @@ pub fn search<'a, 'p>(
     if debug {
         println!("    split2 {cfg}: seeds at {:?}", seeds.iter().map(SeedState::tick).collect::<Vec<_>>());
     }
+    let from: Vec<i64> = seeds.iter().map(SeedState::tick).collect();
     let res = time_beam_search_shared::<GotlapSplit2>(seeds, layout, cfg, opts, shared);
     if debug {
         let ticks: Vec<i64> = res.completions.iter().map(SeedState::tick).collect();
-        println!("    split2 {cfg}: {ticks:?} {:?} ({:.1}s)", res.stats, started.elapsed().as_secs_f64());
+        println!("    split2 {cfg} from {from:?}: {ticks:?} {:?} ({:.1}s)", res.stats, started.elapsed().as_secs_f64());
         if let (Some(best), [(sim, st)]) = (res.completions.first(), starts.as_slice()) {
-            println!("    split2 {cfg} timeline {}: {}", best.tick(), timeline(sim.clone_with(Some(false)), st.clone(), &best.history, layout, cfg));
+            println!("    split2 {cfg} from {from:?} timeline {}: {}", best.tick(), timeline(sim.clone_with(Some(false)), st.clone(), &best.history, layout, cfg));
         }
     }
     (res.completions, res.stats.expanded)
@@ -2549,6 +2645,7 @@ pub fn search<'a, 'p>(
 /// research gates (completion plus the gate margin).
 fn timeline<'a>(mut sim: SimState<'a>, mut st: Progress, history: &[GotlapPostAction], layout: &'a PostLayout<'_>, cfg: &GotlapConfig) -> String {
     let mut out = String::from("builds and recipes");
+    let terms = std::env::var("GOTLAP_DEBUG").is_ok_and(|v| v == "2");
     for a in history {
         let Ok(next) = GotlapSplit2::execute_action(&mut sim, &st, a, layout, cfg) else {
             out.push_str(" (replay failed)");
@@ -2560,7 +2657,15 @@ fn timeline<'a>(mut sim: SimState<'a>, mut st: Progress, history: &[GotlapPostAc
                 out.push_str(&format!(" {}:{}#{machine}", sim.tick, layout.data.assembler_recipe(recipe).unwrap_or("?")));
             }
             GotlapPostAction::PlaceMachine { kind } => out.push_str(&format!(" {}:+{kind:?}", sim.tick)),
+            GotlapPostAction::LoadLabs if terms => out.push_str(&format!(" {}:labs", sim.tick)),
             _ => {}
+        }
+        if terms && matches!(a, GotlapPostAction::SetRecipe { .. } | GotlapPostAction::PlaceMachine { .. } | GotlapPostAction::Invest { .. }) {
+            let (t, setup) = h_split2_terms(&sim, &st, &layout.base, &layout.data, cfg);
+            out.push_str(&format!(" [h {} rgsHicE {t:?} setup {setup}]", h_split2(&sim, &st, &layout.base, &layout.data, cfg)));
+        }
+        if terms && let GotlapPostAction::Invest { kind } = *a {
+            out.push_str(&format!(" {}:?{kind:?}", sim.tick));
         }
     }
     out.push_str(" | gates");
