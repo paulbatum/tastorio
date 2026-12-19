@@ -75,23 +75,29 @@ fn split1_completions_replay_exactly_and_are_ready_for_post_power() {
     }
 }
 
-/// The production handoff on one config: the post-power search runs from each Split-1 frontier seed, and the first
-/// joined schedule that exact replay finishes (as in [`search::replay_finalists`]) validates with no diagnostics.
+/// The production handoff on one config: Split 2 runs from each Split-1 frontier seed, and the first joined schedule
+/// that exact replay finishes validates with no diagnostics.
 #[test]
-fn split1_hands_off_to_post_power_and_validates_cleanly() {
+fn split1_hands_off_to_split2_and_validates_cleanly() {
     let Some(f) = fixture() else { return };
-    let post = HybridOptions::new(20, false).post;
+    let split2_opts = post_micro::options(8);
+    let pl = PostLayout::new(f.layout.base.clone(), f.p);
     let mut failures = Vec::new();
     for seed in split1(f, 4) {
-        let start = vec![(seed.sim.clone_with(Some(false)), seed.state.clone())];
-        let Some((_, tasks, est_ticks, _)) = search::beam_search_from_indexed::<Gotlap>(start, &f.layout.base, &f.cfg, &post) else {
-            failures.push(format!("split1 {}: no post-power schedule", seed.tick()));
+        let Some((sim, state)) = exact_handoff(&f.layout.base, &f.cfg, f.p, &seed.history) else {
+            failures.push(format!("split1 {}: exact handoff failed", seed.tick()));
             continue;
         };
+        let (completions, _) = post_micro::search(vec![SeedState::new(sim, state)], &pl, &f.cfg, &split2_opts, None);
+        let Some(done) = completions.into_iter().next() else {
+            failures.push(format!("split1 {}: no Split-2 schedule", seed.tick()));
+            continue;
+        };
+        let est_ticks = done.tick();
         assert!(est_ticks > seed.tick());
         let mut all: Vec<Task> = seed.history.iter().map(|&a| Task::Micro(a)).collect();
         let split1_len = all.len();
-        all.extend(tasks);
+        all.extend(done.history.iter().map(|&a| Task::PostMicro(a)));
         let result: SearchResult<Gotlap<'static>> = SearchResult {
             config: f.cfg,
             layout: f.layout.base.clone(),
@@ -108,8 +114,8 @@ fn split1_hands_off_to_post_power_and_validates_cleanly() {
             }
         };
         assert!(st.done && st.power);
-        assert!(result.tasks[split1_len..].iter().all(|t| !matches!(t, Task::Micro(_) | Task::Open(_))));
-        assert!((exact.tick - est_ticks).abs() * 100 <= est_ticks, "search {est_ticks} vs exact {}", exact.tick);
+        assert!(result.tasks[split1_len..].iter().all(|t| matches!(t, Task::PostMicro(_))));
+        assert!((exact.tick - est_ticks).abs() * 100 <= 2 * est_ticks, "search {est_ticks} vs exact {}", exact.tick);
         let plan = exact.to_plan(super::super::SPEC.goal, None);
         let diags = validate_plan(&plan, f.p, Some(&f.map));
         let errors = diags.iter().filter(|d| d.severity == Severity::Error).count();
@@ -182,32 +188,6 @@ fn iron_goal_is_set_once_at_spawn() {
     assert!(execute(&mut sim, &st, set, &f.layout.base, &f.cfg, None).is_err());
     let too_many = GotlapMicroAction::SetIronGoal { goal: f.cfg.iron + 1 };
     assert!(execute(&mut init_sim(&f.layout.base, &f.cfg, f.p, false, true), &Progress::default(), too_many, &f.layout.base, &f.cfg, None).is_err());
-}
-
-/// Split 2 also starts from the macro opening: its schedule up to funding automation, replayed exactly, as a
-/// fast-routing search sim with Split 2's bookkeeping reset.
-#[test]
-fn macro_handoff_hands_the_macro_opening_to_split2() {
-    let Some(f) = fixture() else { return };
-    let opts = HybridOptions::new(20, false).post;
-    let (tasks, ..) = search::beam_search::<Gotlap>(&f.layout.base, f.p, &f.cfg, &opts).expect("macro schedule");
-    let (prefix, sim, st) = macro_handoff(&f.layout.base, &f.cfg, f.p, &tasks).expect("power handoff");
-    assert_eq!(prefix.last(), Some(&Task::LoadAutomation));
-    assert_eq!(prefix[..], tasks[..prefix.len()]);
-    assert!(st.power && st.post == post_micro::PostProgress::default());
-    assert!(sim.fast_routing);
-    let mut exact = init_sim(&f.layout.base, &f.cfg, f.p, false, false);
-    let mut s = Progress::default();
-    for &t in &prefix {
-        s = execute_task(&mut exact, &s, t, &f.layout.base, &f.cfg).unwrap();
-    }
-    assert_eq!((exact.tick, exact.inv.positive()), (sim.tick, sim.inv.positive()));
-    // Split 2 then runs under the runner bounds, as from a Split-1 handoff.
-    let pl = PostLayout::new(f.layout.base.clone(), f.p);
-    let mut search = sim.clone_with(Some(false));
-    let first = post_micro::GotlapSplit2::legal_actions(&mut search.clone_with(Some(false)), &st, &pl, &f.cfg);
-    assert!(first.iter().any(|a| post_micro::GotlapSplit2::execute_action(&mut search, &st, a, &pl, &f.cfg).is_ok()), "{first:?}");
-    assert!(search.cfg.runner_bounds && search.cfg.pad_estimated_walks);
 }
 
 #[test]

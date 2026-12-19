@@ -1,6 +1,6 @@
 use super::*;
-use crate::goals::gotlap::Progress;
-use crate::goals::gotlap::Gotlap;
+use crate::goals::gotlap::micro::GotlapMicroAction;
+use crate::goals::gotlap::{Gotlap, Progress, Task};
 use crate::search::ScheduleDomain;
 use crate::sim::{QUEUE_CATCH_UP, QUEUE_LAG};
 use crate::types::SeedMap;
@@ -13,19 +13,50 @@ fn map() -> Option<(&'static Prototypes, &'static SeedMap)> {
     Some((p, Box::leak(Box::new(map))))
 }
 
-/// A powered GOTLAP factory (steam power, cell 0, starting labs, automation loaded) with plenty of held items.
-fn powered() -> Option<(SimState<'static>, Progress, &'static GotlapLayout, GotlapConfig, &'static Prototypes)> {
+/// A powered GOTLAP factory (steam power, cell 0, starting labs, research queued, automation's red packs held).
+fn powered_unloaded() -> Option<(SimState<'static>, Progress, &'static GotlapLayout, GotlapConfig, &'static Prototypes)> {
     let (p, map) = map()?;
     let domain = Gotlap::new(map, p);
     let cfg = domain.candidates()[0];
     let layout: &'static GotlapLayout = Box::leak(Box::new(domain.build_layout(&cfg).ok()?));
     let mut sim = SimState::new(&layout.route_cache, p, true, false);
     Gotlap::init_sim(&mut sim, layout, &cfg);
-    for (item, amount) in [("iron-plate", 500), ("copper-plate", 300), ("stone", 80), ("coal", 400), ("wood", 80)] {
+    for (item, amount) in [
+        ("iron-plate", 500),
+        ("copper-plate", 300),
+        ("stone", 80),
+        ("coal", 400),
+        ("wood", 80),
+        ("offshore-pump", 1),
+        ("boiler", 1),
+        ("steam-engine", 2),
+        ("iron-chest", 1),
+        ("burner-inserter", 1),
+        ("small-electric-pole", 40),
+        ("lab", 2),
+        (RED, 10),
+    ] {
         sim.inv.set(item, amount);
     }
-    let st = Gotlap::execute_task(&mut sim, &Progress::default(), crate::goals::gotlap::Task::BuildPower, layout, &cfg).ok()?;
-    let st = Gotlap::execute_task(&mut sim, &st, crate::goals::gotlap::Task::LoadAutomation, layout, &cfg).ok()?;
+    sim.set_tech_done("steam-power", 0);
+    sim.set_tech_done("electronics", 0);
+    sim.set_tech_done(RED, 0);
+    let mut st = Progress::default();
+    for a in [
+        GotlapMicroAction::BuildPower { chest: 60 },
+        GotlapMicroAction::WireCell,
+        GotlapMicroAction::PlaceLabs,
+        GotlapMicroAction::QueueResearch,
+    ] {
+        st = Gotlap::execute_task(&mut sim, &st, Task::Micro(a), layout, &cfg).ok()?;
+    }
+    Some((sim, st, layout, cfg, p))
+}
+
+/// A powered GOTLAP factory (steam power, cell 0, starting labs, automation loaded) with plenty of held items.
+fn powered() -> Option<(SimState<'static>, Progress, &'static GotlapLayout, GotlapConfig, &'static Prototypes)> {
+    let (mut sim, st, layout, cfg, p) = powered_unloaded()?;
+    let st = Gotlap::execute_task(&mut sim, &st, Task::PostMicro(GotlapPostAction::LoadLabs), layout, &cfg).ok()?;
     for (item, amount) in [("assembling-machine-1", 20), ("small-electric-pole", 40), ("iron-gear-wheel", 40)] {
         sim.inv.set(item, amount);
     }
@@ -135,9 +166,7 @@ fn unassigned_pads_never_wait_for_locked_recipes() {
     for &i in &rest {
         sim.set_crafter_recipe(i, RED, "test").unwrap();
     }
-    // Green science is still locked, and a legacy red quota of exactly the assigned red assemblers would leave the last
-    // pad waiting for it: the pad is set at once to an unlocked recipe with demand instead.
-    let cfg = GotlapConfig { red: rest.len(), ..cfg };
+    // Green science is still locked: the remaining pad is set at once to an unlocked recipe with demand.
     let demand = MachineDemand::new(&sim, &d);
     let set = fresh_recipe_actions(&sim, l, &cfg, &d, &demand);
     assert!(!set.is_empty() && set.len() <= SET_RECIPE_CHOICES, "{set:?}");
@@ -145,43 +174,6 @@ fn unassigned_pads_never_wait_for_locked_recipes() {
         assert_eq!(m as usize, last);
         let name = d.assembler_recipe(r).unwrap();
         assert!(sim.recipe_unlocked_now(name) && demand.runs(name) > 0, "{name}");
-    }
-}
-
-#[test]
-fn set_recipe_ignores_the_legacy_roles() {
-    let Some((mut sim, st, l, cfg, p)) = powered() else { return };
-    let (_, map) = map().unwrap();
-    let domain = Gotlap::new(map, p);
-    let d = PostData::new(p);
-    let st = place_assemblers(&mut sim, &st, l, &cfg);
-    let (_, rest) = electric(&sim).split_last().map(|(a, b)| (*a, b.to_vec())).unwrap();
-    for &i in &rest {
-        sim.set_crafter_recipe(i, RED, "test").unwrap();
-    }
-    // Green is locked and every pad but the last makes red: a quota equal to the red assemblers would make the last pad
-    // wait, a larger one would not. Each config has its own layout (and legacy build list).
-    let roles = [
-        GotlapConfig { red: rest.len(), green: 1, engine: 1, gear: 0, cable: 0, ..cfg },
-        GotlapConfig { red: rest.len() + 3, green: 4, engine: 0, gear: 2, cable: 1, ..cfg },
-    ];
-    let layouts: Vec<GotlapLayout> = roles.iter().map(|c| domain.build_layout(c).unwrap()).collect();
-    assert_ne!(layouts[0].builds, layouts[1].builds);
-    let actions = |sim: &SimState<'static>, st: &Progress| -> Vec<Vec<GotlapPostAction>> {
-        roles.iter().zip(&layouts).map(|(c, l)| legal(&mut sim.clone_with(Some(false)), st, l, &d, c)).collect()
-    };
-    let fresh = actions(&sim, &st);
-    assert!(!set_recipes(&fresh[0]).is_empty(), "{:?}", fresh[0]);
-    assert_eq!(fresh[0], fresh[1]);
-    // With every pad on gears and green unlocked, no pad is idle: investments and switches ignore the roles too.
-    for i in electric(&sim) {
-        sim.set_crafter_recipe(i, "iron-gear-wheel", "test").unwrap();
-    }
-    let st = green_unlocked(&mut sim, &st, l, &cfg);
-    let later = actions(&sim, &st);
-    assert_eq!(later[0], later[1]);
-    for kind in Machine::ALL {
-        assert_eq!(build_order_rank(&sim, &layouts[0], &roles[0], kind), build_order_rank(&sim, &layouts[1], &roles[1], kind), "{kind:?}");
     }
 }
 
@@ -281,9 +273,9 @@ fn science_assemblers_hold_a_bounded_load() {
     sim.set_crafter_recipe(gear, "iron-gear-wheel", "test").unwrap();
     let f = factory(&sim);
     let cap = PACK_LOAD_HORIZON / f.crafters[red].craft_ticks + 1;
-    assert!(cap < service_room(&f.crafters[red], sim.tick));
+    assert!(cap < f.crafters[red].max_load(sim.tick));
     assert_eq!(load_room(&f.crafters[red], sim.tick), cap);
-    assert_eq!(load_room(&f.crafters[gear], sim.tick), service_room(&f.crafters[gear], sim.tick));
+    assert_eq!(load_room(&f.crafters[gear], sim.tick), f.crafters[gear].max_load(sim.tick));
     let cell = l.pad_at(f.crafters[red].pos).unwrap().cell;
     // Loaded work counts against the cap until it is done.
     sim.inv.set("copper-plate", 100);
@@ -294,7 +286,7 @@ fn science_assemblers_hold_a_bounded_load() {
     assert_eq!(load_room(&factory(&sim).crafters[red], sim.tick), 0);
     let done = factory(&sim).crafters[red].run_end;
     sim.wait_until(done, "test");
-    assert_eq!(load_room(&factory(&sim).crafters[red], sim.tick), cap.min(service_room(&factory(&sim).crafters[red], sim.tick)));
+    assert_eq!(load_room(&factory(&sim).crafters[red], sim.tick), cap.min(factory(&sim).crafters[red].max_load(sim.tick)));
 }
 
 #[test]
@@ -452,11 +444,9 @@ fn investments_follow_the_flow_estimate_then_the_build_order() {
     let Some((sim, _, l, cfg, p)) = powered() else { return };
     let d = PostData::new(p);
     let options = invest_options(&sim, l, &cfg, &d);
-    // Every kind offered has capacity left, and ranks follow the build order among kinds the estimate rates alike.
+    // Every kind offered has capacity left.
     assert!(options.iter().all(|&k| batch(&sim, l, &cfg, k) > 0));
-    let first = Machine::of_build(l.builds[0]).0;
-    assert!(options.contains(&first) || options.iter().any(|&k| build_order_rank(&sim, l, &cfg, k) < build_order_rank(&sim, l, &cfg, first)) || options.len() >= 2, "{options:?}");
-    assert_eq!(build_order_rank(&sim, l, &cfg, first), 0);
+    assert!(options.len() >= 2, "{options:?}");
     // A kind at capacity is never offered.
     let full = GotlapConfig { iron: sim.iron_smelters.len(), copper: sim.copper_smelters.len(), ..cfg };
     let options = invest_options(&sim, l, &full, &d);
@@ -465,17 +455,7 @@ fn investments_follow_the_flow_estimate_then_the_build_order() {
 
 #[test]
 fn unbuilt_assemblers_wait_for_automation() {
-    let Some((p, map)) = map() else { return };
-    let domain = Gotlap::new(map, p);
-    let cfg = domain.candidates()[0];
-    let l: &'static GotlapLayout = Box::leak(Box::new(domain.build_layout(&cfg).unwrap()));
-    let mut sim = SimState::new(&l.route_cache, p, true, false);
-    Gotlap::init_sim(&mut sim, l, &cfg);
-    for (item, amount) in [("iron-plate", 500), ("copper-plate", 300), ("stone", 80), ("coal", 400), ("wood", 80)] {
-        sim.inv.set(item, amount);
-    }
-    let st = Gotlap::execute_task(&mut sim, &Progress::default(), crate::goals::gotlap::Task::BuildPower, l, &cfg).unwrap();
-    sim.inv.set(RED, 10);
+    let Some((mut sim, st, l, cfg, p)) = powered_unloaded() else { return };
     let d = PostData::new(p);
     // Automation's packs are held, not in the labs: the unlock is a lab visit plus its lab work away.
     let (units, dur, _) = LAB_WORK[0];
@@ -489,7 +469,7 @@ fn unbuilt_assemblers_wait_for_automation() {
     assert_eq!(assembler_unlock(&idle, l), held);
     assert_eq!(red(&idle, &st), r0 + 6000);
     // ...but not with a visit at once, after which the unlock is research's prediction.
-    let st = Gotlap::execute_task(&mut sim, &st, crate::goals::gotlap::Task::LoadAutomation, l, &cfg).unwrap();
+    let st = Gotlap::execute_task(&mut sim, &st, Task::PostMicro(GotlapPostAction::LoadLabs), l, &cfg).unwrap();
     assert_eq!(sim.tick + assembler_unlock(&sim, l), sim.unlock_tick("assembling-machine-1").unwrap());
     assert!(red(&sim, &st) <= r0 + 300, "{} {r0}", red(&sim, &st));
 }
@@ -594,8 +574,9 @@ fn switches_below_the_gain_margin_are_not_offered() {
 #[test]
 fn split2_turns_on_the_runner_bounds() {
     let Some((mut sim, st, l, cfg, _)) = powered() else { return };
-    // A macro opening runs without the runner bounds; Split 2's first action turns them on.
-    assert!(!sim.cfg.runner_bounds && !sim.cfg.pad_estimated_walks);
+    assert!(sim.cfg.runner_bounds && sim.cfg.pad_estimated_walks);
+    sim.cfg.runner_bounds = false;
+    sim.cfg.pad_estimated_walks = false;
     execute(&mut sim, &st, GotlapPostAction::Invest { kind: Machine::Assembler }, l, &cfg, None).unwrap();
     assert!(sim.cfg.runner_bounds && sim.cfg.pad_estimated_walks);
 }

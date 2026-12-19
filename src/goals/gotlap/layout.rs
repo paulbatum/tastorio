@@ -1,5 +1,5 @@
 //! The powered machine field, service routes and rail site for a GOTLAP build configuration.
-use super::{Build, GotlapConfig, build_list};
+use super::GotlapConfig;
 use crate::{
     blocks::*,
     layout::{BaseLayout, build_base_layout},
@@ -23,13 +23,6 @@ pub struct FieldMachine {
     pub kind: PadKind,
     pub cell: usize,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TourStop {
-    Iron(usize),
-    Copper(usize),
-    Loop(usize),
-    Stone(usize),
-}
 #[derive(Debug)]
 pub struct GotlapLayout {
     pub base: BaseLayout,
@@ -40,10 +33,7 @@ pub struct GotlapLayout {
     pub machines: Vec<FieldMachine>,
     pub steel_row: FurnaceRow,
     pub rail: RailSite,
-    pub tour: Vec<TourStop>,
-    pub power_pole_crafts: i64,
     pub need_wood: i64,
-    pub builds: Vec<Build>,
 }
 impl GotlapLayout {
     /// Pads of `kind` in layout order (the order expansions fill them).
@@ -64,12 +54,12 @@ impl Deref for GotlapLayout {
 }
 pub fn build_layout(sites: &Arc<Sites>, map: &SeedMap, p: &Prototypes, cfg: &GotlapConfig) -> Result<GotlapLayout> {
     ensure!(cfg.labs0 == 2 && cfg.labs >= cfg.labs0, "automation loading requires two starting labs");
-    ensure!(cfg.red > 0 && cfg.green > 0, "red and green science assemblers are required");
+    ensure!(cfg.assemblers >= 2, "assemblers are required");
     ensure!(
-        [cfg.iron, cfg.copper, cfg.labs, cfg.red, cfg.green, cfg.engine, cfg.gear, cfg.cable]
+        [cfg.iron, cfg.copper, cfg.labs, cfg.assemblers]
             .into_iter()
             .all(|n| u8::try_from(n).is_ok()),
-        "expansion counts exceed the build list's capacity"
+        "machine counts exceed layout capacity"
     );
     ensure!(
         cfg.iron >= 4 && cfg.copper >= 2
@@ -132,10 +122,8 @@ fn try_layout(
     avoid.insert(Tile::containing(power.stand));
     let source = power.first_pole(sites, p, &avoid)?;
     avoid.insert(Tile::containing(source.position));
-    let builds = build_list(cfg);
-    let assemblers = cfg.assemblers.max(builds.iter().filter_map(|&b| super::assembler_count(b)).sum());
     let mut kinds = vec![PadKind::Lab; cfg.labs];
-    kinds.extend(std::iter::repeat_n(PadKind::Assembler, assemblers));
+    kinds.extend(std::iter::repeat_n(PadKind::Assembler, cfg.assemblers));
     let mut cell_avoid = avoid.clone();
     cell_avoid.extend(rejected.iter().copied());
     let cells = find_machine_cells(sites, p, power.stand, kinds.len(), &cell_avoid)?;
@@ -250,8 +238,7 @@ fn try_layout(
         base = build_base_layout(sites, map, p, &footprints, &stands, slots, &[]);
     }
     exclude_ambiguous_mining_targets(&mut base, map, p);
-    let tour = harvest_tour(&base, &coal_loops, &stands, cells[0].stand)?;
-    let power_pole_crafts = (link_poles[0].len() + cells[0].poles.len()).div_ceil(2) as i64;
+    check_stands_reachable(&base, &coal_loops, &stands)?;
     let need_wood = (poles.len().div_ceil(2) + 2 * cfg.stone_drills) as i64;
     Ok(GotlapLayout {
         base,
@@ -262,10 +249,7 @@ fn try_layout(
         machines,
         steel_row,
         rail,
-        tour,
-        power_pole_crafts,
         need_wood,
-        builds,
     })
 }
 
@@ -293,37 +277,16 @@ fn exclude_ambiguous_mining_targets(base: &mut BaseLayout, map: &SeedMap, p: &Pr
     }
 }
 
-fn harvest_tour(base: &BaseLayout, coal_loops: &[CoalLoop], stands: &[Point], start: Point) -> Result<Vec<TourStop>> {
-    let mut stops = Vec::new();
-    for (list, stop) in [
-        (&base.iron_slots, TourStop::Iron as fn(usize) -> TourStop),
-        (&base.copper_slots, TourStop::Copper),
-        (&base.stone_slots, TourStop::Stone),
-    ] {
-        stops.extend(list.iter().enumerate().map(|(i, s)| (stop(i), s.stand)));
+fn check_stands_reachable(base: &BaseLayout, coal_loops: &[CoalLoop], stands: &[Point]) -> Result<()> {
+    let slot_stands = base
+        .iron_slots
+        .iter()
+        .chain(&base.copper_slots)
+        .chain(&base.stone_slots)
+        .map(|s| s.stand)
+        .chain(coal_loops.iter().map(|l| l.stand));
+    for s in stands.iter().copied().chain(slot_stands) {
+        ensure!(base.spawn_reach.contains(&Tile::containing(s)), "unreachable service stand {s:?}");
     }
-    stops.extend(coal_loops.iter().enumerate().map(|(i, l)| (TourStop::Loop(i), l.stand)));
-    for &s in stands.iter().chain(stops.iter().map(|(_, p)| p)) {
-        ensure!(
-            base.spawn_reach.contains(&Tile::containing(s)),
-            "unreachable service stand {s:?}"
-        );
-    }
-    let mut prev = start;
-    let mut tour = Vec::new();
-    while !stops.is_empty() {
-        let nearest = stops
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                let d = |pos| base.route_cache.poi_distance(prev, pos).unwrap_or(f64::INFINITY);
-                d(a.1).total_cmp(&d(b.1))
-            })
-            .unwrap()
-            .0;
-        let (stop, pos) = stops.remove(nearest);
-        tour.push(stop);
-        prev = pos;
-    }
-    Ok(tour)
+    Ok(())
 }

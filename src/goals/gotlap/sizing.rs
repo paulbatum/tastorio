@@ -1,15 +1,14 @@
-//! Flow-derived factory sizing (`docs/generic-factory-planner.md`, Section 5): GOTLAP's macro candidates.
+//! Flow-derived factory sizing (`docs/generic-factory-planner.md`, Section 5): GOTLAP's capacity candidates.
 //!
 //! [`candidates`] evaluates the [`crate::flow`] model of the post-power factory for every capacity mix the seed's
 //! [`Sites`] and the steam engine allow (labs, anonymous assemblers, iron and copper smelters), each machine installed
 //! at the handoff and charged its build cost, then keeps its optimum and its best trade-offs along every capacity
 //! axis. The model's unlock gating times the science and engine work, so the assemblers carry no recipes. Coal loops
-//! follow from the burners' fuel draw, and the legacy macro schedule's red / green / engine roles from the labs.
+//! follow from the burners' fuel draw.
 use super::{
-    BuildOrder, GotlapConfig,
+    GotlapConfig,
     micro::{OPENING_COPPER, OPENING_IRON},
     post_micro::FLOW_GOAL,
-    service::{GREEN, RED},
 };
 use crate::{
     blocks::find_coal_loops,
@@ -44,8 +43,8 @@ const LABS: [usize; 4] = [8, 10, 12, 14];
 const ASSEMBLERS: std::ops::RangeInclusive<usize> = 6..=16;
 const IRON: [usize; 3] = [12, 14, 16];
 const COPPER: [usize; 3] = [4, 5, 6];
-/// Most configurations searched per seed (each mix with the labs-first build order; the best also assemblers-first).
-const MAX_CANDIDATES: usize = 10;
+/// Most configurations searched per seed.
+const MAX_CANDIDATES: usize = 9;
 
 /// One capacity mix and its flow estimate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,33 +111,6 @@ fn install(g: &FlowGraph<'_>, s: &FlowState, mix: &Mix, opening: (usize, usize))
         s.machines.last_mut()?.recipe = Some(steel);
     }
     Some(s)
-}
-
-/// The legacy macro schedule's red and green science assemblers for `labs` labs within `assemblers` pads (one kept
-/// for the engines): per pack, the assemblers that make its packs as fast as the labs consume them (its machine work
-/// over the lab time of the technologies consuming it), rounded, and scaled down in proportion when they do not fit.
-fn legacy_science(g: &FlowGraph<'_>, labs: usize, assemblers: usize) -> (usize, usize) {
-    let p = FlowParams::default();
-    let science = assemblers.saturating_sub(1).max(2);
-    let Some(am) = g.kind("assembling-machine-1") else { return (science / 2, science - science / 2) };
-    let rate = |name: &str| -> f64 {
-        let Some((item, r)) = g.item(name).and_then(|i| g.recipe_for(i).map(|r| (i, r))) else { return 1.0 };
-        let per_pack = g.machine_ticks(r, am, &p) / p.machine_utilization / g.recipes[r as usize].per_run;
-        let (mut work, mut lab) = (0.0, 0.0);
-        for t in g.techs.iter().filter(|t| t.packs.iter().any(|e| e.0 == item)) {
-            let n = t.packs.iter().find(|e| e.0 == item).map_or(0, |e| e.1);
-            work += (t.units * n) as f64 * per_pack;
-            lab += t.units as f64 * t.unit_ticks / labs.max(1) as f64;
-        }
-        if lab > 0.0 { work / lab } else { 1.0 }
-    };
-    let (r, gr) = (rate(RED), rate(GREEN));
-    let (red, green) = ((r.round() as usize).max(1), (gr.round() as usize).max(1));
-    if red + green <= science {
-        return (red, green);
-    }
-    let red = ((science as f64 * r / (r + gr)).round() as usize).clamp(1, science - 1);
-    (red, science - red)
 }
 
 /// Coal loops the burners of `iron + copper` smelters, the steel row and the boiler under `load_kw` installed load need.
@@ -226,7 +198,7 @@ pub(super) fn candidates(sites: &Sites, map: &SeedMap, p: &Prototypes) -> Vec<Go
     }
     let Ok(g) = FlowGraph::new(p, &FLOW_GOAL) else { return Vec::new() };
     let mut result = Vec::new();
-    for (k, mix) in front(mixes(&g, sites.iron_slots.len(), sites.copper_slots.len())).into_iter().enumerate() {
+    for mix in front(mixes(&g, sites.iron_slots.len(), sites.copper_slots.len())) {
         let mut reserved = FxHashSet::default();
         for s in sites.iron_slots[..mix.iron]
             .iter()
@@ -241,28 +213,18 @@ pub(super) fn candidates(sites: &Sites, map: &SeedMap, p: &Prototypes) -> Vec<Go
         if loops == 0 {
             continue;
         }
-        let (red, green) = legacy_science(&g, mix.labs, mix.assemblers);
-        let orders: &[BuildOrder] = if k == 0 { &[BuildOrder::LabsFirst, BuildOrder::AmsFirst] } else { &[BuildOrder::LabsFirst] };
-        for &order in orders {
-            let cfg = GotlapConfig {
-                iron: mix.iron,
-                copper: mix.copper,
-                loops,
-                stone_drills,
-                labs: mix.labs,
-                labs0: STARTING_LABS,
-                red,
-                green,
-                engine: 1,
-                gear: 0,
-                cable: 0,
-                assemblers: mix.assemblers,
-                steel_furnaces: STEEL_FURNACES,
-                order,
-            };
-            if !result.contains(&cfg) && result.len() < MAX_CANDIDATES {
-                result.push(cfg);
-            }
+        let cfg = GotlapConfig {
+            iron: mix.iron,
+            copper: mix.copper,
+            loops,
+            stone_drills,
+            labs: mix.labs,
+            labs0: STARTING_LABS,
+            assemblers: mix.assemblers,
+            steel_furnaces: STEEL_FURNACES,
+        };
+        if !result.contains(&cfg) && result.len() < MAX_CANDIDATES {
+            result.push(cfg);
         }
     }
     result
@@ -297,7 +259,7 @@ mod tests {
             let mut sorted = all;
             sorted.sort_by_key(|m| m.est);
             for m in sorted.iter().take(40) {
-                println!("{m:?} legacy {:?}", legacy_science(&g, m.labs, m.assemblers));
+                println!("{m:?}");
             }
             println!("front {f:?}");
             let pp = FlowParams { max_optional: 0, ..FlowParams::default() };
@@ -305,30 +267,6 @@ mod tests {
                 let s = install(&g, &handoff(&g, 6, 2), m, (6, 2)).unwrap();
                 println!("{m:?} -> {:?} done {:?}", h_flow(&g, &s, &pp), crate::flow::tech_done(&g, &s, &pp));
             }
-        }
-    }
-
-    #[test]
-    fn legacy_roles_fill_the_pads_and_feed_the_labs() {
-        let Ok(p) = Prototypes::shared() else { return };
-        let g = FlowGraph::new(p, &FLOW_GOAL).unwrap();
-        for labs in LABS {
-            for n in ASSEMBLERS {
-                let (red, green) = legacy_science(&g, labs, n);
-                assert!(red >= 1 && green >= 1 && red + green < n, "labs={labs} n={n}: {red}/{green}");
-            }
-        }
-        // Ten labs keep about five red and five green assemblers busy; fewer pads share them out.
-        assert_eq!(legacy_science(&g, 10, 16), (5, 5));
-        assert_eq!(legacy_science(&g, 8, 16), (4, 4));
-        assert_eq!(legacy_science(&g, 12, 12), (6, 5));
-        let (red, green) = legacy_science(&g, 14, 6);
-        assert_eq!(red + green, 5);
-        assert!(red >= green);
-        // More labs need at least as many science assemblers.
-        for n in ASSEMBLERS {
-            let sums: Vec<usize> = LABS.iter().map(|&l| legacy_science(&g, l, n)).map(|(r, gr)| r + gr).collect();
-            assert!(sums.windows(2).all(|w| w[0] <= w[1]), "n={n}: {sums:?}");
         }
     }
 
@@ -341,8 +279,7 @@ mod tests {
         let candidates = domain.candidates();
         assert!(!candidates.is_empty());
         for cfg in candidates {
-            assert!(cfg.red >= 1 && cfg.green >= 1 && cfg.red + cfg.green + cfg.engine <= cfg.assemblers, "{cfg}");
-            assert_eq!((cfg.engine, cfg.gear, cfg.cable), (1, 0, 0), "{cfg}");
+            assert!(cfg.assemblers >= 2 && cfg.labs >= cfg.labs0, "{cfg}");
             let l = domain.build_layout(&cfg).unwrap();
             assert_eq!(l.pads(super::super::PadKind::Assembler).count(), cfg.assemblers, "{cfg}");
         }

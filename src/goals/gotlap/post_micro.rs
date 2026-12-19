@@ -1,14 +1,14 @@
 //! GOTLAP Split 2 (post-power) on the micro-action engine (`src/micro.rs`, `docs/generic-factory-planner.md`).
 //!
-//! [`GotlapSplit2`] continues from a power handoff (a Split-1 frontier seed's or the macro opening's: steam power, cell
-//! 0, the starting labs and automation's red science in place, research queued) until the locomotive stands on its
-//! rails. It expands the factory on demand ([`GotlapPostAction::Invest`] plans the next [`Machine`] within the layout's
-//! capacity, guided by the flow model, and [`GotlapPostAction::PlaceMachine`] places it), picks (and re-picks) each
-//! anonymous assembler's recipe with [`GotlapPostAction::SetRecipe`], and runs research, steel and the locomotive kit
-//! with non-blocking [`SimState`] operations only: every action may walk or take a 1-tick dispatch, but items it
-//! builds, loads or puts must be held or queued to land by reach entry, and waiting goes through an explicit
-//! [`GotlapPostAction::WaitNextEvent`]. Service visits go only where there is work (ready output, an unlocked recipe, a
-//! load, a low burner), so the character never tours the whole factory or camps at a producer.
+//! [`GotlapSplit2`] continues from a Split-1 power handoff (steam power, cell 0, the starting labs and automation's
+//! red science in place, research queued) until the locomotive stands on its rails. It expands the factory on demand
+//! ([`GotlapPostAction::Invest`] plans the next [`Machine`] within the layout's capacity, guided by the flow model, and
+//! [`GotlapPostAction::PlaceMachine`] places it), picks (and re-picks) each anonymous assembler's recipe with
+//! [`GotlapPostAction::SetRecipe`], and runs research, steel and the locomotive kit with non-blocking [`SimState`]
+//! operations only: every action may walk or take a 1-tick dispatch, but items it builds, loads or puts must be held
+//! or queued to land by reach entry, and waiting goes through an explicit [`GotlapPostAction::WaitNextEvent`]. Service
+//! visits go only where there is work (ready output, an unlocked recipe, a load, a low burner), so the character never
+//! tours the whole factory or camps at a producer.
 //!
 //! [`search`] runs Split 2 from power handoffs; its actions become [`super::Task::PostMicro`] tasks, so replay,
 //! plan export and `trace-diff` run the joined schedule like any other.
@@ -22,13 +22,12 @@ use rustc_hash::FxHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
-use super::service::{GREEN, RED, pole_count, service_room, top_up_goal, wire_cell_checked};
-use super::{Build, GotlapConfig, GotlapLayout, PadKind, Progress};
+use super::{GREEN, GotlapConfig, GotlapLayout, PadKind, Progress, RED, pole_built, pole_count, wire_cell_checked};
 use crate::flow::{FlowEstimate, FlowGraph, FlowParams, FlowState, RecipeId, h_flow};
 use crate::micro::{BillOfMaterials, MicroDomain, SeedState, SharedCutoff, TimeBeamOptions, time_beam_search_shared};
 use crate::sim::{
-    ARRIVAL_MARGIN, CoalLoopState, Crafter, Factory, LAB_DUR, LAB_PACK_LIMIT, LOW_FUEL_TICKS, Metal, ResearchModel,
-    SimEventKind, SimResult, SimState, TAKE_MARGIN, note, sim_bail,
+    ARRIVAL_MARGIN, COAL_KJ_LO, CoalLoopState, Crafter, Factory, LAB_DUR, LAB_PACK_LIMIT, LOW_FUEL_TICKS, Metal,
+    ResearchModel, SimEventKind, SimResult, SimState, TAKE_MARGIN, note, sim_bail,
 };
 use crate::sites::{dist, walk_ticks};
 use crate::types::{Point, Prototypes};
@@ -231,11 +230,14 @@ pub struct PostProgress {
     /// Crafts queued since the last physical action or wait, and the last one's [`CRAFTS`] index.
     pub craft_run: u8,
     pub last_craft: u8,
-    /// The power handoff this state grew from: the index of its Split-1 frontier seed, or `u8::MAX` for the macro
-    /// opening's.
+    /// Index of the Split-1 frontier seed this state grew from.
     pub seed: u8,
     /// The planned investment: 1 + its [`Machine::ALL`] index (0: none).
     pub target: u8,
+    /// Green science kit pairs, hand-crafted red gears, and hand-crafted red packs queued in Split 2.
+    pub kits_queued: i64,
+    pub red_gears_queued: i64,
+    pub red_hand: i64,
 }
 
 /// Structural key: expansion progress, steel/engine/locomotive stages, coarse research progress, position, and the
@@ -587,15 +589,14 @@ impl Machine {
         }
     }
 
-    /// The machine kind a legacy build-list entry adds and how many.
-    fn of_build(b: Build) -> (Machine, usize) {
-        match b {
-            Build::Labs(n) => (Machine::Lab, n as usize),
-            Build::Iron(n) => (Machine::Iron, n as usize),
-            Build::Copper(n) => (Machine::Copper, n as usize),
-            Build::Loop => (Machine::CoalLoop, 1),
-            Build::SteelRow => (Machine::SteelRow, 1),
-            _ => (Machine::Assembler, super::assembler_count(b).unwrap_or(0)),
+    fn tie_rank(self) -> usize {
+        match self {
+            Machine::Lab => 0,
+            Machine::Assembler => 1,
+            Machine::Iron => 2,
+            Machine::CoalLoop => 3,
+            Machine::Copper => 4,
+            Machine::SteelRow => 5,
         }
     }
 }
@@ -693,7 +694,7 @@ fn build_stand(sim: &SimState<'_>, l: &GotlapLayout, st: &Progress) -> Option<Po
         Machine::SteelRow => Some(l.steel_row.stand),
         Machine::Assembler | Machine::Lab => {
             let cell = *target_cells(&pad_targets(sim, l, kind)).first()?;
-            Some(if l.link_poles[cell].iter().any(|p| !super::service::pole_built(sim, p.position)) {
+            Some(if l.link_poles[cell].iter().any(|p| !pole_built(sim, p.position)) {
                 l.power.stand
             } else {
                 l.cells[cell].stand
@@ -713,36 +714,11 @@ fn build_ready(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, st: &Pr
         && sim.inv.get("coal") >= coal
 }
 
-/// Position of `kind`'s next expansion in the config's build order (ties among investments the flow estimate rates
-/// alike go to the earliest), or the order's length when it has no more of it. Every assembler entry counts as one run
-/// at the first one's place, so the legacy red/green split plays no part.
-fn build_order_rank(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, kind: Machine) -> usize {
-    let mut order: Vec<(Machine, usize)> = Vec::new();
-    for e in l.builds.iter().map(|&b| Machine::of_build(b)) {
-        match order.iter_mut().find(|o| o.0 == Machine::Assembler) {
-            Some(first) if e.0 == Machine::Assembler => first.1 += e.1,
-            _ => order.push(e),
-        }
-    }
-    let listed: usize = order.iter().filter(|e| e.0 == kind).map(|e| e.1).sum();
-    let mut cum = capacity(l, cfg, kind).saturating_sub(listed);
-    let have = placed(sim, kind);
-    for (i, &(k, n)) in order.iter().enumerate() {
-        if k == kind {
-            cum += n;
-            if cum > have {
-                return i;
-            }
-        }
-    }
-    order.len()
-}
-
 /// Investments [`GotlapPostAction::Invest`] offers when nothing is planned: kinds with capacity left whose batch
 /// placement the flow estimate (with full optional builds enabled, so coupled machines such as labs, assemblers and
-/// smelters do not starve each other) does not rate a loss, best first (ties: the config's build order). The steel
-/// row waits until steel-processing is underway or near unless nothing else is open. The two best are offered, and
-/// any further one the estimate rates a gain, up to [`INVEST_CHOICES`].
+/// smelters do not starve each other) does not rate a loss, best first (ties: [`Machine::tie_rank`]). The steel row
+/// waits until steel-processing is underway or near unless nothing else is open. The two best are offered, and any
+/// further one the estimate rates a gain, up to [`INVEST_CHOICES`].
 fn invest_options(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, d: &PostData<'_>) -> Vec<Machine> {
     let mut open: Vec<Machine> = Machine::ALL.into_iter().filter(|&k| batch(sim, l, cfg, k) > 0).collect();
     if open.len() <= 1 {
@@ -760,15 +736,15 @@ fn invest_options(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, d: &
             open.iter()
                 .map(|&k| {
                     let delta = invest_delta(sim, l, cfg, g, &s, &params, &before, k);
-                    (delta, build_order_rank(sim, l, cfg, k), k)
+                    (delta, k.tie_rank(), k)
                 })
                 .filter(|e| e.0 <= 0)
                 .collect()
         }
-        None => open.iter().map(|&k| (0, build_order_rank(sim, l, cfg, k), k)).collect(),
+        None => open.iter().map(|&k| (0, k.tie_rank(), k)).collect(),
     };
     if scored.is_empty() {
-        scored = open.iter().map(|&k| (0, build_order_rank(sim, l, cfg, k), k)).collect();
+        scored = open.iter().map(|&k| (0, k.tie_rank(), k)).collect();
     }
     scored.sort_unstable_by_key(|e| (e.0, e.1));
     scored.iter().enumerate().filter(|&(i, e)| i < 2 || e.0 < 0).take(INVEST_CHOICES).map(|(_, e)| e.2).collect()
@@ -1049,10 +1025,16 @@ fn assembler_load(
 /// another recipe (and red stays near the labs' pace).
 const PACK_LOAD_HORIZON: i64 = 5400;
 
+/// Coal to add to the boiler chest so steam power covers `h + 7200` ticks at its current load.
+fn top_up_goal(sim: &SimState<'_>, h: i64) -> i64 {
+    let power = factory(sim).power.as_ref().unwrap();
+    (((h + 7200) as f64 * power.load_kw / 60. - power.power_margin_kj()) / COAL_KJ_LO).ceil().max(0.) as i64
+}
+
 /// Crafts assembler `c` can still take: its input room, and for non-engine assemblers at most [`PACK_LOAD_HORIZON`]
 /// of unfinished work so they finish soon after an unlock that calls for another recipe.
 fn load_room(c: &Crafter<'_>, tick: i64) -> i64 {
-    let room = service_room(c, tick);
+    let room = c.max_load(tick);
     if c.recipe.is_some_and(|r| r != ENGINE) && c.craft_ticks > 0 {
         room.min((PACK_LOAD_HORIZON / c.craft_ticks + 1 - (c.loaded - c.done(tick))).max(0))
     } else {
@@ -1469,8 +1451,7 @@ pub(super) fn execute<'a>(
         sim_bail!("Split 2 runs from the post-power handoff until the locomotive is placed");
     }
     if !sim.cfg.runner_bounds {
-        // Like micro Split 1, Split 2 lets drills run dry and plans walks on estimates. A handoff from the macro
-        // opening (which runs without these bounds) turns them on at its first action, in search and exact replay alike.
+        // Split 2 lets drills run dry and plans walks on estimates; ensure runner bounds are active in search and exact replay.
         sim.cfg.runner_bounds = true;
         sim.cfg.pad_estimated_walks = true;
     }
@@ -1494,13 +1475,13 @@ pub(super) fn execute<'a>(
             if c == KIT {
                 craft_aligned(sim, "inserter", 2 * count, &note!(sim, "Craft {} inserters for green science", 2 * count), exact)?;
                 craft_aligned(sim, "transport-belt", count, &note!(sim, "Craft {} belts for green science", 2 * count), exact)?;
-                next.kits_queued += 2 * count;
+                next.post.kits_queued += 2 * count;
             } else {
                 let item = CRAFTS[c];
                 craft_aligned(sim, item, count, &note!(sim, "Craft {count} {item}"), exact)?;
                 match c {
-                    GEAR => next.red_gears_queued += count,
-                    HAND_RED => next.red_hand += count,
+                    GEAR => next.post.red_gears_queued += count,
+                    HAND_RED => next.post.red_hand += count,
                     _ => {}
                 }
             }
@@ -1956,7 +1937,7 @@ fn legal(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'
     }
     let fresh = fresh_recipe_actions(sim, l, cfg, d, &demand);
     if !fresh.is_empty() {
-        // An idle assembler gets its recipe before anything else, as the legacy roles did on placement.
+        // An idle assembler gets its recipe immediately on placement.
         return fresh;
     }
     // With nothing planned, plan the next investment before anything else.
@@ -2333,7 +2314,7 @@ fn remaining_build_items(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfi
     let labs_left = cfg.labs.saturating_sub(labs(sim) as usize);
     let poles = (0..l.cells.len())
         .flat_map(|i| l.link_poles[i].iter().chain(&l.cells[i].poles))
-        .filter(|p| !super::service::pole_built(sim, p.position))
+        .filter(|p| !pole_built(sim, p.position))
         .count();
     [(smelters + loops) as i64, (smelters + steel) as i64, poles as i64, ams as i64, labs_left as i64]
 }
@@ -2345,11 +2326,11 @@ fn setup_ticks(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig) -> i64 
         .map(|k| {
             let left = capacity(l, cfg, k).saturating_sub(placed(sim, k)) as i64;
             let (unit, per) = match k {
-                Machine::Lab => (super::build_cost(Build::Labs(1), l).2, PAD_BATCH),
-                Machine::Assembler => (super::build_cost(Build::Red(1), l).2, PAD_BATCH),
-                Machine::Iron | Machine::Copper => (super::build_cost(Build::Iron(1), l).2, SMELTER_BATCH),
-                Machine::CoalLoop => (super::build_cost(Build::Loop, l).2, 1),
-                Machine::SteelRow => (super::build_cost(Build::SteelRow, l).2, 1),
+                Machine::Lab => (1330, PAD_BATCH),
+                Machine::Assembler => (419, PAD_BATCH),
+                Machine::Iron | Machine::Copper => (276, SMELTER_BATCH),
+                Machine::CoalLoop => (245 * 4, 1),
+                Machine::SteelRow => (31 * l.steel_row.furnaces.len() as i64, 1),
             };
             left * unit + (left + per as i64 - 1) / per as i64 * BUILD_SETUP
         })
@@ -2719,7 +2700,7 @@ fn post_key(sim: &SimState<'_>, st: &Progress) -> PostKey {
         assemblers: assembler_multiset(sim),
         loops: sim.coal_loops_built() as u8,
         stages: [st.steel, st.engines, u8::from(st.loco_kit), u8::from(st.done)],
-        research: [delivered[0] / 20, delivered[1] / 20, st.kits_queued / 30],
+        research: [delivered[0] / 20, delivered[1] / 20, st.post.kits_queued / 30],
         pos: ((sim.pos.x * 100.0).round() as i64, (sim.pos.y * 100.0).round() as i64),
     }
 }
@@ -2754,7 +2735,7 @@ fn post_dominance(sim: &SimState<'_>, st: &Progress) -> PostDominance {
     if let Some(power) = f.power.as_ref() {
         v.push(power.power_margin_kj() as i64);
     }
-    v.extend([st.kits_queued, st.red_gears_queued, st.red_hand]);
+    v.extend([st.post.kits_queued, st.post.red_gears_queued, st.post.red_hand]);
     PostDominance(v)
 }
 
@@ -2777,8 +2758,8 @@ impl<'p> MicroDomain for GotlapSplit2<'p> {
         layout: &'a PostLayout<'p>,
         cfg: &GotlapConfig,
     ) -> SimResult<Progress> {
-        let mut next = execute(sim, state, *action, &layout.base, cfg, Some(&layout.data))?;
-        super::finish_task(sim, &mut next);
+        let next = execute(sim, state, *action, &layout.base, cfg, Some(&layout.data))?;
+        super::finish_task(sim);
         // Exact routing shifts timings slightly, so keep inventory slots spare for the replay.
         if let Some(limit) = sim.cfg.slot_limit
             && sim.slots_with_pending() > limit - SLOT_MARGIN
