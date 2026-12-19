@@ -1,4 +1,4 @@
-//! Steel Axe% on the micro-action engine (`docs/macro-micro-planner.md`, Sections 3-7).
+//! Steel Axe% on the micro-action engine (`src/micro.rs`).
 //!
 //! Two [`MicroDomain`]s share one vocabulary of [`SteelAxeMicroAction`]s built only from non-blocking [`SimState`]
 //! operations: every action may walk, mine, or take a 1-tick dispatch, but items it builds or puts must be held or

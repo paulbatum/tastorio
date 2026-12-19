@@ -1,7 +1,7 @@
 //! Goal-agnostic time-bucketed Pareto micro-action search engine.
 //!
-//! A goal implements [`MicroDomain`] over non-blocking micro actions executed directly on a cloneable [`SimState`]
-//! (see `docs/macro-micro-planner.md`). The engine owns the search machinery shared by every goal:
+//! A goal implements [`MicroDomain`] over non-blocking micro actions executed directly on a cloneable [`SimState`].
+//! The engine owns the search machinery shared by every goal:
 //!
 //! - [`time_beam_search`]: a beam whose layers are game-time buckets rather than action depths, so a 1-tick craft
 //!   and a 1,450-tick mine compete fairly and states reached at different depths merge. Each structural key keeps a
