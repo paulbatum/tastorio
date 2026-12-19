@@ -493,9 +493,13 @@ fn wood_needed(sim: &SimState<'_>, l: &GotlapLayout) -> i64 {
     chests + ((all_poles_left(sim, l) - stock(sim, "small-electric-pole")).max(0) + 1) / 2
 }
 
-/// Stone the post-power search needs in hand (its expansions would otherwise camp at the stone drills): the remaining
-/// smelter pairs, the steel row and later coal loops.
+/// Stone the post-power search needs in hand when the layout has no stone drills (when stone drills are in the layout,
+/// Split 1 builds them and Split 2 harvests them on demand): the remaining smelter pairs, the steel row and later coal
+/// loops.
 fn later_stone(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig) -> i64 {
+    if !l.stone_slots.is_empty() {
+        return 0;
+    }
     6 + (10 * (cfg.iron.saturating_sub(sim.iron_smelters.len()) + cfg.copper.saturating_sub(sim.copper_smelters.len()))
         + 5 * (cfg.steel_furnaces + l.coal_loops[1..].iter().map(|c| c.drills.len()).sum::<usize>())) as i64
 }
@@ -545,7 +549,11 @@ fn handoff_ready(sim: &SimState<'_>, l: Ctx<'_, '_>, st: &Progress, cfg: &Gotlap
         && sim.iron_smelters.len() >= l.d.iron_min(st)
         && sim.copper_smelters.len() >= l.d.copper_target
         && sim.iron_smelters.iter().chain(&sim.copper_smelters).all(|sm| sm.has_drill)
-        && sim.inv.get("stone") >= later_stone(sim, &l, cfg)
+        && if l.stone_slots.is_empty() {
+            sim.inv.get("stone") >= later_stone(sim, &l, cfg)
+        } else {
+            !sim.stone_drills.is_empty()
+        }
         && sim.inv.get("wood") >= wood_needed(sim, &l)
         && stock(sim, RED) >= RED_PACKS
 }
@@ -1145,9 +1153,11 @@ fn h_split1(sim: &SimState<'_>, st: &Progress, l: Ctx<'_, '_>, cfg: &GotlapConfi
     let coal_rate = if rocks_left { 20 } else { MINE_ORE_TICKS };
     let fuel_debt = coal_needed(sim, &l).max(0) * coal_rate;
     let power_coal = if st.micro.power_built { 0 } else { BOILER_COAL + INSERTER_COAL + MIN_CHEST_COAL };
+    let stone_coal = if !l.stone_slots.is_empty() && sim.stone_drills.is_empty() { 4 * l.stone_slots.len() as i64 } else { 0 };
     let loop_drills = l.coal_loops[0].drills.len().max(1) as i64;
-    let t_coal = (power_coal - sim.inv.get("coal")).max(0) * 300 / loop_drills;
-    let stone_char = stone_ticks(sim, l, st, cfg);
+    let t_coal = (power_coal + stone_coal - sim.inv.get("coal")).max(0) * 300 / loop_drills;
+    let stone_char = stone_ticks(sim, l, st, cfg)
+        + if !l.stone_slots.is_empty() && sim.stone_drills.is_empty() { 400 } else { 0 };
     let wood_char = if sim.inv.get("wood") < wood_needed(sim, &l) { 300 } else { 0 };
 
     (t_iron.max(t_copper) as i64).max(t_craft).max(stone_char + wood_char).max(t_coal) + fuel_debt

@@ -547,11 +547,17 @@ fn fresh_pads_are_ranked_without_the_other_idle_pads() {
         s.machines[e[0]].recipe = Some(d.assembler_recipes[k]);
         let crafters = &factory(&sim).crafters;
         let mut j = 0;
+        let mut at = 0;
         s.machines.retain(|_| {
+            let keep = keep_idle || j == e[0] || !idle_assembler(&crafters[j], &demand);
+            if keep && j < e[0] {
+                at += 1;
+            }
             j += 1;
-            keep_idle || j - 1 == e[0] || !idle_assembler(&crafters[j - 1], &demand)
+            keep
         });
-        flow_score(&h_flow(g, &s, &rank_params()))
+        let params = FlowParams { pin_machine: Some(at), ..rank_params() };
+        flow_score(&h_flow(g, &s, &params))
     };
     assert_eq!(ranked.len(), candidates.len());
     for &(got, k) in &ranked {
@@ -658,4 +664,39 @@ fn locomotive_steel_is_released_near_the_end_of_research() {
     assert!(research_left(&sim, l, &cfg) > steel_finish(&sim, l) + STEEL_RELEASE_LEAD);
     sim.factory.as_mut().unwrap().research.as_mut().unwrap().delivered = [RED_TOTAL, GREEN_TOTAL];
     assert!(steel_release_due(&sim, l, &cfg), "{} {}", research_left(&sim, l, &cfg), steel_finish(&sim, l));
+}
+
+#[test]
+fn steel_loads_spread_initial_goal_across_all_furnaces() {
+    let Some((mut sim, st, l, cfg, _)) = powered() else { return };
+    sim.inv.set("stone-furnace", 20);
+    sim.inv.set("iron-plate", 200);
+    sim.inv.set("coal", 40);
+    let st = execute(&mut sim, &st, GotlapPostAction::Invest { kind: Machine::SteelRow }, l, &cfg, None).unwrap();
+    let _ = execute(&mut sim, &st, GotlapPostAction::PlaceMachine { kind: Machine::SteelRow }, l, &cfg, None).unwrap();
+    let tick = sim.tick;
+    let r = sim.factory.as_mut().unwrap().research.as_mut().unwrap();
+    for (i, t) in r.techs.iter().enumerate() {
+        if t.name == "steel-processing" || t.name == "engine" {
+            r.done[i] = Some(tick);
+        }
+    }
+    let loads = steel_loads(&sim, false);
+    let n = l.steel_row.furnaces.len();
+    assert_eq!(loads.len(), n, "initial 20 steel should use every furnace in parallel: {loads:?}");
+    let total: i64 = loads.iter().map(|e| e.1).sum();
+    assert_eq!(total, ENGINES);
+    let max = loads.iter().map(|e| e.1).max().unwrap();
+    let min = loads.iter().map(|e| e.1).min().unwrap();
+    assert!(max - min <= 1, "initial steel should be balanced across furnaces: {loads:?}");
+}
+
+#[test]
+fn loading_labs_does_not_increase_research_left() {
+    let Some((mut sim, _, l, cfg, _)) = powered() else { return };
+    sim.inv.add(RED, 20);
+    let before = research_left(&sim, l, &cfg);
+    load_labs(&mut sim, l).unwrap();
+    let after = research_left(&sim, l, &cfg);
+    assert!(after <= before, "loading labs should not penalize research_left: before={before} after={after}");
 }

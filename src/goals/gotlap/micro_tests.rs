@@ -209,3 +209,38 @@ fn macro_handoff_hands_the_macro_opening_to_split2() {
     assert!(first.iter().any(|a| post_micro::GotlapSplit2::execute_action(&mut search, &st, a, &pl, &f.cfg).is_ok()), "{first:?}");
     assert!(search.cfg.runner_bounds && search.cfg.pad_estimated_walks);
 }
+
+#[test]
+fn handoff_ready_accepts_running_stone_drills_without_hoarding_later_stone() {
+    let Some(f) = fixture() else { return };
+    if f.layout.base.stone_slots.is_empty() {
+        return;
+    }
+    let mut sim = init_sim(&f.layout.base, &f.cfg, f.p, false, true);
+    let l = &f.layout.base;
+    sim.inv.add("coal", 200);
+    sim.inv.add("wood", 200);
+    sim.inv.add("stone", 0);
+    sim.inv.add(RED, RED_PACKS);
+    sim.coal_state = Some(CoalLoopState { coal_loop: &l.coal_loops[0], start_tick: 0, taken: vec![0; l.coal_loops[0].drills.len()] });
+    sim.inv.add("burner-mining-drill", 20);
+    sim.inv.add("stone-furnace", 20);
+    for i in 0..f.layout.data.iron_target {
+        sim.place_smelter(&l.iron_slots[i], Metal::Iron, 3, "iron", "coal").unwrap();
+    }
+    for i in 0..f.layout.data.copper_target {
+        sim.place_smelter(&l.copper_slots[i], Metal::Copper, 3, "copper", "coal").unwrap();
+    }
+    let mut st = Progress::default();
+    st.micro.power_built = true;
+    st.micro.wired = true;
+    st.micro.labs_placed = true;
+    // Without stone drills built, handoff is not ready when stone_slots is non-empty.
+    assert!(!handoff_ready(&sim, f.layout.ctx(), &st, &f.cfg));
+    // Once stone drills are built, handoff is ready even with 0 stone in hand (Split 2 harvests them on demand).
+    for s in &l.stone_slots {
+        sim.stone_drills.push(StoneDrillState::new(s.drill, s.furnace, s.stand, 0, 6000));
+    }
+    assert_eq!(later_stone(&sim, l, &f.cfg), 0);
+    assert!(handoff_ready(&sim, f.layout.ctx(), &st, &f.cfg));
+}

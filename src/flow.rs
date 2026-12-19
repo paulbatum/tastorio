@@ -121,8 +121,9 @@ pub struct FlowGraph<'p> {
     pack_recipe: Vec<bool>,
     /// Locked machine recipes whose unlock re-plans the machines of their kind: lab packs and machine-only recipes.
     replan: Vec<RecipeId>,
-    /// Hand ticks to make the items of one more plate source ([`FlowGoal::source`]) from raw materials.
+    /// Hand ticks and raw items to make one more plate source ([`FlowGoal::source`]) from raw materials.
     source_ticks: i64,
+    source_raw: Vec<(ItemId, i64)>,
 }
 
 fn entity_categories(p: &Prototypes, entity: &str) -> Vec<String> {
@@ -371,6 +372,7 @@ impl<'p> FlowGraph<'p> {
             pack_recipe: Vec::new(),
             replan: Vec::new(),
             source_ticks: 0,
+            source_raw: Vec::new(),
         };
         let mut packs: Vec<ItemId> = graph.techs.iter().flat_map(|t| t.packs.iter().map(|p| p.0)).collect();
         packs.sort_unstable();
@@ -401,11 +403,23 @@ impl<'p> FlowGraph<'p> {
             costs[id as usize] = Some(graph.unit_cost(id));
         }
         graph.build_cost = costs;
-        graph.source_ticks = goal
-            .source
-            .iter()
-            .map(|&i| graph.item(i).and_then(|i| graph.build_cost(i)).map(|c| c.hand_ticks).ok_or_else(|| anyhow!("{i} is not an investment")))
-            .sum::<Result<i64>>()?;
+        let mut source_ticks = 0;
+        let mut source_raw: Vec<(ItemId, i64)> = Vec::new();
+        for &name in goal.source {
+            let cost = graph
+                .item(name)
+                .and_then(|i| graph.build_cost(i))
+                .ok_or_else(|| anyhow!("{name} is not an investment"))?;
+            source_ticks += cost.hand_ticks;
+            for &(raw, n) in &cost.raw {
+                match source_raw.iter_mut().find(|e| e.0 == raw) {
+                    Some(e) => e.1 += n,
+                    None => source_raw.push((raw, n)),
+                }
+            }
+        }
+        graph.source_ticks = source_ticks;
+        graph.source_raw = source_raw;
         Ok(graph)
     }
 
@@ -723,6 +737,9 @@ pub struct FlowParams {
     /// Share of its time the hand gives to science packs (machines make them; the hand mostly builds and makes
     /// intermediates): research stays finite with no pack machine, and each one visibly speeds it up.
     pub hand_pack_share: f64,
+    /// Installed machine index held dedicated to its recipe until the next replan unlock (preventing short-demand
+    /// recipes from gaming recipe ranking by graduating early into the flexible pool).
+    pub pin_machine: Option<usize>,
 }
 
 impl Default for FlowParams {
@@ -738,6 +755,7 @@ impl Default for FlowParams {
             refuel_overhead: 600,
             smelter_setup: 1800,
             hand_pack_share: 0.25,
+            pin_machine: None,
         }
     }
 }
@@ -918,6 +936,8 @@ struct Ded {
     free: i64,
     /// Runs per tick.
     rate: f64,
+    /// Held dedicated to its recipe until the next replan unlock (does not join the pool early when its runs end).
+    pinned: bool,
 }
 
 /// Installed machines, classified once per [`h_flow`] call.
@@ -934,7 +954,7 @@ impl Installed {
         let now = s.tick;
         let nk = g.kinds.len();
         let mut out = Self { ded: Vec::new(), idle: vec![Vec::new(); nk], count: vec![0; nk] };
-        for m in &s.machines {
+        for (idx, m) in s.machines.iter().enumerate() {
             out.count[m.kind as usize] += 1;
             match m.recipe {
                 Some(r) if d.runs[r as usize] > 0.0 => out.ded.push(Ded {
@@ -942,6 +962,7 @@ impl Installed {
                     recipe: r,
                     free: m.free.max(now),
                     rate: p.machine_utilization / g.machine_ticks(r, m.kind, p),
+                    pinned: p.pin_machine == Some(idx),
                 }),
                 _ => out.idle[m.kind as usize].push(m.free.max(now) + p.recipe_setup),
             }
@@ -1043,7 +1064,8 @@ impl PackMakers {
             if !kind[m.kind as usize] {
                 continue;
             }
-            shared.push(Share { start: finish[j].max(m.free).saturating_add(p.recipe_setup), rate: h(m.kind), kind: m.kind });
+            let join_at = if m.pinned { now + INFEASIBLE } else { finish[j].max(m.free).saturating_add(p.recipe_setup) };
+            shared.push(Share { start: join_at, rate: h(m.kind), kind: m.kind });
             let rec = &g.recipes[m.recipe as usize];
             let slot = g.is_pack(m.recipe).then(|| g.pack_index[rec.product as usize].unwrap() as usize);
             let made = slot.map(|k| {
@@ -1437,8 +1459,10 @@ pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate 
             })
             .collect();
 
-        // Sources the estimate builds into free supply slots are paid for (in hand time) like its own machines.
-        let supply: Vec<i64> = s
+        // Sources the estimate builds into free supply slots are paid for (in hand time and raw materials) like its own
+        // machines.
+        let mut built_sources = 0i64;
+        let mut supply: Vec<i64> = s
             .supply
             .iter()
             .zip(&mut supply_hint)
@@ -1446,10 +1470,30 @@ pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate 
                 let need = d.raw[sup.item as usize] + raw_extra.iter().filter(|e| e.0 == sup.item).map(|e| e.1).sum::<i64>();
                 let (done, built) = supply_done(p, sup, need, now, *hint);
                 *hint = done;
-                extra_hand += (built * g.source_ticks) as f64;
+                built_sources += built;
                 done - now
             })
             .collect();
+        if built_sources > 0 && !g.source_raw.is_empty() {
+            let mut total_built = 0i64;
+            supply = s
+                .supply
+                .iter()
+                .zip(&mut supply_hint)
+                .map(|(sup, hint)| {
+                    let src_raw: i64 = g.source_raw.iter().filter(|e| e.0 == sup.item).map(|e| e.1 * built_sources).sum();
+                    let need = d.raw[sup.item as usize]
+                        + raw_extra.iter().filter(|e| e.0 == sup.item).map(|e| e.1).sum::<i64>()
+                        + src_raw;
+                    let (done, built) = supply_done(p, sup, need, now, *hint);
+                    *hint = done;
+                    total_built += built;
+                    done - now
+                })
+                .collect();
+            built_sources = total_built;
+        }
+        extra_hand += (built_sources * g.source_ticks) as f64;
 
         // The hand turns to science packs only after the estimate's own builds, as after real ones.
         let hand_at = hand_start + extra_hand.round() as i64;
@@ -1483,8 +1527,8 @@ pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate 
         for (j, m) in inst.ded.iter().enumerate() {
             let r = m.recipe as usize;
             let mut stop = finish[j];
-            let mut join = stop.max(starts[j]);
-            if g.pack_recipe[r] {
+            let mut join = if m.pinned { never } else { stop.max(starts[j]) };
+            if !m.pinned && g.pack_recipe[r] {
                 let k = g.pack_index[g.recipes[r].product as usize].unwrap() as usize;
                 let first = inst.ded.iter().zip(&starts).filter(|(e, _)| e.recipe == m.recipe).map(|(_, &st)| st).min().unwrap_or(starts[j]);
                 let paced = first.saturating_add((d.runs[r] * g.recipes[r].per_run * research_out.pace[k]).ceil() as i64);
@@ -1584,27 +1628,36 @@ pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate 
         }
     };
 
-    // Coordinate descent over optional machines per kind, then labs.
+    // Coordinate descent over optional machines per kind and labs (repeating if labs unblock more machines).
     let mut opt = vec![0u16; nk];
-    let mut best = eval(&opt, 0);
-    for k in 0..nk {
-        for n in 1..=max_k[k] {
-            opt[k] = n;
-            let e = eval(&opt, 0);
+    let mut labs = 0u16;
+    let mut best = eval(&opt, labs);
+    loop {
+        let prev_total = best.total;
+        for k in 0..nk {
+            let start = opt[k] + 1;
+            for n in start..=max_k[k] {
+                opt[k] = n;
+                let e = eval(&opt, labs);
+                if e.total < best.total {
+                    best = e;
+                } else {
+                    opt[k] = best.optional_machines[k];
+                    break;
+                }
+            }
+        }
+        let prev_labs = labs;
+        for l in (labs + 1)..=max_l {
+            let e = eval(&opt, l);
             if e.total < best.total {
                 best = e;
+                labs = l;
             } else {
-                opt[k] = best.optional_machines[k];
                 break;
             }
         }
-    }
-    let opt = best.optional_machines.clone();
-    for l in 1..=max_l {
-        let e = eval(&opt, l);
-        if e.total < best.total {
-            best = e;
-        } else {
+        if labs == prev_labs || best.total >= prev_total {
             break;
         }
     }

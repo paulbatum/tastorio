@@ -750,6 +750,49 @@ fn free_supply_slots_are_paid_for() {
     assert!(after.crafting > before.crafting, "{after:?} vs {before:?}");
 }
 
+#[test]
+fn free_supply_slots_charge_raw_materials_with_optional_builds() {
+    let Some((_, g)) = graph() else { return };
+    let p = FlowParams { max_optional: 16, ..FlowParams::default() };
+    let iron = id(&g, "iron-plate");
+    let smelter = Investment::Smelter { item: iron, drill: g.item("burner-mining-drill"), furnace: g.item("stone-furnace") };
+    let mut s = crafting_state(&g, &[("iron-gear-wheel", 2000)]);
+    s.supply.push(FlowSupply { item: iron, stored: 0, sources: vec![(s.tick, i64::MAX / 4); 6], free_slots: 8 });
+    let before = h_flow(&g, &s, &p);
+    let after = h_flow_after(&g, &s, &p, smelter).unwrap();
+    // Auto-built smelters in `before` pay their iron-plate build cost too, so building a real smelter lowers supply.
+    assert!(after.supply[0] < before.supply[0], "{after:?} vs {before:?}");
+}
+
+#[test]
+fn pin_machine_keeps_short_recipe_from_outscoring_science_packs() {
+    let Some((_, g)) = graph() else { return };
+    let am = g.kind("assembling-machine-1").unwrap();
+    let mut s = FlowState::new(&g, 35_000);
+    s.labs = 12;
+    s.machines.push(FlowMachine { kind: am, recipe: None, free: 35_000, loaded: 0 });
+    let pipe = g.recipe("pipe").unwrap();
+    let red = g.recipe("automation-science-pack").unwrap();
+    let p = FlowParams { max_optional: 0, pin_machine: Some(0), ..FlowParams::default() };
+    let e_pipe = h_flow_after(&g, &s, &p, Investment::SetRecipe { machine: 0, recipe: pipe }).unwrap();
+    let e_red = h_flow_after(&g, &s, &p, Investment::SetRecipe { machine: 0, recipe: red }).unwrap();
+    assert!(e_red.research < e_pipe.research, "pinned pipe should not release into science pool: red={e_red:?} pipe={e_pipe:?}");
+}
+
+#[test]
+fn h_flow_coordinate_descent_couples_optional_machines_and_labs() {
+    let Some((_, g)) = graph() else { return };
+    let am = g.kind("assembling-machine-1").unwrap();
+    let furnace = g.kind("stone-furnace").unwrap();
+    let mut s = FlowState::new(&g, 35_000);
+    s.labs = 2;
+    s.lab_slots = 10;
+    s.free_slots[am as usize] = 12;
+    s.free_slots[furnace as usize] = 6;
+    let coupled = h_flow(&g, &s, &FlowParams { max_optional: 16, ..FlowParams::default() });
+    assert!(coupled.optional_machines[am as usize] >= 4 && coupled.optional_labs >= 4, "descent should couple machines and labs: {coupled:?}");
+}
+
 /// Smallest `t` in `[lo, hi]` with monotone `ok(t)`, or None: a galloping bisection, as a reference.
 fn first_ok(lo: i64, hi: i64, mut ok: impl FnMut(i64) -> bool) -> Option<i64> {
     if ok(lo) {
