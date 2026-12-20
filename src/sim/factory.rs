@@ -262,7 +262,7 @@ impl<'a> SimState<'a> {
         if !machine.electric {
             sim_bail!("cannot set a furnace recipe");
         }
-        if self.unlock_tick(recipe).is_none_or(|t| t > self.tick) {
+        if self.unlock_tick(recipe).is_none_or(|t| t > self.reach_tick(machine.pos)) {
             sim_bail!("machine recipe {recipe} is locked");
         }
         if machine.recipe == Some(recipe) {
@@ -281,7 +281,7 @@ impl<'a> SimState<'a> {
     pub fn load_crafter(&mut self, idx: usize, crafts: i64, comment: &str) -> SimResult<()> {
         let machine = self.crafter(idx)?;
         let Some(recipe) = machine.recipe else { sim_bail!("crafter {idx} has no recipe") };
-        if !machine.electric && self.unlock_tick(recipe).is_none_or(|t| t > self.tick) {
+        if !machine.electric && self.unlock_tick(recipe).is_none_or(|t| t > self.reach_tick(machine.pos)) {
             sim_bail!("{recipe} is locked");
         }
         if crafts < 0 || crafts > machine.max_load(self.tick) {

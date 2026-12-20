@@ -621,8 +621,9 @@ fn exact_placements_wait_for_queued_build_items() {
     let mut search = sim.clone_with(Some(false));
     search.fast_routing = true;
     assert!(ready_by_reach(&mut search, &needs, pos).is_err());
+    let expected = late.0 + sim.queue_lag();
     ready_by_reach(&mut sim, &needs, pos).unwrap();
-    assert_eq!(sim.tick, late.0);
+    assert_eq!(sim.tick, expected);
 }
 
 #[test]
@@ -640,10 +641,18 @@ fn locomotive_steel_is_released_near_the_end_of_research() {
     let steel = |sim: &SimState<'_>| h_split2_terms(sim, &st, l, &d, &cfg).0[8];
     let rows = l.steel_row.furnaces.len() as i64;
     assert!(steel(&sim) >= STEEL_TOTAL * STEEL_TICKS / rows, "{}", steel(&sim));
-    // With the whole research still ahead, the release is not due; it is once the labs' remaining work is short.
+    // With the whole research still ahead, the release is not due; it is once railway is funded and near completion.
     assert!(!steel_release_due(&sim, l, &cfg));
     assert!(research_left(&sim, l, &cfg) > steel_finish(&sim, l) + STEEL_RELEASE_LEAD);
-    sim.factory.as_mut().unwrap().research.as_mut().unwrap().delivered = [RED_TOTAL, GREEN_TOTAL];
+    let tick = sim.tick;
+    let r = sim.factory.as_mut().unwrap().research.as_mut().unwrap();
+    r.delivered = [RED_TOTAL, GREEN_TOTAL];
+    // Unfunded railway (predict_done == None) must not collapse research_left to 0.
+    assert!(research_left(&sim, l, &cfg) > 0);
+    let r = sim.factory.as_mut().unwrap().research.as_mut().unwrap();
+    if let Some(last) = r.done.last_mut() {
+        *last = Some(tick + 1000);
+    }
     assert!(steel_release_due(&sim, l, &cfg), "{} {}", research_left(&sim, l, &cfg), steel_finish(&sim, l));
 }
 
@@ -680,4 +689,61 @@ fn loading_labs_does_not_increase_research_left() {
     load_labs(&mut sim, l).unwrap();
     let after = research_left(&sim, l, &cfg);
     assert!(after <= before, "loading labs should not penalize research_left: before={before} after={after}");
+}
+
+#[test]
+fn steel_row_invest_delta_works_before_steel_unlocks() {
+    let Some((sim, _, l, cfg, p)) = powered() else { return };
+    let d = PostData::new(p);
+    let g = d.flow.as_ref().unwrap();
+    assert!(!unlocked_by(&sim, "steel-plate", sim.tick));
+    let mut s = flow_state(&sim, l, &cfg, g);
+    // Once enough labs and assemblers exist that single-furnace steel would bottleneck the critical path,
+    // building the 6-furnace steel row before steel-processing unlocks must lower h_flow (not silently return 0).
+    let am = g.kind("assembling-machine-1").unwrap();
+    s.labs = 10;
+    s.lab_slots = 0;
+    for _ in 0..10 {
+        s.machines.push(crate::flow::FlowMachine { kind: am, recipe: None, free: s.tick, loaded: 0 });
+    }
+    s.free_slots[am as usize] = 0;
+    for tech in ["automation", GREEN, "logistics", "logistics-2"] {
+        if let Some(t) = g.tech(tech) {
+            s.tech_units[t as usize] = 0.0;
+        }
+    }
+    for pack in [RED, GREEN] {
+        if let Some(i) = g.item(pack) {
+            s.stock[i as usize] = 1000;
+        }
+    }
+    for sup in &mut s.supply {
+        sup.stored += 20_000;
+    }
+    let params = FlowParams { max_optional: 0, ..Default::default() };
+    let before = h_flow(g, &s, &params);
+    let delta = invest_delta(&sim, l, &cfg, g, &s, &params, &before, Machine::SteelRow);
+    assert!(delta < -5000, "building the 6-furnace steel row before unlock should strongly lower h_flow, got {delta}");
+}
+
+#[test]
+fn post_dominance_protects_cables_locomotive_and_uncollected_output() {
+    let Some((mut a, st, l, cfg, _)) = powered() else { return };
+    place_assemblers(&mut a, &st, l, &cfg);
+    let e = electric(&a)[0];
+    a.set_crafter_recipe(e, RED, "test").unwrap();
+    let mut b = a.clone();
+    // Holding a locomotive or copper cables cannot be dominated by holding 0.
+    b.inv.set("locomotive", 1);
+    assert!(!GotlapSplit2::dominates(&post_dominance(&a, &st), &post_dominance(&b, &st)));
+    let mut c = a.clone();
+    c.inv.set("copper-cable", 20);
+    assert!(!GotlapSplit2::dominates(&post_dominance(&a, &st), &post_dominance(&c, &st)));
+    // More lifetime loads with 0 uncollected output cannot dominate fewer loads with uncollected output waiting.
+    a.factory.as_mut().unwrap().crafters[e].loaded = 15;
+    a.factory.as_mut().unwrap().crafters[e].credited = 15;
+    let mut d_sim = a.clone();
+    d_sim.factory.as_mut().unwrap().crafters[e].loaded = 10;
+    d_sim.factory.as_mut().unwrap().crafters[e].credited = 0;
+    assert!(!GotlapSplit2::dominates(&post_dominance(&a, &st), &post_dominance(&d_sim, &st)));
 }

@@ -56,12 +56,16 @@ pub fn load_map_settings() -> Result<Value> {
     Ok(serde_json::from_str(&text)?)
 }
 
-/// The cached seed map `runs/corpus/seed-<seed>.json`, inspecting (and caching) the seed if it is missing.
+/// The cached seed map `runs/corpus/seed-<seed>.json`, inspecting (and caching) the seed if it is missing or lacks
+/// `crash_site_debris`.
 pub fn cached_seed_map(seed: u64, map_gen_settings: Option<&Value>) -> Result<SeedMap> {
     let cache = corpus_dir().join(format!("seed-{seed}.json"));
     if cache.exists() {
         let text = std::fs::read_to_string(&cache).with_context(|| format!("cannot read {}", cache.display()))?;
-        return serde_json::from_str(&text).with_context(|| format!("cannot parse {}", cache.display()));
+        let map: SeedMap = serde_json::from_str(&text).with_context(|| format!("cannot parse {}", cache.display()))?;
+        if map.crash_site.is_empty() || !map.crash_site_debris.is_empty() {
+            return Ok(map);
+        }
     }
     headless::inspect_seed(seed, 128, map_gen_settings, Some(&cache))
 }

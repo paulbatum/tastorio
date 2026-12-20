@@ -584,6 +584,11 @@ pub fn extract_sites_with(seed_map: &SeedMap, prototypes: &Prototypes, slots_per
             crash_walk.extend(box_tiles(at(entity.collision_box, position)));
         }
     }
+    for row in &seed_map.crash_site_debris {
+        if let Some(entity) = prototypes.entities.get(&row.name) {
+            crash_walk.extend(box_tiles(at(entity.collision_box, Point::new(row.x, row.y))));
+        }
+    }
     wrecks.sort_by(|a, b| dist(a.position, spawn).total_cmp(&dist(b.position, spawn)));
 
     let mut blocked = terrain_build;
@@ -1270,7 +1275,7 @@ mod tests {
     #[test]
     fn corpus_785026941_golden() {
         let Some((_, _, s)) = corpus(785026941) else { return };
-        assert_eq!((s.blocked.len(), s.walk_blocked.len()), (7158, 4849));
+        assert_eq!((s.blocked.len(), s.walk_blocked.len()), (7160, 4851));
         assert_eq!((s.huge_rocks.len(), s.trees.len(), s.wrecks.len()), (8, 624, 6));
         assert_eq!(s.nearest_water, Some(pt(-28.5, 36.5)));
         let iron: Vec<_> = s.iron_slots[..3].iter().map(|x| (x.drill, x.direction, x.stand)).collect();

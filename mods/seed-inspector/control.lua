@@ -55,6 +55,13 @@ local function dump()
     }
   end
 
+  local crash_site_debris = {}
+  for _, entity in pairs(surface.find_entities_filtered{area = {{-60, -60}, {60, 60}}, type = "simple-entity-with-owner"}) do
+    if string.find(entity.name, "crash-site", 1, true) then
+      crash_site_debris[#crash_site_debris + 1] = {name = entity.name, x = entity.position.x, y = entity.position.y}
+    end
+  end
+
   helpers.write_file("seed-map.json", helpers.table_to_json{
     seed = surface.map_gen_settings.seed,
     map_exchange_string = game.get_map_exchange_string(),
@@ -66,6 +73,7 @@ local function dump()
     cliffs = cliffs,
     water_tiles = water_tiles,
     crash_site = crash_site_containers,
+    crash_site_debris = crash_site_debris,
   }, false)
 end
 

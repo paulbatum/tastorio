@@ -598,7 +598,7 @@ impl FlowState {
                 s.labs = model.labs.len() as u16;
                 for (k, pack) in LAB_PACKS.iter().enumerate() {
                     if let Some(i) = g.item(pack) {
-                        s.stock[i as usize] += model.stock.iter().map(|st| (st[k] + LAB_DUR - 1) / LAB_DUR).sum::<i64>();
+                        s.stock[i as usize] += model.stock.iter().map(|st| st[k]).sum::<i64>() / LAB_DUR;
                     }
                 }
                 for (q, tech) in model.techs.iter().enumerate() {
@@ -778,10 +778,11 @@ pub struct FlowEstimate {
     pub optional_labs: u16,
 }
 
-/// Per-call demand: recipe runs and raw needs, independent of optional investments.
+/// Per-call demand: recipe runs, net raw needs, and unspent stock surplus per item.
 struct Demand {
     runs: Vec<f64>,
     raw: Vec<i64>,
+    surplus: Vec<i64>,
 }
 
 fn expand(g: &FlowGraph<'_>, s: &FlowState) -> Demand {
@@ -795,8 +796,10 @@ fn expand(g: &FlowGraph<'_>, s: &FlowState) -> Demand {
         }
     }
     let mut runs = vec![0.0; g.recipes.len()];
+    let mut surplus = vec![0i64; g.items.len()];
     for &i in &g.order {
         let need = gross[i as usize] - s.stock[i as usize];
+        surplus[i as usize] = (-need).max(0);
         gross[i as usize] = need.max(0);
         let Some(r) = g.recipe_of[i as usize] else { continue };
         if need <= 0 {
@@ -809,7 +812,7 @@ fn expand(g: &FlowGraph<'_>, s: &FlowState) -> Demand {
             gross[ing as usize] += (amount * n).ceil() as i64;
         }
     }
-    Demand { runs, raw: gross }
+    Demand { runs, raw: gross, surplus }
 }
 
 /// Runs of each recipe still needed to reach `s`'s goal and finish its research, net of its stock.
@@ -1460,14 +1463,15 @@ pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate 
             .collect();
 
         // Sources the estimate builds into free supply slots are paid for (in hand time and raw materials) like its own
-        // machines.
+        // machines, crediting any surplus raw stock left over from demand expansion.
         let mut built_sources = 0i64;
         let mut supply: Vec<i64> = s
             .supply
             .iter()
             .zip(&mut supply_hint)
             .map(|(sup, hint)| {
-                let need = d.raw[sup.item as usize] + raw_extra.iter().filter(|e| e.0 == sup.item).map(|e| e.1).sum::<i64>();
+                let extra: i64 = raw_extra.iter().filter(|e| e.0 == sup.item).map(|e| e.1).sum();
+                let need = (d.raw[sup.item as usize] + extra - d.surplus[sup.item as usize]).max(0);
                 let (done, built) = supply_done(p, sup, need, now, *hint);
                 *hint = done;
                 built_sources += built;
@@ -1482,9 +1486,8 @@ pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate 
                 .zip(&mut supply_hint)
                 .map(|(sup, hint)| {
                     let src_raw: i64 = g.source_raw.iter().filter(|e| e.0 == sup.item).map(|e| e.1 * built_sources).sum();
-                    let need = d.raw[sup.item as usize]
-                        + raw_extra.iter().filter(|e| e.0 == sup.item).map(|e| e.1).sum::<i64>()
-                        + src_raw;
+                    let extra: i64 = raw_extra.iter().filter(|e| e.0 == sup.item).map(|e| e.1).sum();
+                    let need = (d.raw[sup.item as usize] + extra + src_raw - d.surplus[sup.item as usize]).max(0);
                     let (done, built) = supply_done(p, sup, need, now, *hint);
                     *hint = done;
                     total_built += built;
@@ -1556,7 +1559,9 @@ pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate 
         let crafting = first_nonneg_near(now, never, craft_hint, |t| craft_slack(g, p, &ctx, t, &mut scratch)).unwrap_or(never);
         craft_hint = crafting;
 
-        // Machine-only recipes: on their own machines, else on the first free machine of their kind, once usable.
+        // Machine-only recipes: on their own machines, else on all free machines of a purely machine-only kind (e.g.
+        // stone furnaces smelting steel) or on the first free machine of a mixed kind (e.g. assemblers), once usable.
+        let only_kind: Vec<bool> = (0..nk).map(|k| g.recipes.iter().all(|rec| rec.machine != Some(k as KindId) || !rec.hand)).collect();
         let mut machine_only = vec![now; nk];
         let mut only_done: Vec<(RecipeId, i64)> = Vec::new();
         let mut st: Vec<i64> = Vec::new();
@@ -1565,7 +1570,11 @@ pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate 
             st.clear();
             st.extend(ded.iter().filter(|e| e.0 as usize == r).map(|e| e.1));
             if st.is_empty() {
-                st.extend(pool[k as usize].first().copied().into_iter().chain(virt[k as usize]).min().map(|first| first.max(ready[r])));
+                if only_kind[k as usize] && !pool[k as usize].is_empty() {
+                    st.extend(pool[k as usize].iter().map(|&t| t.max(ready[r])));
+                } else {
+                    st.extend(pool[k as usize].first().copied().into_iter().chain(virt[k as usize]).min().map(|first| first.max(ready[r])));
+                }
             }
             st.sort_unstable();
             let work = d.runs[r] * g.machine_ticks(r as RecipeId, k, p) / p.machine_utilization;
@@ -1628,26 +1637,34 @@ pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate 
         }
     };
 
-    // Coordinate descent over optional machines per kind and labs (repeating if labs unblock more machines).
+    // Coordinate descent over optional machines per kind and labs (repeating while a later axis unblocks an earlier one).
     let mut opt = vec![0u16; nk];
     let mut labs = 0u16;
     let mut best = eval(&opt, labs);
     loop {
         let prev_total = best.total;
+        let prev_opt = opt.clone();
+        let prev_labs = labs;
         for k in 0..nk {
             let start = opt[k] + 1;
+            let has_virt = inst.count[k] == 0 && opt[k] == 0 && s.free_slots[k] > 0;
             for n in start..=max_k[k] {
                 opt[k] = n;
                 let e = eval(&opt, labs);
                 if e.total < best.total {
                     best = e;
+                } else if has_virt && n == 1 && max_k[k] > 1 {
+                    // opt[k]=0 already includes one virtual machine, so probe n=2 past that plateau.
+                    continue;
                 } else {
                     opt[k] = best.optional_machines[k];
                     break;
                 }
             }
+            if opt[k] != best.optional_machines[k] {
+                opt[k] = best.optional_machines[k];
+            }
         }
-        let prev_labs = labs;
         for l in (labs + 1)..=max_l {
             let e = eval(&opt, l);
             if e.total < best.total {
@@ -1657,7 +1674,7 @@ pub fn h_flow(g: &FlowGraph<'_>, s: &FlowState, p: &FlowParams) -> FlowEstimate 
                 break;
             }
         }
-        if labs == prev_labs || best.total >= prev_total {
+        if best.total >= prev_total || (labs == prev_labs && opt.get(1..) == prev_opt.get(1..)) {
             break;
         }
     }

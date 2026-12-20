@@ -366,6 +366,11 @@ impl<'a> Run<'a> {
                     run.placed.push(place(entity, Point::new(row.x, row.y), None));
                 }
             }
+            for row in &map.crash_site_debris {
+                if let Some(entity) = p.entities.get(&row.name) {
+                    run.placed.push(place(entity, Point::new(row.x, row.y), None));
+                }
+            }
             run.water = map.water_tiles.iter().map(|t| (t.x, t.y)).collect();
             run.resources =
                 map.resources.iter().map(|r| ((r.x.floor() as i32, r.y.floor() as i32), r.name.clone())).collect();

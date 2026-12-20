@@ -389,6 +389,8 @@ pub struct SeedMap {
     #[serde(default, deserialize_with = "lenient_list")]
     pub crash_site: Vec<CrashSiteEntry>,
     #[serde(default, deserialize_with = "lenient_list")]
+    pub crash_site_debris: Vec<NamedPosition>,
+    #[serde(default, deserialize_with = "lenient_list")]
     pub resource_patches: Vec<ResourcePatch>,
     #[serde(default)]
     pub nearest_water: Option<NearestWater>,

@@ -14,7 +14,7 @@ Generalizing Tastorio's goal-agnostic micro search engine (`src/micro.rs`) beyon
 
 A goal is specified declaratively by its terminal requirements (items to craft/place, technologies to research, entities to build) rather than an imperative build script.
 
-- **Recursive BOM + tech graph:** Extend `BillOfMaterials` (`src/micro.rs`) with a goal-scoped graph builder over `Prototypes` (`src/prototypes.rs`) that computes:
+- **Recursive BOM + tech graph:** `FlowGraph` (`src/flow.rs`) builds a goal-scoped graph over `Prototypes` (`src/prototypes.rs`) alongside `BillOfMaterials` (`src/micro.rs`) that computes:
   - The closed set of reachable items and recipes required by the goal and its prerequisite technologies.
   - For each recipe: ingredients, product yield, nominal energy, unlock technology, and eligible crafters (character hand-craft, `stone-furnace`, `assembling-machine-1`).
   - Technology dependency DAG and science-pack bills.
@@ -33,7 +33,7 @@ Decouple physical siting from recipe assignment:
 The `MicroDomain` (`src/micro.rs`) action vocabulary is derived from the goal's BOM graph and anonymous layout pools:
 
 - **`Craft { recipe, count }`:** Zero-time non-blocking hand-craft for any unlocked hand-craftable BOM recipe, using canonical craft-before-act ordering and a horizon-bounded craft queue.
-- **`Invest { kind }` + `PlaceMachine { kind }`:** With no investment planned, `Invest` (zero-time, so replays reproduce it) picks the next kind (`Assembler`, `Lab`, `Iron`, `Copper`, `CoalLoop`, `SteelRow`) among those with capacity left whose placement `h_flow` (without the optional builds it would otherwise assume) does not rate a loss; hand-crafting then works towards it. `PlaceMachine` places its next batch of open slots once required items, poles, and fuel are ready by reach entry.
+- **`Invest { kind }` + `PlaceMachine { kind }`:** With no investment planned, `Invest` (zero-time, so replays reproduce it) picks the next kind (`Assembler`, `Lab`, `Iron`, `Copper`, `CoalLoop`, `SteelRow`) among those with capacity left whose placement `h_flow` (with full optional builds enabled so coupled machines do not starve each other, scored by `invest_flow_score`) does not rate a loss; hand-crafting then works towards it. `PlaceMachine` places its next batch of open slots once required items, poles, and fuel are ready by reach entry.
 - **`SetRecipe { machine_idx, recipe }`:** Assigns or switches an emptied or finished electric crafter (taking its output first) to any unlocked BOM recipe via `SimState::set_crafter_recipe`. This naturally allows idle assemblers (e.g., red science assemblers after red demand is met) to pivot to gears, circuits, inserters, belts, or engines without building extra machines.
 - **Targeted non-blocking servicing:** `ServiceCrafters`, `LoadLabs`, `ServiceSmelters`, `HarvestCoalLoop`, `HarvestStoneDrills`, `RefuelPower`, and `WaitNextEvent` — zero hidden waits, event-relative wait recomputation during exact replay.
 
@@ -47,7 +47,7 @@ Because anonymous assemblers in the same cell are interchangeable, treating per-
 
 ## 5. Prototype-Driven Flow Lower Bound (`h_flow`)
 
-To guide the beam across multi-minute investment horizons without hand-tuned priority rules, introduce a pure-Rust continuous flow / makespan estimator (`src/flow.rs`) evaluated inside `MicroDomain::heuristic`:
+To guide sizing, investment selection, and recipe assignment across multi-minute horizons without hand-tuned priority rules, `src/flow.rs` provides a pure-Rust continuous flow / makespan estimator (`h_flow`), while Split 2's beam heuristic (`h_split2`) combines fast pipeline lower bounds.
 
 ### Model inputs (read directly from `SimState` + `Prototypes`)
 - Remaining item and science-pack demand (subtracting held inventory, pending hand-crafts, in-flight crafter runs, and lab stocks).

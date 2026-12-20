@@ -271,11 +271,6 @@ pub fn replay_schedule(
     Ok(sim.to_plan(SPEC.goal, map_gen_settings))
 }
 
-/// Replay `result.tasks` with exact routing (no steps) to get the true simulated ticks.
-pub fn exact_replay_ticks(result: &ScheduleSearchResult, prototypes: &Prototypes) -> Option<i64> {
-    search::exact_replay_ticks(result, prototypes)
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // Plans and the benchmark runner
 // ---------------------------------------------------------------------------------------------------------------

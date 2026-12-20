@@ -127,13 +127,14 @@ pub const FLOW_GOAL: crate::flow::FlowGoal<'static> = crate::flow::FlowGoal {
 const UNLOCKS: [&str; 5] = ["assembling-machine-1", GREEN, "steel-plate", "engine-unit", "rail"];
 
 /// Items whose held + queued counts take part in Pareto dominance.
-const TRACKED: [&str; 20] = [
+const TRACKED: [&str; 22] = [
     "iron-plate",
     "copper-plate",
     "coal",
     "stone",
     "wood",
     "iron-gear-wheel",
+    "copper-cable",
     "electronic-circuit",
     "inserter",
     "transport-belt",
@@ -148,6 +149,7 @@ const TRACKED: [&str; 20] = [
     "assembling-machine-1",
     "lab",
     "rail",
+    "locomotive",
 ];
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -234,10 +236,8 @@ pub struct PostProgress {
     pub seed: u8,
     /// The planned investment: 1 + its [`Machine::ALL`] index (0: none).
     pub target: u8,
-    /// Green science kit pairs, hand-crafted red gears, and hand-crafted red packs queued in Split 2.
+    /// Green science kit pairs queued in Split 2.
     pub kits_queued: i64,
-    pub red_gears_queued: i64,
-    pub red_hand: i64,
 }
 
 /// Structural key: expansion progress, steel/engine/locomotive stages, coarse research progress, position, and the
@@ -247,7 +247,6 @@ pub struct PostKey {
     /// Placed machines per [`Machine`] kind, and the planned investment.
     build: [u8; 7],
     assemblers: Vec<(u64, u8)>,
-    loops: u8,
     stages: [u8; 4],
     research: [i64; 3],
     pos: (i64, i64),
@@ -436,7 +435,7 @@ fn engines_left(sim: &SimState<'_>) -> i64 {
 }
 
 /// Whether the locomotive's engines still wait for their assembler kit.
-fn engine_kit_phase(sim: &SimState<'_>, _l: &GotlapLayout, st: &Progress) -> bool {
+fn engine_kit_phase(sim: &SimState<'_>, st: &Progress) -> bool {
     !st.done
         && stock(sim, "locomotive") == 0
         && engines_left(sim) > 0
@@ -451,17 +450,17 @@ struct LoadReserve {
 }
 
 fn load_reserve(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, st: &Progress, d: &PostData<'_>) -> LoadReserve {
-    load_reserve_for(sim, l, st, d, &craft_runs_needed(sim, l, cfg, st))
+    load_reserve_for(sim, st, d, &craft_runs_needed(sim, l, cfg, st))
 }
 
 /// [`load_reserve`] given the [`craft_runs_needed`] already computed.
-fn load_reserve_for(sim: &SimState<'_>, l: &GotlapLayout, st: &Progress, d: &PostData<'_>, runs: &[i64; CRAFTS.len()]) -> LoadReserve {
-    LoadReserve { gears: gear_reserve(sim, l, st), plates: build_reserve(sim, d, runs) }
+fn load_reserve_for(sim: &SimState<'_>, st: &Progress, d: &PostData<'_>, runs: &[i64; CRAFTS.len()]) -> LoadReserve {
+    LoadReserve { gears: gear_reserve(sim, st), plates: build_reserve(sim, d, runs) }
 }
 
 /// Gears held back for the engine kit.
-fn gear_reserve(sim: &SimState<'_>, l: &GotlapLayout, st: &Progress) -> i64 {
-    if engine_kit_phase(sim, l, st) { engines_left(sim) } else { 0 }
+fn gear_reserve(sim: &SimState<'_>, st: &Progress) -> i64 {
+    if engine_kit_phase(sim, st) { engines_left(sim) } else { 0 }
 }
 
 fn steel_crafters<'s, 'a>(sim: &'s SimState<'a>) -> impl Iterator<Item = (usize, &'s Crafter<'a>)> + 's {
@@ -493,25 +492,46 @@ fn reach_deadline(sim: &SimState<'_>, target: Point) -> i64 {
     if sim.walk_end > sim.tick { sim.reach_tick(target).min(sim.walk_end - ARRIVAL_MARGIN) - slack } else { sim.tick }
 }
 
-/// Fail unless every `(item, count)` is held, or queued to land by the time a step aimed at `target` fires. An exact
-/// replay, whose hand queue can run behind search's, first finishes the walk and waits for the queued items.
+/// Fail unless every `(item, count)` is held (settled past queue lag), or queued to land by the time a step aimed
+/// at `target` fires. An exact replay, whose hand queue can run behind search's, first finishes the walk and waits for
+/// queued or recently landed items to settle.
 fn ready_by_reach(sim: &mut SimState<'_>, needs: &[(&str, i64)], target: Point) -> SimResult<()> {
+    let lag = sim.queue_lag();
+    let unsettled_wait = |sim: &SimState<'_>, deadline: i64| -> Option<i64> {
+        let mut wait = None;
+        for &(item, need) in needs {
+            let mut spare = sim.inv.get(item) - need;
+            let mut recent: Vec<_> = sim.landed.iter().filter(|e| e.1 == item && e.0 + lag > deadline).collect();
+            recent.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
+            for e in recent {
+                if spare >= e.2 {
+                    spare -= e.2;
+                    continue;
+                }
+                wait = Some(wait.map_or(e.0 + lag, |w: i64| w.max(e.0 + lag)));
+                break;
+            }
+        }
+        wait
+    };
     if !searching(sim) {
         let deadline = reach_deadline(sim, target);
-        let landed = needs.iter().filter_map(|&(item, need)| {
+        let pending_t = needs.iter().filter_map(|&(item, need)| {
             let mut short = need - sim.inv.get(item);
             let mut queued: Vec<(i64, i64)> = sim.pending.iter().filter(|e| e.1 == item).map(|e| (e.0, e.2)).collect();
             queued.sort_unstable();
-            (short > 0).then(|| queued.into_iter().find(|&(_, n)| { short -= n; short <= 0 }).map(|e| e.0)).flatten()
-        });
-        if let Some(t) = landed.max().filter(|&t| t > deadline) {
+            (short > 0).then(|| queued.into_iter().find(|&(_, n)| { short -= n; short <= 0 }).map(|e| e.0 + lag)).flatten()
+        }).max();
+        let wait_t = pending_t.into_iter().chain(unsettled_wait(sim, deadline)).max();
+        if let Some(t) = wait_t.filter(|&t| t > deadline) {
             sim.arrive();
             sim.wait_until(t, &note!(sim, "Wait for queued items"));
         }
     }
     let deadline = reach_deadline(sim, target);
     for &(item, need) in needs {
-        let have = sim.inv.get(item);
+        let unsettled: i64 = sim.landed.iter().filter(|e| e.1 == item && e.0 + lag > deadline).map(|e| e.2).sum();
+        let have = (sim.inv.get(item) - unsettled).max(0);
         let incoming: i64 = sim.pending.iter().filter(|e| e.1 == item && e.0 <= deadline).map(|e| e.2).sum();
         if have + incoming < need {
             sim_bail!("{need} {item} not ready by reach (have {have}, {incoming} queued in time)");
@@ -812,7 +832,7 @@ fn investment(g: &FlowGraph<'_>, kind: Machine) -> Option<crate::flow::Investmen
         Machine::Assembler => Some(Investment::Machine { kind: g.kind("assembling-machine-1")?, recipe: None }),
         Machine::Lab => Some(Investment::Lab),
         Machine::Iron | Machine::Copper => Some(Investment::Smelter { item: g.item(kind.metal()?.plate())?, drill, furnace }),
-        Machine::SteelRow => Some(Investment::Machine { kind: g.kind("stone-furnace")?, recipe: g.recipe("steel-plate") }),
+        Machine::SteelRow => Some(Investment::Machine { kind: g.kind("stone-furnace")?, recipe: None }),
         Machine::CoalLoop => None,
     }
 }
@@ -874,7 +894,7 @@ fn wanted(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, st: &Progres
     // Red science: gears for the red assemblers' room, or hand-crafted packs before any red assembler runs.
     let reds: Vec<&Crafter> = crafters_making(sim, RED).map(|(_, c)| c).collect();
     let left = red_left(sim);
-    let reserve = gear_reserve(sim, l, st);
+    let reserve = gear_reserve(sim, st);
     if !reds.is_empty() {
         let room: i64 = reds.iter().map(|c| load_room(c, tick)).sum();
         want[GEAR] = left.min(room + RED_GEAR_BUFFER).min(red_room(sim) + RED_GEAR_BUFFER);
@@ -889,7 +909,7 @@ fn wanted(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, st: &Progres
     // Green science kits (pairs), the engine kit, the locomotive's circuits, rails and the locomotive.
     let kits_left = green_left(sim);
     want[KIT] = (kits_left + 1) / 2 + stock_all(sim, "inserter").min(stock_all(sim, "transport-belt")) / 2;
-    if engine_kit_phase(sim, l, st) {
+    if engine_kit_phase(sim, st) {
         want[PIPE] = 2 * engines_left(sim);
     }
     let railway_soon = research(sim).and_then(|r| r.predict_done("railway")).is_some_and(|t| t <= tick + LOCO_LEAD);
@@ -1003,7 +1023,9 @@ fn assembler_load(
     let remaining = remaining.max(1);
     let distribute = |n: i64| (n.max(0) + remaining - 1) / remaining;
     let amount = match recipe {
-        RED => distribute((inv("copper-plate") - reserve.plates[1]).min(inv("iron-gear-wheel") - reserve.gears)).min(red_room(sim)),
+        RED => distribute((inv("copper-plate") - reserve.plates[1]).min(inv("iron-gear-wheel") - reserve.gears))
+            .min(red_room(sim))
+            .min(red_left(sim)),
         GREEN => distribute(inv("inserter").min(inv("transport-belt"))),
         ENGINE => engines_left(sim).min(inv("steel-plate")).min(inv("iron-gear-wheel")).min(inv("pipe") / 2),
         _ => {
@@ -1014,7 +1036,7 @@ fn assembler_load(
                 _ => inv(item),
             };
             let runs = c.ingredients.iter().map(|&(item, per)| avail(item) / per).min().unwrap_or(0);
-            distribute(runs).min(demand.runs(recipe))
+            distribute(runs.min(demand.runs(recipe)))
         }
     };
     let affordable = (sim.power_margin_kj() * 60. / (77.5 * c.craft_ticks as f64)).floor() as i64;
@@ -1056,12 +1078,15 @@ impl<'a> InFlight<'a> {
         Self { lag, crafts: sim.landed.iter().chain(&sim.pending).filter(|e| e.0 > since).copied().collect() }
     }
 
-    /// Wait until `crafts` loads of assembler `idx` need none of these that landed within the queue's lag.
-    fn settle(&self, sim: &mut SimState<'_>, idx: usize, crafts: i64) {
+    /// Wait until `needs` depend on no recent craft that landed within the queue's lag.
+    fn settle_needs(&self, sim: &mut SimState<'_>, needs: &[(&str, i64)]) {
         let tick = sim.tick;
         let mut until = tick;
-        for &(item, per) in &factory(sim).crafters[idx].ingredients {
-            let mut spare = sim.inv.get(item) - crafts * per;
+        for &(item, need) in needs {
+            if need <= 0 {
+                continue;
+            }
+            let mut spare = sim.inv.get(item) - need;
             let landed = |e: &&(i64, &str, i64)| e.1 == item && e.0 <= tick && e.0 > tick - self.lag;
             let mut recent: Vec<_> = self.crafts.iter().filter(landed).collect();
             recent.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
@@ -1078,6 +1103,12 @@ impl<'a> InFlight<'a> {
         if until > tick {
             sim.wait_until(until, "Wait for queued crafts to settle");
         }
+    }
+
+    /// Wait until `crafts` loads of assembler `idx` need none of these that landed within the queue's lag.
+    fn settle(&self, sim: &mut SimState<'_>, idx: usize, crafts: i64) {
+        let needs: Vec<(&str, i64)> = factory(sim).crafters[idx].ingredients.iter().map(|&(item, per)| (item, crafts * per)).collect();
+        self.settle_needs(sim, &needs);
     }
 }
 
@@ -1247,13 +1278,14 @@ fn steel_loads(sim: &SimState<'_>, all: bool) -> Vec<(usize, i64, i64)> {
     let mut room = goal - steel_loaded(sim);
     let mut out = Vec::new();
     for (k, &(i, c)) in row.iter().enumerate() {
+        let at = sim.reach_tick(c.pos).max(tick);
         let per = (goal / n as i64 + i64::from((k as i64) < goal % n as i64)).min(steel_target(n, k));
-        let want = (per - c.loaded).min(c.max_load(tick)).min(iron / 5).min(room);
+        let want = (per - c.loaded).min(c.max_load(at)).min(iron / 5).min(room);
         if want <= 0 {
             continue;
         }
-        let end = c.run_end.max(tick + 10) + want * c.craft_ticks + 30;
-        let fuel_until = c.fuel_until.unwrap_or(0).max(tick);
+        let end = c.run_end.max(at + 10) + want * c.craft_ticks + 30;
+        let fuel_until = c.fuel_until.unwrap_or(0).max(at);
         let fuel = if end > fuel_until { (end - fuel_until + STEEL_FUEL_TICKS - 1) / STEEL_FUEL_TICKS } else { 0 };
         if fuel > coal {
             continue;
@@ -1412,7 +1444,7 @@ fn metal_label(metal: Metal) -> &'static str {
     }
 }
 
-/// Bookkeeping the post-power heuristic reads: steel, engine and locomotive-kit stages.
+/// Stage bookkeeping recorded in [`PostKey`]: steel, engine and locomotive-kit stages.
 fn update_stages(sim: &SimState<'_>, next: &mut Progress) {
     let loaded = steel_loaded(sim);
     if loaded > 0 && next.steel == 0 {
@@ -1479,11 +1511,6 @@ pub(super) fn execute<'a>(
             } else {
                 let item = CRAFTS[c];
                 craft_aligned(sim, item, count, &note!(sim, "Craft {count} {item}"), exact)?;
-                match c {
-                    GEAR => next.post.red_gears_queued += count,
-                    HAND_RED => next.post.red_hand += count,
-                    _ => {}
-                }
             }
             next.post.craft_run = p.craft_run.saturating_add(1);
             next.post.last_craft = craft;
@@ -1551,13 +1578,22 @@ pub(super) fn execute<'a>(
             }
         }
         A::FuelAndLoadSteel { all } => {
-            if steel_crafters(sim).next().is_none() {
+            let Some((_, first_furnace)) = steel_crafters(sim).next() else {
                 sim_bail!("no steel furnaces");
-            }
+            };
+            let first_pos = first_furnace.pos;
             sim.walk_to(l.steel_row.stand, "Walk to steel smelters")?;
             sim.sync_crafts();
-            if !unlocked_by(sim, "steel-plate", sim.tick) {
-                sim_bail!("steel-plate still locked on arrival");
+            let at = sim.reach_tick(first_pos);
+            if !unlocked_by(sim, "steel-plate", at) {
+                if searching(sim) {
+                    sim_bail!("steel-plate still locked on arrival");
+                }
+                let Some(u) = sim.unlock_tick("steel-plate") else {
+                    sim_bail!("steel-plate still locked on arrival");
+                };
+                sim.arrive();
+                sim.wait_until(u, "Wait for steel-processing unlock");
             }
             let loads = steel_loads(sim, all);
             if loads.is_empty() && searching(sim) {
@@ -1731,7 +1767,7 @@ fn service_cell(
             e.1 = (e.1 - 1).max(0);
         }
     }
-    Ok(work + load_cell_labs(sim, l, cell)?)
+    Ok(work + load_cell_labs(sim, l, cell, fresh)?)
 }
 
 /// Visit assembler cells nearest-first while any has work; also load labs in the cells visited. Returns work done.
@@ -1782,6 +1818,16 @@ fn set_recipe(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, cfg: &Got
         }
         sim.take_crafter(idx, "Take assembler output")?;
     }
+    if !unlocked_by(sim, recipe, sim.reach_tick(factory(sim).crafters[idx].pos)) {
+        if searching(sim) {
+            sim_bail!("machine recipe {recipe} is locked");
+        }
+        let Some(u) = sim.unlock_tick(recipe) else {
+            sim_bail!("machine recipe {recipe} is locked");
+        };
+        sim.arrive();
+        sim.wait_until(u, "Wait for recipe unlock");
+    }
     sim.set_crafter_recipe(idx, recipe, "Set assembler recipe")?;
     let reserve = load_reserve(sim, l, cfg, st, d);
     let demand = MachineDemand::new(sim, d);
@@ -1791,12 +1837,15 @@ fn set_recipe(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, cfg: &Got
 }
 
 /// Load held packs into the labs of `cell` (the character stands there). Returns packs loaded.
-fn load_cell_labs(sim: &mut SimState<'_>, l: &GotlapLayout, cell: usize) -> SimResult<i64> {
+fn load_cell_labs(sim: &mut SimState<'_>, l: &GotlapLayout, cell: usize, fresh: &InFlight<'_>) -> SimResult<i64> {
     let mut loaded = 0;
     for i in cell_labs(sim, l, cell) {
         let [red, green] = lab_load(sim, i);
-        if red + green > 0 && sim.load_lab(i, red, green, "Load research packs").is_ok() {
-            loaded += red + green;
+        if red + green > 0 {
+            fresh.settle_needs(sim, &[(RED, red), (GREEN, green)]);
+            if sim.load_lab(i, red, green, "Load research packs").is_ok() {
+                loaded += red + green;
+            }
         }
     }
     Ok(loaded)
@@ -1813,6 +1862,7 @@ fn lab_trip(sim: &SimState<'_>) -> (i64, bool) {
 
 /// Visit lab cells nearest-first while any lab takes held packs. Returns packs loaded.
 fn load_labs(sim: &mut SimState<'_>, l: &GotlapLayout) -> SimResult<i64> {
+    let fresh = InFlight::new(sim);
     let mut visited = vec![false; l.cells.len()];
     let mut loaded = 0;
     loop {
@@ -1827,7 +1877,7 @@ fn load_labs(sim: &mut SimState<'_>, l: &GotlapLayout) -> SimResult<i64> {
         visited[cell] = true;
         sim.walk_to(l.cells[cell].stand, "Service research labs")?;
         sim.sync_crafts();
-        loaded += load_cell_labs(sim, l, cell)?;
+        loaded += load_cell_labs(sim, l, cell, &fresh)?;
     }
     Ok(loaded)
 }
@@ -1922,7 +1972,7 @@ fn legal(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'
     }
 
     // Assemblers, labs and steel.
-    let reserve = load_reserve_for(sim, l, st, d, &runs);
+    let reserve = load_reserve_for(sim, st, d, &runs);
     let demand = MachineDemand::new(sim, d);
     let slots = load_slots(sim);
     let mut crafter_work = 0;
@@ -1952,7 +2002,7 @@ fn legal(sim: &mut SimState<'_>, st: &Progress, l: &GotlapLayout, d: &PostData<'
     if packs >= LAB_TRIP_PACKS || dry {
         out.push(A::LoadLabs);
     }
-    if steel_crafters(sim).next().is_some() && unlocked_by(sim, "steel-plate", tick + walk_est(sim, sim.pos, l.steel_row.stand)) {
+    if steel_crafters(sim).next().is_some() && unlocked_by(sim, "steel-plate", tick) {
         let loads = steel_loads(sim, false);
         if steel_loaded(sim) < steel_wanted(sim, false) && !loads.is_empty() {
             out.push(A::FuelAndLoadSteel { all: false });
@@ -2122,15 +2172,14 @@ fn assigned(sim: &SimState<'_>, recipe: &str) -> i64 {
 /// by [`rank_fresh`]. An idle assembler never waits, since the model would always rate it at least as well idle.
 fn fresh_recipe_actions(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, d: &PostData<'_>, demand: &MachineDemand<'_>) -> Vec<GotlapPostAction> {
     let pos = sim.pos;
-    let Some((cell, idx)) = (0..l.cells.len())
+    let Some((_, idx)) = (0..l.cells.len())
         .filter_map(|c| recipe_target(sim, l, c, demand).map(|i| (c, i)))
         .min_by_key(|&(c, _)| (walk_est(sim, pos, l.cells[c].stand), c))
     else {
         return Vec::new();
     };
     let Ok(machine) = u8::try_from(idx) else { return Vec::new() };
-    let arrive = sim.tick + walk_est(sim, pos, l.cells[cell].stand);
-    let candidates = recipe_candidates(sim, d, demand, factory(sim).crafters[idx].recipe, arrive);
+    let candidates = recipe_candidates(sim, d, demand, factory(sim).crafters[idx].recipe, sim.tick);
     rank_fresh(sim, l, cfg, d, demand, idx, &candidates)
         .into_iter()
         .take(SET_RECIPE_CHOICES)
@@ -2193,7 +2242,7 @@ fn switch_actions(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, d: &
     // goes to the unlock transitions first.
     let mut targets: Vec<(u8, usize, usize, bool)> = Vec::new();
     for &i in &srcs {
-        for k in recipe_candidates(sim, d, demand, crafters[i].recipe, arrive) {
+        for k in recipe_candidates(sim, d, demand, crafters[i].recipe, tick) {
             let r = d.assembler_recipes[k];
             let unassigned_only = !g.recipes[r as usize].hand && assigned(sim, demand.names[k]) == 0;
             let (class, relieves) = if unassigned_only {
@@ -2214,11 +2263,13 @@ fn switch_actions(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig, d: &
     let mut offers: Vec<(FlowScore, usize, usize)> = Vec::new();
     for &(class, i, k, unassigned_only) in targets.iter().take(SWITCH_EVALS) {
         let mut s = base.clone();
+        let r = d.assembler_recipes[k];
         let m = &mut s.machines[i];
-        m.recipe = Some(d.assembler_recipes[k]);
+        m.recipe = Some(r);
         m.free = m.free.max(arrive);
         m.loaded = 0;
-        let after = h_flow(g, &s, &params);
+        let pin = (!g.is_pack(r) && g.recipes[r as usize].hand).then_some(i);
+        let after = h_flow(g, &s, &FlowParams { pin_machine: pin, ..params });
         let gain = before.total - after.total;
         if gain >= SWITCH_GAIN
             || (class == 1 && gain >= 0 && before.critical - after.critical >= SWITCH_GAIN)
@@ -2473,8 +2524,9 @@ fn research_left(sim: &SimState<'_>, l: &GotlapLayout, cfg: &GotlapConfig) -> i6
             green -= funded;
         }
     }
-    let last = r.and_then(|r| r.techs.iter().rev().find_map(|t| r.predict_done(t.name))).unwrap_or(tick);
-    if unfunded <= 0 {
+    if unfunded <= 0
+        && let Some(last) = r.and_then(|r| r.techs.last().and_then(|t| r.predict_done(t.name)))
+    {
         return (last - tick).max(0);
     }
     let (work, active) = remaining_lab_work(sim, None);
@@ -2698,7 +2750,6 @@ fn post_key(sim: &SimState<'_>, st: &Progress) -> PostKey {
     PostKey {
         build: std::array::from_fn(|k| if k < Machine::ALL.len() { placed(sim, Machine::ALL[k]) as u8 } else { st.post.target }),
         assemblers: assembler_multiset(sim),
-        loops: sim.coal_loops_built() as u8,
         stages: [st.steel, st.engines, u8::from(st.loco_kit), u8::from(st.done)],
         research: [delivered[0] / 20, delivered[1] / 20, st.post.kits_queued / 30],
         pos: ((sim.pos.x * 100.0).round() as i64, (sim.pos.y * 100.0).round() as i64),
@@ -2717,7 +2768,8 @@ fn post_dominance(sim: &SimState<'_>, st: &Progress) -> PostDominance {
     let mut crafters: Vec<&Crafter> = f.crafters.iter().collect();
     crafters.sort_by_key(|c| (c.electric, c.recipe));
     for c in crafters {
-        v.extend([c.loaded, -c.run_end.max(tick), c.fuel_until.unwrap_or(0)]);
+        let uncollected = (c.loaded * c.product.1 - c.credited).max(0);
+        v.extend([c.loaded, uncollected, -c.run_end.max(tick), c.fuel_until.unwrap_or(0)]);
     }
     for metal in [Metal::Iron, Metal::Copper] {
         for sm in sim.smelters(metal) {
@@ -2735,7 +2787,7 @@ fn post_dominance(sim: &SimState<'_>, st: &Progress) -> PostDominance {
     if let Some(power) = f.power.as_ref() {
         v.push(power.power_margin_kj() as i64);
     }
-    v.extend([st.post.kits_queued, st.post.red_gears_queued, st.post.red_hand]);
+    v.push(st.post.kits_queued);
     PostDominance(v)
 }
 

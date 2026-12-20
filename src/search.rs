@@ -153,7 +153,7 @@ pub fn beam_search_from<'a, D: ScheduleDomain>(
 }
 
 /// [`beam_search_from`], also returning the index of the start state the fastest schedule grew out of.
-pub fn beam_search_from_indexed<'a, D: ScheduleDomain>(
+fn beam_search_from_indexed<'a, D: ScheduleDomain>(
     starts: Vec<(SimState<'a>, D::State)>,
     layout: &'a D::Layout,
     cfg: &D::Config,

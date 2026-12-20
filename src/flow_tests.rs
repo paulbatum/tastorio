@@ -790,7 +790,34 @@ fn h_flow_coordinate_descent_couples_optional_machines_and_labs() {
     s.free_slots[am as usize] = 12;
     s.free_slots[furnace as usize] = 6;
     let coupled = h_flow(&g, &s, &FlowParams { max_optional: 16, ..FlowParams::default() });
-    assert!(coupled.optional_machines[am as usize] >= 4 && coupled.optional_labs >= 4, "descent should couple machines and labs: {coupled:?}");
+    assert!(
+        coupled.optional_machines[am as usize] >= 4
+            && coupled.optional_machines[furnace as usize] >= 2
+            && coupled.optional_labs >= 4,
+        "descent should couple assemblers, steel furnaces, and labs: {coupled:?}"
+    );
+}
+
+#[test]
+fn from_sim_floors_partial_lab_packs() {
+    let Some((p, g)) = graph() else { return };
+    let sites = Arc::new(crate::sites::extract_sites(&crate::sim::test_support::mini_map(), p));
+    let cache = RouteCache::new(sites, None, p.character.running_speed);
+    let mut sim = SimState::new(&cache, p, false, true);
+    let model = crate::sim::ResearchModel {
+        techs: Arc::from([crate::sim::LabTech { name: "automation", count: 10, rate: 10, green: false }]),
+        labs: vec![crate::types::Point::new(0.0, 0.0); 4],
+        stock: vec![[crate::sim::LAB_DUR / 10, 0]; 4],
+        done: vec![None],
+        ..Default::default()
+    };
+    sim.factory.get_or_insert_with(Box::default).research = Some(model);
+    let red = id(&g, "automation-science-pack") as usize;
+    let s = FlowState::from_sim(&g, &sim);
+    assert_eq!(s.stock[red], 0, "4 labs at 10% durability each should credit 0 whole packs, got {}", s.stock[red]);
+    sim.factory.as_mut().unwrap().research.as_mut().unwrap().stock = vec![[crate::sim::LAB_DUR * 6 / 10, 0]; 4];
+    let s2 = FlowState::from_sim(&g, &sim);
+    assert_eq!(s2.stock[red], 2, "4 labs at 60% durability each (2.4 total) should credit 2 whole packs, got {}", s2.stock[red]);
 }
 
 /// Smallest `t` in `[lo, hi]` with monotone `ok(t)`, or None: a galloping bisection, as a reference.

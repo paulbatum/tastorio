@@ -27,7 +27,7 @@ use crate::micro::{BillOfMaterials, MicroDomain, SeedState, SharedCutoff, TimeBe
 use crate::search::{self, ScheduleDomain, SearchOptions, SearchResult};
 use crate::sim::{
     ARRIVAL_MARGIN, CoalLoopState, INPUT_CAP, LOW_FUEL_TICKS, MINE_ORE_TICKS, Metal, PowerState, SMELT_TICKS_DRILL,
-    SimEventKind, SimResult, SimState, StoneDrillState, note, sim_bail,
+    STONE_DRILL_FUEL_TICKS, SimEventKind, SimResult, SimState, StoneDrillState, note, sim_bail,
 };
 use crate::sites::{dist, walk_ticks};
 use crate::types::{DrillFurnaceSlot, EntityPlacement, Point, Prototypes};
@@ -820,7 +820,7 @@ pub(super) fn execute<'a>(
                 sim.build(&chest, &note!(sim, "Place stone chest {}", i + 1))?;
                 sim.put(s.drill, "coal", 4, "fuel", &note!(sim, "Fuel stone drill {}", i + 1))?;
                 let tick = sim.tick;
-                sim.stone_drills.push(StoneDrillState::new(s.drill, chest_pos, s.stand, tick, tick + 4 * 1500));
+                sim.stone_drills.push(StoneDrillState::new(s.drill, chest_pos, s.stand, tick, tick + 4 * STONE_DRILL_FUEL_TICKS));
             }
         }
         A::BuildPower { chest } => {
